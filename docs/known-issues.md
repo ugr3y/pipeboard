@@ -42,11 +42,11 @@ findings are kept under [Resolved history](#resolved-history).
 
 | ID | Finding | Area | Status |
 |----|---------|------|--------|
-| PB-001 ✔︎ | Non-idempotent POSTs are retried, so a dispatch or rerun can run twice | GitHub provider | Open |
-| PB-002 ✔︎ | YAML alias bomb in a workflow file causes memory/CPU DoS | Workflow parser | Open |
+| PB-001 ✔︎ | Non-idempotent POSTs are retried, so a dispatch or rerun can run twice | GitHub provider | Fixed (`67c31a8`) |
+| PB-002 ✔︎ | YAML alias bomb in a workflow file causes memory/CPU DoS | Workflow parser | Fixed (`67c31a8`) |
 | PB-003 ✔︎ | Rate-limit backoff capped at 120 s, and requests sleep up to ~6 min | GitHub / Bitbucket clients | Open |
 | PB-004 ✔︎ | A failed discovery retries every 5 s and stops all run polling for that provider | Poller | Open |
-| PB-005 ✔︎ | Rerun with an unknown `pipeline_uuid` triggers the default pipeline on the main branch | Routes / Bitbucket | Open |
+| PB-005 ✔︎ | Rerun with an unknown `pipeline_uuid` triggers the default pipeline on the main branch | Routes / Bitbucket | Fixed (`67c31a8`) |
 | PB-006 | DNS rebinding bypasses the CSRF check on instances without `DASHBOARD_PASSWORD` | Security | Open |
 
 ### P2
@@ -74,7 +74,7 @@ findings are kept under [Resolved history](#resolved-history).
 | PB-020 | Log redirect handling: renamed repos give an empty log, relative `Location` fails, blob redirects are unrestricted | GitHub provider | Open |
 | PB-021 | Job logs are fully buffered in memory, and the output exceeds `max_bytes` | GitHub provider | Open |
 | PB-022 | Unvalidated JSON/base64 raise non-`ProviderAPIError` exceptions | GitHub provider | Open |
-| PB-023 | YAML 1.1 coercion corrupts choice options and defaults (`yes` → `true`) | Workflow parser | Open |
+| PB-023 | YAML 1.1 coercion corrupts choice options and defaults (`yes` → `true`) | Workflow parser | Fixed (`67c31a8`) |
 | PB-024 | Malformed JSON trigger body returns 500 | Routes | Open |
 | PB-025 | Bitbucket webhook: non-object payload returns 500, and the payload workspace is ignored | Webhooks | Open |
 | PB-026 | Webhook request body size is unbounded | Webhooks / Security | Open |
@@ -132,6 +132,10 @@ findings are kept under [Resolved history](#resolved-history).
 - **Fix direction:** Never retry POST, or retry it only on connect errors where
   the request was never sent. Add a test asserting a single POST on
   `ReadTimeout` and on 502.
+- **Resolution (`67c31a8`):** Restricted retries in `GitHubProvider._request`
+  and `BitbucketClient._request` to idempotent methods (`GET`, `HEAD`,
+  `OPTIONS`). Regression tests: `test_github_post_is_never_retried_on_timeout_or_502`,
+  `test_bitbucket_post_is_never_retried_on_timeout_or_502`.
 
 ### PB-002. YAML alias bomb in a workflow file causes memory/CPU DoS
 
@@ -149,6 +153,11 @@ findings are kept under [Resolved history](#resolved-history).
     invalid.
   - Cap the workflow file size before parsing.
   - Run `parse_workflow` in a thread (`asyncio.to_thread`).
+- **Resolution (`67c31a8`):** Added 512 KB size cap, bounded alias-expansion
+  `SafeLoader`, scalar-only stringification in `workflow_parser.py` and
+  `yaml_parser.py`, and offloaded parsing via `asyncio.to_thread`. Regression
+  tests: `test_parse_rejects_yaml_alias_bomb_and_oversized_file`,
+  `test_parse_bitbucket_yaml_rejects_oversized_and_non_scalar_alias_bomb`.
 
 ### PB-003. Rate-limit backoff capped at 120 s, and requests sleep up to ~6 min
 
@@ -191,6 +200,9 @@ findings are kept under [Resolved history](#resolved-history).
   `{"target":{"ref_name":"main"}}` upstream. GitHub returns a misleading 400.
 - **Fix direction:** Return 404 when an explicit `pipeline_uuid` is given but
   not found. Keep the "latest run" fallback only when no ID is passed.
+- **Resolution (`67c31a8`):** `POST /api/repos/{repo_key}/rerun` now returns
+  HTTP 404 when an explicit `pipeline_uuid` is not found for the repository.
+  Regression test: `test_rerun_with_unknown_pipeline_uuid_returns_404_without_triggering_default`.
 
 ### PB-006. DNS rebinding bypasses the CSRF check on instances without `DASHBOARD_PASSWORD`
 
@@ -444,6 +456,10 @@ findings are kept under [Resolved history](#resolved-history).
 - **Fix direction:** Load with a YAML 1.2-style resolver, or a custom
   `SafeLoader` that keeps scalars as strings. Parse `required` strictly.
   Support `number`.
+- **Resolution (`67c31a8`):** Custom `_WorkflowSafeLoader` keeps unquoted
+  scalars as strings (preserving `yes`/`no`, `1.10`, `010`), parses `required`
+  strictly, and adds `number` input type (including UI `<input type="number">`).
+  Regression test: `test_parse_preserves_yaml12_scalars_and_strict_required`.
 
 ### PB-024. Malformed JSON trigger body returns 500
 
