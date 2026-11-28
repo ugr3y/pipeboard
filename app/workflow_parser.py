@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import datetime
+import re
 from pathlib import PurePosixPath
 from typing import Any, Literal
 
@@ -16,15 +18,20 @@ _VALID_INPUT_TYPES: frozenset[str] = frozenset(
 )
 
 MAX_WORKFLOW_YAML_BYTES = 512 * 1024  # 512 KB
-MAX_YAML_ALIAS_EXPANSIONS = 100
+# Defense in depth only: PyYAML composes aliases as shared node references, so an alias
+# bomb stays small in memory as long as nothing stringifies non-scalars (see
+# `_stringify_scalar`). The cap just bounds composition work; it must stay well above
+# what real files use, since anchors are the idiomatic way to reuse steps.
+MAX_YAML_ALIAS_EXPANSIONS = 10_000
 
 
 class _WorkflowSafeLoader(yaml.SafeLoader):
-    """SafeLoader using YAML 1.2-style scalar preservation and bounded alias expansion.
+    """SafeLoader with YAML 1.2-style scalar resolution and bounded alias expansion.
 
-    Avoids PyYAML's YAML 1.1 implicit coercions (`yes`/`no` -> bool, `1.10` -> float,
-    `010` -> octal int) so workflow options and defaults stay exact strings, while capping
-    alias dereferences to prevent alias-bomb CPU/memory DoS.
+    Avoids PyYAML's YAML 1.1 implicit coercions (`yes`/`no`/`on`/`off` -> bool, `1.10` ->
+    float, `010` -> octal int) so workflow options and defaults stay exact strings. Only
+    null and the YAML 1.2 core booleans (`true`/`True`/`TRUE`, `false`/`False`/`FALSE`)
+    are resolved implicitly. Alias dereferences are capped as defense in depth.
     """
 
     def __init__(self, stream: Any) -> None:
@@ -39,7 +46,8 @@ class _WorkflowSafeLoader(yaml.SafeLoader):
         return super().compose_node(parent, index)
 
 
-# Keep only null resolution so unquoted scalars stay exact strings (no YAML 1.1 coercion).
+# Keep only null resolution from PyYAML's YAML 1.1 resolvers, then add back the YAML 1.2
+# core booleans. Everything else (ints, floats, `yes`/`no`, timestamps) stays a string.
 _WorkflowSafeLoader.yaml_implicit_resolvers = {
     first_char: [
         (tag, regexp)
@@ -51,6 +59,11 @@ _WorkflowSafeLoader.yaml_implicit_resolvers = {
 _WorkflowSafeLoader.yaml_implicit_resolvers = {
     k: v for k, v in _WorkflowSafeLoader.yaml_implicit_resolvers.items() if v
 }
+_WorkflowSafeLoader.add_implicit_resolver(
+    "tag:yaml.org,2002:bool",
+    re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$"),
+    list("tTfF"),
+)
 
 
 class ParsedWorkflowFile(BaseModel):
@@ -67,7 +80,7 @@ def _stringify_scalar(value: Any) -> str | None:
         return None
     if isinstance(value, bool):
         return "true" if value else "false"
-    if isinstance(value, (str, int, float)):
+    if isinstance(value, (str, int, float, datetime.date)):
         return str(value)
     return None
 
@@ -147,6 +160,10 @@ def _extract_dispatch_inputs(dispatch_cfg: dict[str, Any] | None) -> list[Pipeli
                         allowed_values.append(str_opt)
         elif input_type == "boolean":
             allowed_values = ["false", "true"]
+            # Normalise e.g. a quoted "True" so it matches an option instead of the UI
+            # silently falling back to the first option ("false").
+            if default_val is not None and default_val.strip().lower() in allowed_values:
+                default_val = default_val.strip().lower()
 
         required = _parse_required(spec.get("required", False))
 

@@ -1,6 +1,6 @@
 """Unit tests for the GitHub Actions workflow YAML parser."""
 
-from app.workflow_parser import parse_github_workflow_yaml
+from app.workflow_parser import MAX_YAML_ALIAS_EXPANSIONS, parse_github_workflow_yaml
 
 
 def test_parse_on_string_workflow_dispatch_yaml11_boolean_key():
@@ -196,7 +196,9 @@ on:
     assert parsed.inputs[0].description is None
 
     # Excessive alias count fails cleanly during YAML loading
-    many_aliases = "anchor: &a x\n" + "\n".join(f"k{i}: *a" for i in range(120))
+    many_aliases = "anchor: &a x\n" + "\n".join(
+        f"k{i}: *a" for i in range(MAX_YAML_ALIAS_EXPANSIONS + 1)
+    )
     too_many = parse_github_workflow_yaml(many_aliases, workflow_path=".github/workflows/many.yml")
     assert too_many.parse_error is not None
     assert "alias" in too_many.parse_error.lower()
@@ -247,4 +249,56 @@ on:
 
     assert by_name["retries"].input_type == "number"
     assert by_name["retries"].default == "5"
+
+
+def test_parse_boolean_defaults_accept_yaml12_core_forms():
+    # `default: True` must not become "True", or the UI select (options false/true)
+    # silently falls back to "false" and flips e.g. a dry-run flag.
+    raw = """
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        type: boolean
+        default: True
+        required: true
+      verbose:
+        type: boolean
+        default: FALSE
+      quoted:
+        type: boolean
+        default: "True"
+      plain_yes:
+        type: string
+        default: yes
+        required: True
+"""
+    parsed = parse_github_workflow_yaml(raw, workflow_path=".github/workflows/bools.yml")
+    assert parsed.parse_error is None
+    by_name = {v.name: v for v in parsed.inputs}
+
+    assert by_name["dry_run"].default == "true"
+    assert by_name["dry_run"].required is True
+    assert by_name["verbose"].default == "false"
+    assert by_name["quoted"].default == "true"
+    for name in ("dry_run", "verbose", "quoted"):
+        assert by_name[name].default in by_name[name].allowed_values
+
+    # YAML 1.1-only boolean words stay as written
+    assert by_name["plain_yes"].default == "yes"
+    assert by_name["plain_yes"].required is True
+
+
+def test_parse_accepts_realistic_anchor_reuse():
+    steps = "\n".join(
+        f"  job{i}:\n    runs-on: ubuntu-latest\n    steps: *common_steps" for i in range(150)
+    )
+    raw = (
+        "on:\n  workflow_dispatch:\n"
+        "x-common: &common_steps\n  - uses: actions/checkout@v4\n"
+        f"jobs:\n{steps}\n"
+    )
+    parsed = parse_github_workflow_yaml(raw, workflow_path=".github/workflows/anchors.yml")
+    assert parsed.parse_error is None
+    assert parsed.has_workflow_dispatch is True
 

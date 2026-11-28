@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 from typing import Any
 
 import yaml
@@ -9,11 +10,21 @@ import yaml
 from app.models import CustomPipelineDef, ParsedPipelinesYaml, PipelineVariableDef
 
 MAX_PIPELINES_YAML_BYTES = 512 * 1024  # 512 KB
-MAX_YAML_ALIAS_EXPANSIONS = 100
+# Defense in depth only: aliases compose as shared references, so the alias-bomb fix is
+# `_stringify_scalar` refusing non-scalars. Bitbucket files reuse steps via anchors
+# heavily (`- step: *build` per branch), so this cap must stay well above real usage.
+MAX_YAML_ALIAS_EXPANSIONS = 10_000
 
 
 class _BoundedSafeLoader(yaml.SafeLoader):
-    """SafeLoader capping alias dereferences to prevent alias-bomb DoS."""
+    """SafeLoader capping alias dereferences as defense in depth against alias bombs.
+
+    Deliberately keeps PyYAML's YAML 1.1 resolvers, unlike `workflow_parser`: Bitbucket
+    itself parses bitbucket-pipelines.yml as YAML 1.1 (verified 2026-11-29: `yes` ->
+    `true`, `1.10` -> `1.1`, `010` -> `8` in its Run pipeline dialog and in the step's
+    environment). PipeBoard must show and send the same values Bitbucket validates
+    against, so do not switch this to YAML 1.2 resolution (see PB-043).
+    """
 
     def __init__(self, stream: Any) -> None:
         super().__init__(stream)
@@ -32,7 +43,8 @@ def _stringify_scalar(value: Any) -> str | None:
         return None
     if isinstance(value, bool):
         return "true" if value else "false"
-    if isinstance(value, (str, int, float)):
+    # `datetime.date` covers unquoted `2024-01-01`, which YAML 1.1 resolves to a date.
+    if isinstance(value, (str, int, float, datetime.date)):
         return str(value)
     return None
 
