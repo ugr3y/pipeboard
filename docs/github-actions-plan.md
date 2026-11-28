@@ -11,9 +11,9 @@
 2. **Optional `GITHUB_OWNER`:** If `GITHUB_OWNER` is set, repository discovery is scoped to that org or user (`GITHUB_OWNER_TYPE=auto|org|user`). If omitted while `GITHUB_TOKEN` is configured, PipeBoard discovers all repositories accessible to the token via `GET /user/repos` (still filtered by `REPO_FILTER_REGEX`).
 3. **Configurable `GITHUB_API_BASE`:** Defaults to `https://api.github.com` and can be overridden for GitHub Enterprise Server (GHES).
 4. **Main table granularity (v1):** Keep **1 row per repository** showing its latest workflow run (with a workflow name badge and recent runs in the logs drawer), consistent with Bitbucket Cloud rows.
-5. **Security / HTML & CSRF safety:** Never serialize upstream YAML/workflow metadata with raw `json.dumps()` + `| safe` in templates—use Jinja2's `| tojson` (HTML-safe JSON escaping) and escape any upstream API error strings before embedding in HTML responses. Protect state-changing browser routes (`POST /api/sync`, `/trigger`, `/rerun`) with stateless Fetch Metadata (`Sec-Fetch-Site`) + `Origin`/`Referer` CSRF validation, and enforce `GITHUB_OWNER` + `REPO_FILTER_REGEX` on direct uncached repository lookups as well as discovery and webhooks.
+5. **Security / HTML, CSRF & Scope safety:** Never serialize upstream YAML/workflow metadata with raw `json.dumps()` + `| safe` in templates—use Jinja2's `| tojson` (HTML-safe JSON escaping) and escape any upstream API error strings before embedding in HTML responses. Protect state-changing browser routes (`POST /api/sync`, `/trigger`, `/rerun`) with stateless Fetch Metadata (`Sec-Fetch-Site`) + `Origin`/`Referer` CSRF validation, and enforce current provider/owner/workspace and `REPO_FILTER_REGEX` scope consistently across direct routes (cached & uncached), dashboard reads (rows, summaries, branches), poller refreshes, discovery, and webhooks.
 
-Cached Bitbucket repositories are scoped to `BITBUCKET_WORKSPACE`. Entries with an unknown workspace are hidden until rediscovered; if a newly discovered repository shares a slug with a different or unverifiable cached repository, the old cached runs and probe state are discarded rather than attributed to the new repository.
+   Cached Bitbucket repositories are scoped to `BITBUCKET_WORKSPACE`. Entries with an unknown workspace are hidden until rediscovered; if a newly discovered repository shares a slug with a different or unverifiable cached repository, the old cached runs and probe state are discarded rather than attributed to the new repository.
 
 ---
 
@@ -164,17 +164,19 @@ Implemented and verified (`ruff check app tests` + 25 passing tests):
 - **`app/routes/api.py` & `app/routes/ui.py`:**
   - Route all provider calls through `app.state.providers[repo.provider]` using `ProviderAPIError`.
   - Support `repo_key` (percent-encoded in URLs) with backward-compatible resolution of bare `repo_slug` where unambiguous (returning `409 Conflict` when a bare slug collides across providers or GitHub owners).
-  - Enforce `GITHUB_OWNER` and `REPO_FILTER_REGEX` on direct uncached repository lookups (`403 Forbidden` when out of scope) and protect `POST /api/sync`, `/trigger`, and `/rerun` with stateless `Sec-Fetch-Site` + `Origin`/`Referer` CSRF checks.
+  - Enforce `BITBUCKET_WORKSPACE`, `GITHUB_OWNER`, and `REPO_FILTER_REGEX` on cached and uncached repository lookups (`403 Forbidden` when out of scope), dashboard reads (rows, summaries, branches), and poller refreshes; protect `POST /api/sync`, `/trigger`, and `/rerun` with stateless `Sec-Fetch-Site` + `Origin`/`Referer` CSRF checks.
   - Handle `None` return from `trigger_pipeline` / `rerun_pipeline` gracefully (`202 Accepted` JSON / HTMX toast *"Workflow dispatch queued..."* + delayed background refresh).
-- **Post-Phase-3 Hardening:**
-  - Propagate transient `/user` lookup errors during GitHub user-repo discovery instead of falling back to public-only `/users/{owner}/repos` and pruning cached private repos.
-  - Run per-provider polling loops, `poll_once()`, and concurrency semaphores independently so a slow/backing-off provider never blocks another.
-  - Surface and persist unexpected and API repository refresh errors in `last_sync_error` without sacrificing per-repo/per-provider isolation.
-  - Restore valid persisted `rate_limit_until:*` windows on startup, skip rate-limited providers cleanly, and prune/ignore expired windows.
   - Add `POST /api/webhooks/github`:
     - Verify `X-Hub-Signature-256` with `effective_github_webhook_secret` (or Basic Auth fallback).
     - Return `200` on `X-GitHub-Event: ping`.
-    - Accept `workflow_run`, `workflow_job`, and `push` events, resolve `github:{repository.full_name}`, check `REPO_FILTER_REGEX`, and queue `poller.refresh_repo(...)`.
+    - Accept `workflow_run`, `workflow_job`, and `push` events, resolve `github:{repository.full_name}`, check `GITHUB_OWNER` and `REPO_FILTER_REGEX`, and queue `poller.refresh_repo(...)`.
+- **Post-Phase-3 Hardening *(Done — 88 passing tests)*:**
+  - Validate discovery JSON shapes, per-item repository fields, and GitHub owner `type` so malformed `200` responses abort rather than pruning cached data.
+  - Propagate transient `/user` lookup errors during GitHub user-repo discovery; on non-rate-limit `/user` `403` or truncated pagination, skip pruning, retry `/user` on subsequent discoveries for automatic recovery, preserve warnings across ordinary refresh ticks, and surface `incomplete_providers` / `warnings` to API and HTMX clients.
+  - Run per-provider polling loops, `poll_once()`, concurrency semaphores, and discovery locks independently; recheck provider backoff after acquiring the discovery lock (recording new backoff before lock release) and surface `skipped_providers` or HTTP `429` on fully rate-limited syncs.
+  - Surface and persist unexpected and API repository refresh errors in `last_sync_error` without sacrificing per-repo/per-provider isolation.
+  - Restore valid persisted `rate_limit_until:*` windows on startup, skip rate-limited providers cleanly, and prune/ignore expired windows.
+  - Discard stale cached Bitbucket runs/probe state atomically when a newly discovered repository under a different workspace or UUID reuses a slug.
 
 ---
 
