@@ -208,6 +208,14 @@ All upstream APIs are mocked with `httpx.MockTransport`, so the test suite needs
 
 ---
 
+## Known Issues & Contributing
+
+Open bugs, security hardening items, usability quirks, and documentation inaccuracies are tracked in [`docs/known-issues.md`](docs/known-issues.md) (each item has a stable `PB-###` or `DOC-##` ID, priority, and fix direction).
+
+Contributions are welcome — feel free to pick up an open item from [`docs/known-issues.md`](docs/known-issues.md) or open a GitHub issue/PR referencing its ID, and include a regression test where applicable.
+
+---
+
 ## License
 
 MIT License — see [LICENSE](LICENSE).
