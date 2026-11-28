@@ -769,12 +769,9 @@ Each of these should get a regression test when the matching issue is fixed:
 
 - **GitHub provider:**
   - GHES path-prefix pagination.
-  - Secondary rate limit.
   - 301 and relative-`Location` log redirects.
   - Base64 contents with newlines (handled correctly today, but untested).
 - **Poller:**
-  - Discovery-failure path (PB-004).
-  - An error handler that raises (PB-013).
   - Webhook amplification (PB-009, PB-010).
 - **Database:** migration failure and rollback, and `upsert_pipelines` rollback.
 - **Security:** each of these mutations still passes the current suite:
