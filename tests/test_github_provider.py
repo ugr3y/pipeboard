@@ -638,3 +638,66 @@ async def test_authenticated_login_transient_failure_propagates_and_retries():
         repos = await prov.list_repositories()
         assert [r.repo_key for r in repos] == ["github:alice/private-app"]
         assert public_repos_called == 0
+        assert prov.last_discovery_complete is True
+
+
+@pytest.mark.asyncio
+async def test_discovery_completeness_for_403_fallback_other_user_and_truncation():
+    # Non-rate-limit 403 on /user -> public fallback is marked incomplete across repeated calls
+    def forbidden_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/users/alice":
+            return httpx.Response(200, json={"login": "alice", "type": "User"})
+        if request.url.path == "/user":
+            return httpx.Response(403, json={"message": "Resource not accessible by integration"})
+        if request.url.path == "/users/alice/repos":
+            return httpx.Response(200, json=[])
+        return httpx.Response(404)
+
+    async with GitHubProvider(
+        token="ghp_test",
+        owner="alice",
+        owner_type="auto",
+        transport=httpx.MockTransport(forbidden_handler),
+        max_retries=0,
+    ) as prov:
+        assert await prov.list_repositories() == []
+        assert prov.last_discovery_complete is False
+        assert await prov.list_repositories() == []
+        assert prov.last_discovery_complete is False
+
+    # Confirmed different authenticated user -> /users/alice/repos is complete for that scope
+    def other_user_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/users/alice":
+            return httpx.Response(200, json={"login": "alice", "type": "User"})
+        if request.url.path == "/user":
+            return httpx.Response(200, json={"login": "bob"})
+        if request.url.path == "/users/alice/repos":
+            return httpx.Response(200, json=[])
+        return httpx.Response(404)
+
+    async with GitHubProvider(
+        token="ghp_test",
+        owner="alice",
+        owner_type="auto",
+        transport=httpx.MockTransport(other_user_handler),
+        max_retries=0,
+    ) as prov:
+        assert await prov.list_repositories() == []
+        assert prov.last_discovery_complete is True
+
+    # Pagination truncated at max_pages -> marked incomplete
+    def truncated_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=[],
+            headers={"Link": '<https://api.github.com/user/repos?page=2>; rel="next"'},
+        )
+
+    async with GitHubProvider(
+        token="ghp_test",
+        owner="",
+        transport=httpx.MockTransport(truncated_handler),
+        max_retries=0,
+    ) as prov:
+        assert await prov.list_repositories(max_pages=1) == []
+        assert prov.last_discovery_complete is False

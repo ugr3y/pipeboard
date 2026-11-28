@@ -19,7 +19,7 @@ def _is_valid_segment(segment: str) -> bool:
     )
 
 
-def _enforce_uncached_scope(
+def _enforce_repo_scope(
     settings: Settings,
     provider_type: ProviderType,
     slug: str,
@@ -27,13 +27,13 @@ def _enforce_uncached_scope(
     owner: str = "",
     full_name: str = "",
 ) -> None:
-    """Enforce configured owner and regex filters for direct uncached repository requests."""
+    """Enforce configured owner and regex filters for cached and uncached repository requests."""
     if provider_type == ProviderType.GITHUB:
         if settings.github_owner and owner.lower() != settings.github_owner.lower():
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=(
-                    f"Repository '{full_name}' is outside configured GITHUB_OWNER "
+                    f"Repository '{full_name or slug}' is outside configured GITHUB_OWNER "
                     f"'{settings.github_owner}'."
                 ),
             )
@@ -61,8 +61,8 @@ async def resolve_repo_and_provider(
 ) -> tuple[Repository, CIProvider, bool]:
     """Resolve a repo_key or unambiguous slug/full_name to `(Repository, CIProvider, in_db)`.
 
-    Raises HTTP 409 when a bare identifier is ambiguous, HTTP 403 when an uncached repository
-    falls outside configured owner/regex scope, HTTP 404 when unresolved, or HTTP 503 if the
+    Raises HTTP 409 when a bare identifier is ambiguous, HTTP 403 when a repository falls
+    outside configured owner/regex scope, HTTP 404 when unresolved, or HTTP 503 if the
     repository's provider is not currently enabled on this instance.
     """
     db: Database = request.app.state.db
@@ -84,6 +84,16 @@ async def resolve_repo_and_provider(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail=f"Provider '{repo.provider.value}' is not enabled.",
             )
+        owner = repo.owner.strip()
+        if not owner and "/" in repo.full_name:
+            owner = repo.full_name.split("/", 1)[0].strip()
+        _enforce_repo_scope(
+            settings,
+            repo.provider,
+            repo.slug,
+            owner=owner,
+            full_name=repo.full_name,
+        )
         return repo, provider, True
 
     if require_in_db:
@@ -103,7 +113,7 @@ async def resolve_repo_and_provider(
         ):
             owner, slug = parts
             full_name = f"{owner}/{slug}"
-            _enforce_uncached_scope(
+            _enforce_repo_scope(
                 settings,
                 ProviderType.GITHUB,
                 slug,
@@ -126,7 +136,7 @@ async def resolve_repo_and_provider(
     elif repo_identifier.startswith(f"{ProviderType.BITBUCKET.value}:"):
         slug = repo_identifier.split(":", 1)[1].strip("/")
         if _is_valid_segment(slug) and ProviderType.BITBUCKET in providers:
-            _enforce_uncached_scope(settings, ProviderType.BITBUCKET, slug)
+            _enforce_repo_scope(settings, ProviderType.BITBUCKET, slug)
             return (
                 Repository(
                     provider=ProviderType.BITBUCKET,
@@ -143,7 +153,7 @@ async def resolve_repo_and_provider(
         if len(parts) == 2 and _is_valid_segment(parts[0]) and _is_valid_segment(parts[1]):
             owner, slug = parts
             full_name = f"{owner}/{slug}"
-            _enforce_uncached_scope(
+            _enforce_repo_scope(
                 settings,
                 ProviderType.GITHUB,
                 slug,
@@ -165,7 +175,7 @@ async def resolve_repo_and_provider(
     elif ProviderType.BITBUCKET in providers:
         slug = repo_identifier.strip()
         if _is_valid_segment(slug):
-            _enforce_uncached_scope(settings, ProviderType.BITBUCKET, slug)
+            _enforce_repo_scope(settings, ProviderType.BITBUCKET, slug)
             return (
                 Repository(
                     provider=ProviderType.BITBUCKET,

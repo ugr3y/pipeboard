@@ -267,6 +267,8 @@ class GitHubProvider:
         self._resolved_owner_type: Literal["org", "user"] | None = None
         self._authenticated_login: str | None = None
         self._authenticated_login_checked: bool = False
+        self._authenticated_login_forbidden: bool = False
+        self.last_discovery_complete: bool = True
 
         headers = {
             "Accept": "application/vnd.github+json",
@@ -481,16 +483,19 @@ class GitHubProvider:
         if not self.token:
             self._authenticated_login = None
             self._authenticated_login_checked = True
+            self._authenticated_login_forbidden = False
             return None
 
         try:
             response = await self._request("GET", "/user")
         except GitHubAPIError as exc:
             # A non-rate-limit 403 (e.g. an integration token lacking /user access) means
-            # /user/repos is unavailable; fall back to /users/{owner}/repos.
+            # /user/repos is unavailable; fall back to /users/{owner}/repos while marking
+            # discovery incomplete so cached private repositories are not pruned.
             if exc.status_code == 403 and not isinstance(exc, ProviderRateLimitError):
                 self._authenticated_login = None
                 self._authenticated_login_checked = True
+                self._authenticated_login_forbidden = True
                 return None
             # Propagate rate limits, 401s, 5xx, and network errors without caching failure so
             # discovery aborts rather than pruning private repositories from a partial list.
@@ -500,10 +505,13 @@ class GitHubProvider:
         login = payload.get("login") if isinstance(payload, dict) else None
         self._authenticated_login = str(login).strip() if login else None
         self._authenticated_login_checked = True
+        self._authenticated_login_forbidden = False
         return self._authenticated_login
 
     async def list_repositories(self, max_pages: int = 50) -> list[Repository]:
         """Discover accessible GitHub repositories, applying `REPO_FILTER_REGEX`."""
+        self.last_discovery_complete = False
+        discovery_complete = True
         filter_by_owner_login: str | None = None
 
         if not self.owner:
@@ -523,6 +531,8 @@ class GitHubProvider:
                 else:
                     next_url = f"/users/{quote(self.owner, safe='')}/repos"
                     params = {"per_page": 100}
+                    if self._authenticated_login_forbidden or (self.token and not auth_login):
+                        discovery_complete = False
 
         repos: list[Repository] = []
         pages = 0
@@ -572,6 +582,9 @@ class GitHubProvider:
             next_url = parse_link_next(response.headers.get("Link"))
             params = None
 
+        if next_url is not None:
+            discovery_complete = False
+        self.last_discovery_complete = discovery_complete
         return repos
 
     async def _list_workflows(self, repo: Repository, max_pages: int = 10) -> list[dict[str, Any]]:

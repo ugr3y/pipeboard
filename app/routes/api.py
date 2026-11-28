@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from html import escape
 from typing import Any
 
@@ -14,7 +15,7 @@ from app.config import Settings
 from app.database import Database
 from app.models import ProviderType, TriggerPipelineRequest, TriggerVariableInput, make_repo_key
 from app.poller import PipelinePoller
-from app.providers.base import ProviderAPIError
+from app.providers.base import ProviderAPIError, ProviderRateLimitError
 from app.routes._helpers import resolve_repo_and_provider
 from app.security import (
     require_dashboard_auth,
@@ -80,6 +81,35 @@ async def sync_now(request: Request) -> Response:
     poller: PipelinePoller = request.app.state.poller
     try:
         result = await poller.sync_all()
+    except ProviderRateLimitError as exc:
+        if _is_htmx(request):
+            toast_msg = (
+                exc.message
+                if exc.message.lower().startswith("sync ")
+                else f"Sync error: {exc.message}"
+            )
+            return Response(
+                status_code=status.HTTP_200_OK,
+                headers={
+                    "HX-Trigger": json.dumps(
+                        {
+                            "refresh-pipelines": True,
+                            "show-toast": {
+                                "message": toast_msg,
+                                "type": "error",
+                            },
+                        }
+                    )
+                },
+            )
+        headers: dict[str, str] = {}
+        if exc.retry_after is not None:
+            headers["Retry-After"] = str(max(1, math.ceil(exc.retry_after)))
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=exc.message,
+            headers=headers or None,
+        ) from exc
     except ProviderAPIError as exc:
         if _is_htmx(request):
             return Response(
@@ -101,12 +131,22 @@ async def sync_now(request: Request) -> Response:
     if _is_htmx(request):
         db: Database = request.app.state.db
         sync_warning = await db.get_state("last_sync_error")
-        toast_message = (
-            f"Synced {result['refreshed']} pipeline repositories (with warnings)."
-            if sync_warning
-            else f"Synced {result['refreshed']} pipeline repositories."
-        )
-        toast_type = "error" if sync_warning else "success"
+        skipped_providers: list[str] = result.get("skipped_providers") or []
+        if skipped_providers:
+            skipped_label = ", ".join(skipped_providers)
+            suffix = (
+                f"skipped rate-limited: {skipped_label}; with warnings"
+                if sync_warning
+                else f"skipped rate-limited: {skipped_label}"
+            )
+            toast_message = f"Synced {result['refreshed']} pipeline repositories ({suffix})."
+            toast_type = "error"
+        elif sync_warning:
+            toast_message = f"Synced {result['refreshed']} pipeline repositories (with warnings)."
+            toast_type = "error"
+        else:
+            toast_message = f"Synced {result['refreshed']} pipeline repositories."
+            toast_type = "success"
         return Response(
             status_code=status.HTTP_204_NO_CONTENT,
             headers={

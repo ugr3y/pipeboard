@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import json
 import re
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
@@ -926,3 +927,242 @@ async def test_direct_actions_enforce_github_owner_and_repo_filter():
             )
             assert in_scope.status_code == 202
             assert "/repos/octo-org/svc-new/actions/workflows/101/dispatches" in upstream_calls
+
+
+@pytest.mark.asyncio
+async def test_cached_repositories_enforce_current_owner_and_regex_scope():
+    recorded: dict[str, list[dict[str, object]]] = {}
+    gh_calls: list[str] = []
+    bb_calls: list[str] = []
+
+    base_gh_transport = _mock_github_transport(recorded)
+    base_bb_transport = _mock_bitbucket_transport()
+
+    async def gh_handler(request: httpx.Request) -> httpx.Response:
+        gh_calls.append(request.url.path)
+        return await base_gh_transport.handle_async_request(request)
+
+    async def bb_handler(request: httpx.Request) -> httpx.Response:
+        bb_calls.append(request.url.path)
+        return await base_bb_transport.handle_async_request(request)
+
+    settings = make_settings(
+        github_token="ghp_scoped",
+        github_owner="octo-org",
+        github_owner_type="org",
+        repo_filter_regex=r"^svc-",
+    )
+    app = create_app(
+        settings=settings,
+        start_poller=False,
+        bitbucket_transport=httpx.MockTransport(bb_handler),
+        github_transport=httpx.MockTransport(gh_handler),
+    )
+
+    async with app.router.lifespan_context(app):
+        app.state.poller.async_refresh_delay = 0.0
+        await app.state.db.upsert_repositories(
+            [
+                Repository(
+                    provider=ProviderType.GITHUB,
+                    owner="other-org",
+                    slug="svc-api",
+                    name="svc-api",
+                    full_name="other-org/svc-api",
+                    has_pipelines=True,
+                ),
+                Repository(
+                    provider=ProviderType.GITHUB,
+                    owner="octo-org",
+                    slug="private-notes",
+                    name="private-notes",
+                    full_name="octo-org/private-notes",
+                    has_pipelines=True,
+                ),
+                Repository(
+                    provider=ProviderType.BITBUCKET,
+                    slug="private-notes",
+                    name="private-notes",
+                    full_name="acme-workspace/private-notes",
+                    has_pipelines=True,
+                ),
+                Repository(
+                    provider=ProviderType.GITHUB,
+                    owner="octo-org",
+                    slug="svc-api",
+                    name="svc-api",
+                    full_name="octo-org/svc-api",
+                    has_pipelines=True,
+                ),
+            ]
+        )
+        await app.state.db.upsert_pipelines(
+            [
+                PipelineRun(
+                    uuid="gh:1001",
+                    provider=ProviderType.GITHUB,
+                    repo_key="github:other-org/svc-api",
+                    repo_slug="svc-api",
+                    build_number=1,
+                    status=PipelineStatus.SUCCESSFUL,
+                    ref_name="main",
+                ),
+                PipelineRun(
+                    uuid="gh:1002",
+                    provider=ProviderType.GITHUB,
+                    repo_key="github:octo-org/private-notes",
+                    repo_slug="private-notes",
+                    build_number=1,
+                    status=PipelineStatus.SUCCESSFUL,
+                    ref_name="main",
+                ),
+                PipelineRun(
+                    uuid="gh:9001",
+                    provider=ProviderType.GITHUB,
+                    repo_key="github:octo-org/svc-api",
+                    repo_slug="svc-api",
+                    build_number=42,
+                    status=PipelineStatus.SUCCESSFUL,
+                    ref_name="main",
+                ),
+            ]
+        )
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # Stale cached repos outside GITHUB_OWNER or REPO_FILTER_REGEX are blocked on all routes
+            out_of_scope_cases = [
+                ("github%3Aother-org%2Fsvc-api", "gh%3A1001"),
+                ("github%3Aocto-org%2Fprivate-notes", "gh%3A1002"),
+                ("bitbucket%3Aprivate-notes", "%7Bp-1%7D"),
+            ]
+            for encoded_key, run_id in out_of_scope_cases:
+                trig = await client.post(
+                    f"/api/repos/{encoded_key}/trigger",
+                    json={"branch": "main", "custom_pipeline": "101"},
+                )
+                assert trig.status_code == 403
+
+                rerun = await client.post(f"/api/repos/{encoded_key}/rerun")
+                assert rerun.status_code == 403
+
+                steps = await client.get(f"/api/repos/{encoded_key}/pipelines/{run_id}/steps")
+                assert steps.status_code == 403
+
+                log = await client.get(
+                    f"/api/repos/{encoded_key}/pipelines/{run_id}/steps/7001/log"
+                )
+                assert log.status_code == 403
+
+                trig_modal = await client.get(f"/partials/repos/{encoded_key}/trigger-modal")
+                assert trig_modal.status_code == 403
+
+                logs_modal = await client.get(f"/partials/repos/{encoded_key}/logs-modal")
+                assert logs_modal.status_code == 403
+
+            assert gh_calls == []
+            assert bb_calls == []
+
+            # In-scope cached repository continues to work for actions and reads
+            in_scope_key = "github%3Aocto-org%2Fsvc-api"
+            ok_trig = await client.post(
+                f"/api/repos/{in_scope_key}/trigger",
+                json={"branch": "main", "custom_pipeline": "101"},
+            )
+            assert ok_trig.status_code == 202
+            assert len(recorded["dispatches"]) == 1
+
+            ok_steps = await client.get(
+                f"/api/repos/{in_scope_key}/pipelines/gh%3A9001/steps"
+            )
+            assert ok_steps.status_code == 200
+            assert ok_steps.json()[0]["name"] == "build-and-test"
+
+            ok_modal = await client.get(f"/partials/repos/{in_scope_key}/logs-modal")
+            assert ok_modal.status_code == 200
+            assert "build-and-test" in ok_modal.text
+
+
+@pytest.mark.asyncio
+async def test_sync_route_surfaces_all_and_partial_rate_limit_backoff():
+    gh_calls = 0
+    bb_calls = 0
+    base_gh = _mock_github_transport()
+    base_bb = _mock_bitbucket_transport()
+
+    async def gh_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal gh_calls
+        gh_calls += 1
+        return await base_gh.handle_async_request(request)
+
+    async def bb_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal bb_calls
+        bb_calls += 1
+        return await base_bb.handle_async_request(request)
+
+    future_ts = (datetime.now(UTC) + timedelta(minutes=5)).isoformat()
+
+    # 1) All-provider backoff (GitHub-only with restored backoff window)
+    gh_only_settings = Settings(
+        _env_file=None,
+        github_token="ghp_only",
+        github_owner="octo-org",
+        github_owner_type="org",
+        database_path=":memory:",
+    )  # type: ignore[call-arg]
+    gh_only_app = create_app(
+        settings=gh_only_settings,
+        start_poller=False,
+        github_transport=httpx.MockTransport(gh_handler),
+    )
+
+    async with gh_only_app.router.lifespan_context(gh_only_app):
+        await gh_only_app.state.db.set_state("rate_limit_until:github", future_ts)
+        transport = httpx.ASGITransport(app=gh_only_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            api_resp = await client.post("/api/sync")
+            assert api_resp.status_code == 429
+            assert "Retry-After" in api_resp.headers
+            assert "rate-limited" in api_resp.json()["detail"].lower()
+
+            htmx_resp = await client.post("/api/sync", headers={"HX-Request": "true"})
+            assert htmx_resp.status_code == 200
+            hx_trigger = json.loads(htmx_resp.headers["HX-Trigger"])
+            assert hx_trigger["show-toast"]["type"] == "error"
+            assert "skipped" in hx_trigger["show-toast"]["message"].lower()
+
+    assert gh_calls == 0
+
+    # 2) Partial-provider backoff (Bitbucket rate-limited, GitHub active)
+    hybrid_settings = make_settings(
+        github_token="ghp_hybrid",
+        github_owner="octo-org",
+        github_owner_type="org",
+    )
+    hybrid_app = create_app(
+        settings=hybrid_settings,
+        start_poller=False,
+        bitbucket_transport=httpx.MockTransport(bb_handler),
+        github_transport=httpx.MockTransport(gh_handler),
+    )
+
+    async with hybrid_app.router.lifespan_context(hybrid_app):
+        await hybrid_app.state.db.set_state("rate_limit_until:bitbucket", future_ts)
+        transport = httpx.ASGITransport(app=hybrid_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            api_resp = await client.post("/api/sync")
+            assert api_resp.status_code == 200
+            assert api_resp.json() == {
+                "discovered": 1,
+                "refreshed": 1,
+                "skipped_providers": ["bitbucket"],
+            }
+
+            htmx_resp = await client.post("/api/sync", headers={"HX-Request": "true"})
+            assert htmx_resp.status_code == 204
+            hx_trigger = json.loads(htmx_resp.headers["HX-Trigger"])
+            assert hx_trigger["show-toast"]["type"] == "error"
+            assert "skipped rate-limited: bitbucket" in hx_trigger["show-toast"]["message"]
+
+    assert bb_calls == 0
+    assert gh_calls > 0

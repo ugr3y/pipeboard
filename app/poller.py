@@ -7,6 +7,7 @@ import contextlib
 import logging
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 from app.bitbucket_client import BitbucketClient
 from app.config import Settings
@@ -79,6 +80,9 @@ class PipelinePoller:
         self._semaphores: dict[ProviderType, asyncio.Semaphore] = {
             ptype: asyncio.Semaphore(max_concurrency) for ptype in self.providers
         }
+        self._discovery_locks: dict[ProviderType, asyncio.Lock] = {
+            ptype: asyncio.Lock() for ptype in self.providers
+        }
         self._fallback_semaphore = asyncio.Semaphore(max_concurrency)
         self._stop_event = asyncio.Event()
         self._sync_lock = asyncio.Lock()
@@ -97,6 +101,9 @@ class PipelinePoller:
             provider,
             asyncio.Semaphore(self._max_concurrency),
         )
+
+    def _get_discovery_lock(self, provider: ProviderType) -> asyncio.Lock:
+        return self._discovery_locks.setdefault(provider, asyncio.Lock())
 
     async def restore_rate_limits(self) -> None:
         """Restore valid per-provider backoff windows from SQLite and clear expired ones."""
@@ -266,14 +273,22 @@ class PipelinePoller:
             prov = self.providers.get(provider)
             if prov is None:
                 return []
-            repos = await prov.list_repositories()
-            await self.db.upsert_repositories(repos)
-            await self.db.prune_missing_repositories(
-                {r.repo_key for r in repos},
-                provider=provider,
-            )
-            self._last_discovery[provider] = datetime.now(UTC)
-            return await self.db.list_repositories(provider=provider)
+            async with self._get_discovery_lock(provider):
+                repos = await prov.list_repositories()
+                await self.db.upsert_repositories(repos)
+                if getattr(prov, "last_discovery_complete", True):
+                    await self.db.prune_missing_repositories(
+                        {r.repo_key for r in repos},
+                        provider=provider,
+                    )
+                else:
+                    logger.warning(
+                        "Skipping repository pruning for %s because discovery result may be "
+                        "incomplete.",
+                        provider.value,
+                    )
+                self._last_discovery[provider] = datetime.now(UTC)
+                return await self.db.list_repositories(provider=provider)
 
         for ptype in self.providers:
             await self.discover_repositories(provider=ptype)
@@ -482,7 +497,7 @@ class PipelinePoller:
             await self._clear_rate_limit(provider_type)
         return len(repos), refreshed, refresh_errors
 
-    async def sync_all(self, *, force_probe: bool = False) -> dict[str, int]:
+    async def sync_all(self, *, force_probe: bool = False) -> dict[str, Any]:
         """Run a full multi-provider discovery and refresh eligible repositories."""
         await self._ensure_rate_limits_restored()
 
@@ -496,7 +511,7 @@ class PipelinePoller:
                 total_refreshed = 0
                 discovery_errors: list[tuple[ProviderType, ProviderAPIError]] = []
                 refresh_error_providers: list[tuple[ProviderType, list[str]]] = []
-                skipped_rate_limited = 0
+                skipped_providers: list[ProviderType] = []
                 clean_providers = 0
 
                 async def _run_one(
@@ -529,7 +544,7 @@ class PipelinePoller:
                 outcomes = await asyncio.gather(*(_run_one(ptype) for ptype in self.providers))
                 for ptype, discovered, refreshed, err, refresh_errors, skipped in outcomes:
                     if skipped:
-                        skipped_rate_limited += 1
+                        skipped_providers.append(ptype)
                         continue
                     if err is not None:
                         discovery_errors.append((ptype, err))
@@ -545,8 +560,25 @@ class PipelinePoller:
                         clean_providers += 1
                         self._provider_errors.pop(ptype, None)
 
-                attempted = len(self.providers) - skipped_rate_limited
+                attempted = len(self.providers) - len(skipped_providers)
                 await self._persist_sync_error()
+
+                if attempted == 0 and skipped_providers:
+                    now = datetime.now(UTC)
+                    remaining = [
+                        max(1.0, (self._rate_limit_until[pt] - now).total_seconds())
+                        for pt in skipped_providers
+                        if pt in self._rate_limit_until and self._rate_limit_until[pt] > now
+                    ]
+                    retry_after = min(remaining) if remaining else 60.0
+                    skipped_names = ", ".join(pt.value for pt in skipped_providers)
+                    raise ProviderRateLimitError(
+                        f"Sync skipped: all providers are currently rate-limited "
+                        f"({skipped_names}).",
+                        status_code=429,
+                        retry_after=retry_after,
+                        provider=skipped_providers[0] if len(skipped_providers) == 1 else None,
+                    )
 
                 if attempted > 0 and len(discovery_errors) == attempted:
                     raise discovery_errors[0][1]
@@ -573,7 +605,13 @@ class PipelinePoller:
                 if not any_limited:
                     await self.db.set_state("rate_limit_until", None)
 
-                return {"discovered": total_discovered, "refreshed": total_refreshed}
+                summary: dict[str, Any] = {
+                    "discovered": total_discovered,
+                    "refreshed": total_refreshed,
+                }
+                if skipped_providers:
+                    summary["skipped_providers"] = [pt.value for pt in skipped_providers]
+                return summary
             finally:
                 await self.db.set_state("is_syncing", "false")
 
