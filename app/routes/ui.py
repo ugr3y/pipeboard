@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse
@@ -158,7 +157,7 @@ async def trigger_modal(
             "selected_branch": default_branch,
             "selected_custom": custom_pipeline or "",
             "parsed_yaml": parsed_yaml,
-            "custom_vars_json": json.dumps(custom_vars_map),
+            "custom_vars_json": custom_vars_map,
             "branch_error": branch_error,
             "yaml_error": yaml_error,
         },
@@ -190,7 +189,7 @@ async def trigger_vars_partial(
         context={
             "parsed_yaml": parsed_yaml,
             "selected_custom": custom_pipeline,
-            "custom_vars_json": json.dumps(custom_vars_map),
+            "custom_vars_json": custom_vars_map,
             "yaml_error": yaml_error,
         },
     )

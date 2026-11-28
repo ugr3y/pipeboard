@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+from html import escape
 from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response, status
@@ -140,7 +141,7 @@ async def trigger_pipeline(
                 content=(
                     '<div class="rounded-lg border border-rose-500/40 bg-rose-500/10 '
                     'px-3 py-2 text-sm text-rose-200">'
-                    f"{exc.message}</div>"
+                    f"{escape(exc.message)}</div>"
                 ),
                 status_code=status.HTTP_400_BAD_REQUEST,
                 media_type="text/html",

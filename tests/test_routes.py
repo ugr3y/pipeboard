@@ -126,6 +126,46 @@ async def test_basic_auth_and_health_exemption():
 
 
 @pytest.mark.asyncio
+async def test_trigger_template_escapes_custom_variable_json():
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/refs/branches"):
+            return httpx.Response(200, json={"values": [{"name": "main"}]})
+        if request.url.path.endswith("/bitbucket-pipelines.yml"):
+            return httpx.Response(
+                200,
+                text=(
+                    "pipelines:\n"
+                    "  custom:\n"
+                    "    deploy:\n"
+                    "      - variables:\n"
+                    "          - name: ENV\n"
+                    "            default: '</script><script>alert(1)</script>'\n"
+                    "      - step:\n"
+                    "          script: [echo deploy]\n"
+                ),
+            )
+        return httpx.Response(404)
+
+    app = create_app(
+        settings=make_settings(),
+        start_poller=False,
+        bitbucket_transport=httpx.MockTransport(handler),
+    )
+
+    async with app.router.lifespan_context(app):
+        await app.state.db.upsert_repositories(
+            [Repository(slug="api-service", name="API Service", has_pipelines=True)]
+        )
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.get("/partials/repos/api-service/trigger-modal")
+
+    assert response.status_code == 200
+    assert "</script><script>" not in response.text
+    assert "\\u003c/script\\u003e" in response.text
+
+
+@pytest.mark.asyncio
 async def test_read_only_mode_blocks_triggers():
     settings = make_settings(read_only_mode=True)
     app = create_app(
@@ -148,6 +188,36 @@ async def test_read_only_mode_blocks_triggers():
 
             modal = await client.get("/partials/repos/api-service/trigger-modal")
             assert modal.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_htmx_trigger_error_is_html_escaped():
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/pipelines/"):
+            return httpx.Response(
+                400,
+                json={"error": {"message": "</div><script>alert(1)</script>"}},
+            )
+        return httpx.Response(404)
+
+    app = create_app(
+        settings=make_settings(),
+        start_poller=False,
+        bitbucket_transport=httpx.MockTransport(handler),
+    )
+
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.post(
+                "/api/repos/api-service/trigger",
+                headers={"HX-Request": "true"},
+                json={"branch": "main"},
+            )
+
+    assert response.status_code == 400
+    assert "<script>" not in response.text
+    assert "&lt;/div&gt;&lt;script&gt;" in response.text
 
 
 @pytest.mark.asyncio
