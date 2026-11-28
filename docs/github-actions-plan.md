@@ -11,7 +11,7 @@
 2. **Optional `GITHUB_OWNER`:** If `GITHUB_OWNER` is set, repository discovery is scoped to that org or user (`GITHUB_OWNER_TYPE=auto|org|user`). If omitted while `GITHUB_TOKEN` is configured, PipeBoard discovers all repositories accessible to the token via `GET /user/repos` (still filtered by `REPO_FILTER_REGEX`).
 3. **Configurable `GITHUB_API_BASE`:** Defaults to `https://api.github.com` and can be overridden for GitHub Enterprise Server (GHES).
 4. **Main table granularity (v1):** Keep **1 row per repository** showing its latest workflow run (with a workflow name badge and recent runs in the logs drawer), consistent with Bitbucket Cloud rows.
-5. **Security / HTML, CSRF & Scope safety:** Never serialize upstream YAML/workflow metadata with raw `json.dumps()` + `| safe` in templates—use Jinja2's `| tojson` (HTML-safe JSON escaping) and escape any upstream API error strings before embedding in HTML responses. Protect state-changing browser routes (`POST /api/sync`, `/trigger`, `/rerun`) with stateless Fetch Metadata (`Sec-Fetch-Site`) + `Origin`/`Referer` CSRF validation, and enforce current provider/owner/workspace and `REPO_FILTER_REGEX` scope consistently across direct routes (cached & uncached), dashboard reads (rows, summaries, branches), poller refreshes, discovery, and webhooks.
+5. **Security / HTML, CSRF & Scope safety:** Never serialize upstream YAML/workflow metadata with raw `json.dumps()` + `| safe` in templates—use Jinja2's `| tojson` (HTML-safe JSON escaping), validate upstream `href` URLs to `http://`/`https://` via `safe_url`, and escape any upstream API error strings before embedding in HTML responses. Protect state-changing browser routes (`POST /api/sync`, `/trigger`, `/rerun`) with stateless Fetch Metadata (`Sec-Fetch-Site`) + `Origin`/`Referer` CSRF validation, and enforce current provider/owner/workspace and `REPO_FILTER_REGEX` scope consistently across direct routes (cached & uncached), dashboard reads (rows, summaries, branches), poller refreshes, discovery, and webhooks.
 
    Cached Bitbucket repositories are scoped to `BITBUCKET_WORKSPACE`. Entries with an unknown workspace are hidden until rediscovered; if a newly discovered repository shares a slug with a different or unverifiable cached repository, the old cached runs and probe state are discarded rather than attributed to the new repository.
 
@@ -29,7 +29,7 @@
 | **Trigger response** | Synchronous `201` returning created `PipelineRun` | Asynchronous `204 No Content` (no run ID; requires short delayed refresh) |
 | **Re-run** | Re-trigger branch/custom pipeline | Native `POST /repos/{owner}/{repo}/actions/runs/{run_id}/rerun` |
 | **Logs** | Plain-text per step, live-tailed while running | Plain-text per job via `302` redirect to signed blob URL (available once job finishes; must strip `Authorization` header on cross-host redirect) |
-| **Auth** | Workspace Access Token (`bearer`) or App Password (`basic`) | Fine-grained or classic PAT (`Bearer <token>`) |
+| **Auth** | Atlassian API Token (`basic`, all plans) or Workspace Access Token (`bearer`, Premium) | Fine-grained or classic PAT (`Bearer <token>`) |
 | **Webhooks** | `X-Event-Key` + `X-Hub-Signature-256` | `X-GitHub-Event` (`workflow_run`, `workflow_job`, `push`, `ping`) + `X-Hub-Signature-256` |
 
 ---
@@ -42,7 +42,7 @@
 | **Phase 2** | `GitHubProvider` REST client & `.github/workflows/*.yml` parser | **Done** |
 | **Phase 3** | Multi-provider `Settings`, `PipelinePoller`, `/api/webhooks/github` & routes | **Done** |
 | **Phase 4** | Unified dashboard UI, provider filter, GitHub trigger modal & log states | **Done** |
-| **Phase 5** | End-to-end integration tests, `.env.example`, and `README.md` docs | Pending |
+| **Phase 5** | End-to-end integration tests, `.env.example`, and `README.md` docs | **Done** |
 
 ---
 
@@ -111,7 +111,7 @@ Implemented and verified (`ruff check app tests` + 25 passing tests):
       - `timed_out` → `EXPIRED`
       - `cancelled` / `skipped` / `stale` → `STOPPED`
       - `action_required` → `PAUSED`
-      - `neutral` → `SUCCESSFUL` (or `UNKNOWN`; document choice clearly)
+      - `neutral` → `SUCCESSFUL` (retaining `raw_result="NEUTRAL"`)
   - **`list_repositories()`:**
     - `GITHUB_OWNER` empty → `GET /user/repos?per_page=100&sort=updated`
     - `GITHUB_OWNER_TYPE == "org"` → `GET /orgs/{owner}/repos?per_page=100`
@@ -184,7 +184,7 @@ Implemented and verified (`ruff check app tests` + 25 passing tests):
 
 Implemented and verified (`ruff check app tests` + 111 passing tests, including 23 UI tests in `tests/test_ui.py`):
 
-- **Dashboard (`index.html`, `pipeline_rows.html`, new `partials/_macros.html`, `header_stats.html`, `status_banner.html`):**
+- **Dashboard (`index.html`, `pipeline_rows.html`, new `partials/_macros.html`, `header_stats.html`, `status_banner.html`, `branch_datalist.html`):**
   - Source pills for the Bitbucket workspace and GitHub owner (`GitHub · all accessible` when `GITHUB_OWNER` is empty); title, subtitle, footer, and empty state adapt to the enabled providers.
   - `All | Bitbucket | GitHub` provider filter (only when both providers are enabled) via a hidden `provider` input in `#filter-form`; unknown `provider` values fall back to `all` server-side.
   - Branch filter suggestions (`#known-branches`) are re-sent out-of-band on each table refresh, so they follow the selected provider.
@@ -194,27 +194,33 @@ Implemented and verified (`ruff check app tests` + 111 passing tests, including 
   - Driven by `ProviderCapabilities`: GitHub requires a workflow (no default option; the only dispatchable workflow is preselected; notice when none exist), hides "+ Add Variable" and the Secret toggle, and renders typed input rows (choice/boolean selects, required markers, description help text). Bitbucket UX is unchanged.
   - Variable defs still travel as `{{ custom_vars_json | tojson }}`; options are keyed by `CustomPipelineDef.id`.
 - **Logs drawer (`logs_modal.html`, `logs_steps.html`, `step_log.html`):**
-  - `Open in Bitbucket/GitHub ↗` links to `selected_run.run_url or repo.pipelines_url` and is OOB-updated when switching runs; the selected run is highlighted client-side.
-  - Job tabs open in auto-refresh mode while a job runs **or** within the 90s log-publish grace period after it finishes; provider errors while checking job status stop polling and are shown instead of a "still running" notice.
-  - GitHub jobs that are still running show a "waiting for job to finish" notice and poll every 5s; polling stops once the log arrives, or when the job has finished for longer than a 90s publish grace period with no log (expired/skipped jobs no longer poll forever).
+  - `Open in Bitbucket/GitHub ↗` links to `selected_run.run_url or repo.pipelines_url` and is OOB-updated when switching runs; the selected run is highlighted client-side (with matching initial `aria-current`).
+  - GitHub job tabs open in auto-refresh mode (5s) while a job is running (*"waiting for job to finish"*) or within the 90s log-publish grace period after completion (*"finished, waiting for log"*); polling stops once the log arrives, after the grace period elapses (expired/skipped jobs no longer poll forever), or on any `ProviderAPIError` (surfaced as `log_error`).
 - **Safety & feedback:** upstream URLs pass through a `safe_url` filter (http/https only) before reaching `href`; HTMX trigger errors (HTTP 400 HTML fragments) swap into the modal, and JSON errors from user-initiated requests surface as toasts (htmx 2 drops 4xx swaps by default).
 - **Build:** `app/static/input.css` now scans `pipeboard.js` so Tailwind classes used only in JS-built rows are compiled.
 
 ---
 
-## Phase 5: Integration Tests & Documentation
+## Phase 5: Integration Tests & Documentation *(Done)*
 
-- End-to-end tests in `tests/test_routes.py` covering:
-  - GitHub-only startup & dashboard rendering.
-  - Hybrid Bitbucket + GitHub dashboard with provider filtering.
-  - GitHub `workflow_dispatch` trigger modal, `204` async trigger, native rerun, job logs, and `POST /api/webhooks/github` (`ping`, `workflow_run`, invalid HMAC rejection).
-  - XSS safety regression tests for script-breaking characters in YAML/workflow inputs.
-- Update `.env.example` with commented GitHub Actions section and multi-provider guidance.
-- Update `README.md` with:
-  - Updated features & multi-provider description.
-  - GitHub Fine-Grained PAT setup (`Actions: Read/Write`, `Contents: Read`, `Metadata: Read`), recommending least-privilege repository scoping (especially when `GITHUB_OWNER` is left empty), and Classic PAT notes.
-  - GitHub webhook setup (`POST /api/webhooks/github`, `workflow_run` / `workflow_job` / `push`).
-  - Updated configuration reference table.
-- Final verification:
-  - `.venv/bin/ruff check app tests`
-  - `.venv/bin/pytest -v`
+Implemented and verified (`ruff check app tests` + 128 passing tests, 17 new in `tests/test_integration.py`):
+
+- **`tests/test_integration.py` (new):** end-to-end flows that go through the real provider clients (`httpx.MockTransport`) → poller → SQLite → routes/templates, instead of seeding SQLite directly. Kept separate from the already-large `tests/test_routes.py`; existing Phase 3/4 coverage there and in `tests/test_ui.py` is unchanged.
+  - **Hybrid user journey:** `POST /api/sync` → `/` → `/partials/pipelines?provider=github` → Bitbucket trigger modal + synchronous trigger (toast `Triggered #55 …`, variables forwarded) → GitHub trigger modal + async `workflow_dispatch` → per-provider signed webhooks refresh only their own repo (provider secrets are not interchangeable) → dashboard shows the new Bitbucket build next to the GitHub run → both logs drawers and step/job logs. No cross-provider upstream calls.
+  - **GitHub-only startup:** settings loaded from environment only (no `BITBUCKET_*`); cold-start empty state with GitHub wording and no upstream calls; sync → fully rendered row (status, workflow badge, run/commit links, first commit line, actor, duration, native rerun URL).
+  - **Hybrid sync & isolation:** both providers discovered; badges, row filtering (header stats remain instance-wide by design), per-provider drawers. A GitHub `401` after a good sync keeps Bitbucket polling, keeps cached GitHub rows, records `last_sync_error`, and returns an HTMX warning toast.
+  - **GitHub `workflow_dispatch`:** branch switch re-reads workflow YAML at `ref=<branch>`; HTMX form dispatch with typed inputs (`{"environment": "production", "dry_run": "true"}`); single-repo background refresh (no rediscovery); native rerun; job log via signed blob with no `Authorization` leak and ANSI stripped. GitHub `422` errors render escaped in the modal (HTMX `400` HTML) and pass through as `422` JSON.
+  - **GitHub webhooks:** `workflow_run` / `workflow_job` / `push` each populate the dashboard for a not-yet-discovered repo; missing, wrong, tampered, and SHA-1-only signatures → `401`; `WEBHOOK_SECRET` fallback; Basic Auth fallback when no secret is set; invalid JSON / non-object → `400`; missing repository ignored; `owner.login` + `name` resolve the repo key; a Bitbucket-only instance answers `ping` but ignores events.
+  - **XSS regressions:** hostile GitHub workflow name, file path, input key, description, default, and choice options, and hostile Bitbucket custom pipeline name, variable name, quote-breaking default, and `allowed-values`, are entity-escaped in `<option>` values/text and inert in the `| tojson` island while round-tripping exactly. Hostile run name, commit message, actor, and branch (`feat/"><svg/onload=…>`) are escaped in rows, the branch datalist (initial and OOB), and the logs drawer; `javascript:` run URLs are never linked. Escaped upstream error strings are covered for GitHub here and for Bitbucket in `test_routes.py`. Mutation-checked: disabling webhook signature verification or adding `| safe` to the workflow option label fails these tests.
+- **`.env.example`:** both provider sections are blank by default, so an unedited copy fails fast with the "configure at least one provider" error rather than enabling Bitbucket with placeholder credentials; commented Bitbucket auth notes for Atlassian API Tokens (`basic`, all plans) vs Workspace Access Tokens (`bearer`, Premium), with the example's `BITBUCKET_AUTH_TYPE=basic` matching the recommended API Token (the code default remains `bearer` for backward compatibility); commented GitHub section (`GITHUB_TOKEN`, `GITHUB_OWNER`, `GITHUB_OWNER_TYPE`, `GITHUB_API_BASE`, `GITHUB_WEBHOOK_SECRET`). Verified to load as unconfigured (error), GitHub-only, and hybrid.
+- **`README.md`:** multi-provider description and features; upgrade note for Bitbucket-only installs, including App Password retirement (scheduled removal July 28, 2026) and migration to `email:api_token` with `basic`; updated Bitbucket auth docs leading with Atlassian API Tokens (`basic`, all plans) and marking Workspace Access Tokens (`bearer`) as Bitbucket Cloud Premium; fine-grained PAT permissions table (`Actions` read/write, `Contents` read, `Metadata` read) with least-privilege repository selection; classic PAT (`repo`, no `workflow` scope); discovery rules; GHES; API budget guidance; GitHub webhook setup (`application/json` required, Workflow runs / Workflow jobs / Pushes, `WEBHOOK_SECRET` fallback); configuration table with conditional provider variables and all `GITHUB_*` variables. Roadmap "In Progress" entry removed.
+- **`pyproject.toml`:** package description mentions GitHub Actions.
+- **`app/config.py`:** `BITBUCKET_TOKEN` / `BITBUCKET_AUTH_TYPE` field descriptions refer to Atlassian API Tokens instead of App Passwords.
+- **Tailwind build:** the pinned Tailwind `v4.0.9` standalone CLI (same as the Dockerfile) compiles `input.css` cleanly, and all 27 utility classes used only in `pipeboard.js` are present in `app.css`. Tailwind v4 auto-detection already finds `pipeboard.js` when building from the repo root; with auto-detection disabled those classes disappear, so the explicit `@source "./pipeboard.js"` keeps the build correct regardless of working directory.
+- **Live-browser check (headless Chromium, vendored htmx 2.0.4 + compiled `app.css`, mocked upstreams):** 22/22 functional checks passed. `#header-stats`, `#last-synced`, `#status-banner`, and `#known-branches` stay unique and outside `<table>`, and `#pipeline-tbody` holds only `<tr>` after initial render, GitHub/Bitbucket/All filter toggles, and three forced refreshes (closes Phase 4 review finding 3). The filter persists across refreshes; the branch datalist follows the filter; the GitHub modal preselects the workflow and renders choice/boolean selects with descriptions; an upstream `422` swaps into `#trigger-form-error` as text with the modal kept open; a successful dispatch closes the modal and toasts; the logs drawer loads the job log and the "Open in GitHub" link. The only console entry was Chrome's network log for the intentionally provoked `400`; there were no JS errors.
+
+### Not covered / follow-ups
+- **`docker compose build`** was not run (Docker daemon not running at verification time). The Tailwind and htmx stages were reproduced locally with the same pinned versions; run a full image build before release.
+- **Pre-existing (Bitbucket webhook):** `/api/webhooks/bitbucket` does not type-check the payload, so a JSON array body or a non-object `repository` raises `AttributeError` → `500` (the GitHub handler returns `400`/ignored). Low impact (requires a valid signature when `WEBHOOK_SECRET` is set), but worth aligning with the GitHub handler.
+- **Auth-type mismatch hint (Bitbucket):** an Atlassian API Token (`email:api_token`) sent with `BITBUCKET_AUTH_TYPE=bearer` fails with a generic `401`. Consider logging a startup warning when `bearer` is configured but the token looks like `email:token`, rather than changing the backward-compatible default.
+- **Unverified:** whether a single-repository Access Token (`bearer`) can list `GET /repositories/{workspace}` for discovery. The README note describes these tokens but has not been checked against the API.

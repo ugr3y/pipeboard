@@ -29,11 +29,16 @@ class Settings(BaseSettings):
     )
     bitbucket_token: str = Field(
         default="",
-        description="Workspace/Repository Access Token or App Password.",
+        description=(
+            "Atlassian API Token as 'email:api_token' (basic) or "
+            "Workspace Access Token (bearer, Premium)."
+        ),
     )
     bitbucket_auth_type: Literal["bearer", "basic"] = Field(
         default="bearer",
-        description="Authentication scheme: 'bearer' or 'basic'.",
+        description=(
+            "Auth scheme: 'basic' (Atlassian API Token) or 'bearer' (Workspace Access Token)."
+        ),
     )
     bitbucket_api_base: str = Field(
         default="https://api.bitbucket.org/2.0",

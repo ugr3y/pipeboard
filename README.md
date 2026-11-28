@@ -1,17 +1,20 @@
 # PipeBoard
 
-**PipeBoard** is a lightweight, self-hosted, open-source web dashboard for monitoring and triggering **Bitbucket Cloud Pipelines** across an entire workspace.
+**PipeBoard** is a lightweight, self-hosted, open-source web dashboard for monitoring and triggering **Bitbucket Cloud Pipelines** and **GitHub Actions** workflows. Run it against Bitbucket only, GitHub only, or both side-by-side in one unified view.
 
 It ships as a single Docker container with zero external database dependencies (local SQLite in WAL mode) and zero Node.js runtime requirements (FastAPI + Jinja2 + HTMX + Tailwind CSS).
 
 ## Features
 
-- **Single-Pane Workspace Dashboard:** View latest build status, branch, custom pipeline badge, short commit hash, author, duration, and relative timestamps for every repository with Bitbucket Pipelines enabled.
-- **Dynamic Pipeline Trigger Modal:** Fetches available branches and parses `bitbucket-pipelines.yml` on the fly to discover `custom` pipelines, pre-populate YAML-defined variables (including defaults and `allowed-values`), and add ad-hoc or secured variables.
-- **Build History & Step Logs Drawer:** Inspect the last 5 pipeline runs per repository, browse step statuses, and view ANSI-cleaned monospace terminal logs with automatic live tailing for running steps.
-- **Smart Rate-Limit Protection:** Three-tier background poller polls active runs frequently (`POLL_INTERVAL_ACTIVE`), idle repos gently (`POLL_INTERVAL_IDLE`) behind an `asyncio.Semaphore(5)`, skips repos without `bitbucket-pipelines.yml` (re-probing hourly), and backs off automatically on HTTP `429`.
-- **Optional Webhooks:** Expose `POST /api/webhooks/bitbucket` for instant repository refreshes on Bitbucket push/pipeline events, with optional HMAC signature validation (`WEBHOOK_SECRET`).
-- **Security Controls:** Optional HTTP Basic Auth (`DASHBOARD_PASSWORD`) across all UI/API routes (while keeping `/health` open for probes) and `READ_ONLY_MODE=true` to disable all pipeline triggers.
+- **Single-Pane Multi-Provider Dashboard:** One row per repository showing latest run status, branch, custom pipeline or workflow name badge, short commit hash, author, duration, and relative timestamps. Covers every Bitbucket repository with `bitbucket-pipelines.yml` and every GitHub repository with active `.github/workflows/*.yml` workflows. When both providers are enabled, provider badges and an `All | Bitbucket | GitHub` filter appear.
+- **Dynamic Trigger Modal:**
+  - **Bitbucket:** Parses `bitbucket-pipelines.yml` on the selected branch to discover `custom` pipelines. It pre-populates YAML-defined variables, including defaults and `allowed-values`, and lets you add ad-hoc or secured variables.
+  - **GitHub Actions:** Lists workflows with an `on: workflow_dispatch` trigger on the selected branch and renders their typed `inputs` (`string`, `choice`, `boolean`, `environment`) with defaults, required markers, and descriptions.
+- **Re-runs:** Bitbucket re-triggers the branch or custom pipeline. GitHub uses the native workflow re-run API for the displayed run.
+- **Run History & Logs Drawer:** Inspect recent runs per repository, browse steps or jobs, and view ANSI-cleaned terminal logs. Bitbucket step logs live-tail while running. GitHub job logs appear once each job finishes (GitHub only publishes them then), and the drawer waits for them automatically.
+- **Smart Rate-Limit Protection:** A three-tier background poller per provider polls active runs frequently (`POLL_INTERVAL_ACTIVE`) and idle repositories gently (`POLL_INTERVAL_IDLE`), with bounded concurrency. It skips repositories without pipelines or workflows (re-probing hourly) and backs off on HTTP `429` or GitHub's rate-limited `403`. Each provider backs off independently, so one never stalls the other.
+- **Optional Webhooks:** `POST /api/webhooks/bitbucket` and `POST /api/webhooks/github` trigger near-instant repository refreshes, with HMAC signature validation.
+- **Security Controls:** Optional HTTP Basic Auth (`DASHBOARD_PASSWORD`) across all UI/API routes, with `/health` left open for probes. Also includes `READ_ONLY_MODE=true` to disable triggers and re-runs, CSRF protection on state-changing routes, and consistent enforcement of the configured workspace, owner, and `REPO_FILTER_REGEX` scope.
 
 ---
 
@@ -25,7 +28,10 @@ cd pipeboard
 cp .env.example .env
 ```
 
-2. Edit `.env` with your Bitbucket Cloud workspace slug and access token (see [Bitbucket Token Permissions](#bitbucket-token-permissions) below).
+2. Edit `.env` and configure **at least one** provider:
+   - **Bitbucket Cloud:** `BITBUCKET_WORKSPACE` + `BITBUCKET_TOKEN` (see [Bitbucket Token Permissions](#bitbucket-token-permissions)).
+   - **GitHub Actions:** `GITHUB_TOKEN`, and optionally `GITHUB_OWNER` (see [GitHub Token Permissions](#github-token-permissions)).
+   - **Both:** set all of the above. Leave a provider's variables empty to disable it.
 
 3. Start PipeBoard:
 
@@ -35,18 +41,39 @@ docker compose up -d --build
 
 4. Open `http://localhost:8000` in your browser.
 
+> **Upgrading from a Bitbucket-only install?** No PipeBoard configuration changes are required. Existing `.env` files keep working, and the SQLite database is migrated automatically on startup. Add `GITHUB_TOKEN` whenever you're ready to enable GitHub Actions.
+>
+> **Still using a Bitbucket App Password?** Atlassian has retired App Passwords (removal scheduled for July 28, 2026), so `username:app_password` credentials no longer authenticate. Create an [Atlassian API Token](#option-1-atlassian-api-token-all-plans--recommended-for-free--standard) and set `BITBUCKET_TOKEN=your_atlassian_email:api_token`, keeping `BITBUCKET_AUTH_TYPE=basic`. Note that the username part changes from your Bitbucket username to your Atlassian account email.
+
 ---
 
 ## Bitbucket Token Permissions
 
-PipeBoard works best with a **Bitbucket Cloud Workspace Access Token** (recommended, `BITBUCKET_AUTH_TYPE=bearer`), or an App Password / API token (`BITBUCKET_AUTH_TYPE=basic`).
+PipeBoard supports two Bitbucket Cloud authentication modes:
 
-### Creating a Workspace Access Token (Recommended)
+- **Atlassian API Token (`BITBUCKET_AUTH_TYPE=basic`)** — works on **all Bitbucket Cloud plans** (Free, Standard, and Premium) and replaces legacy App Passwords.
+- **Workspace Access Token (`BITBUCKET_AUTH_TYPE=bearer`)** — requires a **Bitbucket Cloud Premium** plan.
+
+### Option 1: Atlassian API Token (All Plans — Recommended for Free & Standard)
+1. Go to your Atlassian account security settings (`https://id.atlassian.com/manage-profile/security/api-tokens`) and choose **Create API token with scopes** → **Bitbucket**.
+2. Grant the minimum required scopes:
+   - **`read:repository:bitbucket`**: required to list repositories, branches, and fetch `bitbucket-pipelines.yml`.
+   - **`read:pipeline:bitbucket`**: required to list pipeline runs, steps, and fetch step logs.
+   - **`write:pipeline:bitbucket`**: required to trigger and re-run pipelines *(omit if running with `READ_ONLY_MODE=true`)*.
+3. Set in `.env`:
+   ```env
+   BITBUCKET_WORKSPACE=your-workspace-slug
+   BITBUCKET_AUTH_TYPE=basic
+   BITBUCKET_TOKEN=your_atlassian_email@example.com:your_atlassian_api_token
+   ```
+   *(PipeBoard accepts either `email:api_token` or a pre-encoded Base64 string.)*
+
+### Option 2: Workspace Access Token (Bitbucket Cloud Premium Plan)
 1. In Bitbucket Cloud, navigate to **Workspace settings → Access tokens → Create Workspace Access Token**.
 2. Grant the minimum required scopes:
-   - **`repository:read`** — required to list repositories, branches, and fetch `bitbucket-pipelines.yml`.
-   - **`pipeline:read`** — required to list pipeline runs, steps, and fetch step logs.
-   - **`pipeline:write`** — required to trigger and re-run pipelines *(omit if running with `READ_ONLY_MODE=true`)*.
+   - **`repository:read`**: required to list repositories, branches, and fetch `bitbucket-pipelines.yml`.
+   - **`pipeline:read`**: required to list pipeline runs, steps, and fetch step logs.
+   - **`pipeline:write`**: required to trigger and re-run pipelines *(omit if running with `READ_ONLY_MODE=true`)*.
 3. Set in `.env`:
    ```env
    BITBUCKET_WORKSPACE=your-workspace-slug
@@ -54,33 +81,73 @@ PipeBoard works best with a **Bitbucket Cloud Workspace Access Token** (recommen
    BITBUCKET_AUTH_TYPE=bearer
    ```
 
-### Using Basic Auth (App Password)
-If you use an App Password instead of a Workspace Access Token:
+*(Note: Single-repo **Repository Access Tokens** do not work with PipeBoard because repository discovery queries `GET /2.0/repositories/{workspace}`, which returns `403 Forbidden` for repo-scoped tokens. Use an **Atlassian API Token** on Free and Standard plans.)*
+
+---
+
+## GitHub Token Permissions
+
+### Fine-Grained Personal Access Token (Recommended)
+1. In GitHub, go to **Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token**.
+2. **Resource owner:** the organization or user whose repositories PipeBoard should show. Organizations may require an admin to approve the token.
+3. **Repository access:** prefer **Only select repositories** and pick the repositories you want on the dashboard. This is especially important when `GITHUB_OWNER` is left empty, because PipeBoard then shows *every* repository the token can access.
+4. **Repository permissions** (least privilege):
+
+   | Permission | Access | Used for |
+   | :--- | :--- | :--- |
+   | **Actions** | Read and write | Listing workflows, runs, jobs, and logs (read); `workflow_dispatch` and re-runs (write). Use **Read-only** with `READ_ONLY_MODE=true`. |
+   | **Contents** | Read-only | Listing branches and reading `.github/workflows/*.yml` to discover `workflow_dispatch` inputs. |
+   | **Metadata** | Read-only | Repository discovery (selected automatically). |
+
+5. Set in `.env`:
+   ```env
+   GITHUB_TOKEN=github_pat_11AB...
+   GITHUB_OWNER=your-org          # optional; omit to show all repos the token can access
+   GITHUB_OWNER_TYPE=auto         # auto | org | user
+   ```
+
+### Classic Personal Access Token
+Classic tokens work but cannot be limited to specific repositories. Grant the **`repo`** scope, which is required for private repositories and for triggering or re-running workflows. The `workflow` scope is **not** needed because PipeBoard never edits workflow files. Pair a classic token with `GITHUB_OWNER` and/or `REPO_FILTER_REGEX` to keep the dashboard focused.
+
+### Repository Discovery
+- **`GITHUB_OWNER` set:** PipeBoard lists that owner's repositories. With `GITHUB_OWNER_TYPE=auto` (default), it detects whether the owner is an organization or a user. If `GITHUB_OWNER` is your own login, PipeBoard includes your private repositories too. For another user's account, GitHub only exposes their public repositories.
+- **`GITHUB_OWNER` empty:** PipeBoard lists every repository accessible to the token. In both cases, repositories are then filtered by `REPO_FILTER_REGEX`, which is matched against the repository name and `owner/repo`.
+
+Only repositories with at least one **active** workflow appear on the dashboard.
+
+### GitHub Enterprise Server
+Point `GITHUB_API_BASE` at your instance's REST API:
 ```env
-BITBUCKET_AUTH_TYPE=basic
-BITBUCKET_TOKEN=your_username:your_app_password
+GITHUB_API_BASE=https://github.example.com/api/v3
 ```
-*(PipeBoard accepts either `username:app_password` or a pre-encoded Base64 string.)*
+
+### API Budget
+Personal access tokens get 5,000 GitHub REST requests per hour. Each repository refresh costs one request, so a large account polled at short intervals can approach that limit. PipeBoard backs off automatically and shows a banner when that happens. Raise `POLL_INTERVAL_IDLE`, narrow discovery with `GITHUB_OWNER` / `REPO_FILTER_REGEX`, or enable [webhooks](#optional-github-webhook-setup) to reduce polling.
 
 ---
 
 ## Configuration Reference
 
-All configuration is loaded from environment variables (or `.env`):
+All configuration is loaded from environment variables (or `.env`). At least one provider must be configured.
 
 | Variable | Required | Default | Description |
 | :--- | :---: | :--- | :--- |
-| `BITBUCKET_WORKSPACE` | **Yes** | — | Bitbucket Cloud workspace slug. |
-| `BITBUCKET_TOKEN` | **Yes** | — | Workspace/Repo Access Token (`bearer`) or `user:app_password` (`basic`). |
-| `BITBUCKET_AUTH_TYPE` | No | `bearer` | `bearer` or `basic`. |
-| `POLL_INTERVAL_ACTIVE` | No | `15` | Poll interval (seconds) for repos with `IN_PROGRESS` or `PENDING` runs. |
-| `POLL_INTERVAL_IDLE` | No | `180` | Poll interval (seconds) for idle repos and workspace discovery. |
+| `BITBUCKET_WORKSPACE` | For Bitbucket | — | Bitbucket Cloud workspace slug. Set together with `BITBUCKET_TOKEN` to enable Bitbucket. |
+| `BITBUCKET_TOKEN` | For Bitbucket | — | Atlassian API Token as `email:api_token` (`basic`, all plans) or Workspace Access Token (`bearer`, Premium). |
+| `BITBUCKET_AUTH_TYPE` | No | `bearer` | `basic` (Atlassian API Token, all plans) or `bearer` (Workspace Access Token, Premium). |
+| `GITHUB_TOKEN` | For GitHub | — | Fine-grained or classic PAT. Setting it enables GitHub Actions. |
+| `GITHUB_OWNER` | No | — | Org or user login to scope discovery. Empty = all repositories accessible to the token. |
+| `GITHUB_OWNER_TYPE` | No | `auto` | `auto`, `org`, or `user`. |
+| `GITHUB_API_BASE` | No | `https://api.github.com` | GitHub REST API base URL (override for GitHub Enterprise Server). |
+| `GITHUB_WEBHOOK_SECRET` | No | — | HMAC secret for `POST /api/webhooks/github`. Falls back to `WEBHOOK_SECRET` if empty. |
+| `POLL_INTERVAL_ACTIVE` | No | `15` | Poll interval (seconds) for repos with running or pending runs (min `5`). |
+| `POLL_INTERVAL_IDLE` | No | `180` | Poll interval (seconds) for idle repos and repository discovery (min `15`). |
 | `DASHBOARD_USERNAME` | No | `admin` | HTTP Basic Auth username (used when `DASHBOARD_PASSWORD` is set). |
 | `DASHBOARD_PASSWORD` | No | — | If set, protects all UI and API routes with HTTP Basic Auth. |
-| `WEBHOOK_SECRET` | No | — | Optional HMAC secret for verifying Bitbucket webhook deliveries (`X-Hub-Signature`). |
-| `READ_ONLY_MODE` | No | `false` | If `true`, hides trigger/re-run buttons and rejects `POST` trigger API calls with `403`. |
+| `WEBHOOK_SECRET` | No | — | HMAC secret for `POST /api/webhooks/bitbucket` (and GitHub, if `GITHUB_WEBHOOK_SECRET` is empty). |
+| `READ_ONLY_MODE` | No | `false` | If `true`, hides trigger/re-run buttons and rejects trigger/re-run API calls with `403`. |
 | `DATABASE_PATH` | No | `/data/pipeboard.db` | Local SQLite database file path. |
-| `REPO_FILTER_REGEX` | No | `.*` | Regex to include only matching repository slugs (e.g. `^(api\|web)-`). |
+| `REPO_FILTER_REGEX` | No | `.*` | Regex to include only matching repositories (e.g. `^(api\|web)-`). Matched against the slug, and for GitHub also `owner/repo`. |
 | `LOG_LEVEL` | No | `INFO` | Python logging level (`DEBUG`, `INFO`, `WARNING`, `ERROR`). |
 
 ---
@@ -95,7 +162,23 @@ For near-instant updates when commits are pushed or pipelines start:
    - **Secret:** Same value as `WEBHOOK_SECRET`
    - **Triggers:** `Repository: Push` (and optionally build/pipeline events).
 
-When `WEBHOOK_SECRET` is configured, PipeBoard verifies the `X-Hub-Signature-256` / `X-Hub-Signature` HMAC header directly so webhooks work cleanly even when `DASHBOARD_PASSWORD` is enabled.
+When `WEBHOOK_SECRET` is configured, PipeBoard verifies the `X-Hub-Signature-256` / `X-Hub-Signature` HMAC header directly, so webhooks work even when `DASHBOARD_PASSWORD` is enabled.
+
+---
+
+## Optional GitHub Webhook Setup
+
+For near-instant updates when workflows start, finish, or code is pushed:
+
+1. Generate a random secret (e.g. `openssl rand -hex 32`) and set `GITHUB_WEBHOOK_SECRET` in `.env`.
+2. In GitHub, add a webhook at the **organization** level (**Settings → Webhooks → Add webhook**) to cover every repository, or on individual repositories:
+   - **Payload URL:** `https://your-pipeboard-host/api/webhooks/github`
+   - **Content type:** `application/json` *(required)*
+   - **Secret:** Same value as `GITHUB_WEBHOOK_SECRET`
+   - **Events:** *Let me select individual events* → **Workflow runs**, **Workflow jobs**, and **Pushes**.
+3. GitHub sends a `ping` on creation. A green check under **Recent Deliveries** confirms PipeBoard accepted the signature.
+
+PipeBoard verifies `X-Hub-Signature-256` on every delivery, so webhooks work even when `DASHBOARD_PASSWORD` is enabled. Events for repositories outside `GITHUB_OWNER` or `REPO_FILTER_REGEX` are acknowledged and ignored. If no webhook secret is configured but `DASHBOARD_PASSWORD` is set, deliveries must instead carry Basic Auth credentials in the URL (`https://user:pass@host/...`).
 
 ---
 
@@ -121,11 +204,7 @@ ruff check app tests
 pytest
 ```
 
----
-
-## Roadmap / Upcoming Features
-
-- **GitHub Actions Support (In Progress):** Monitor and trigger GitHub Actions workflows alongside Bitbucket Cloud Pipelines in the same unified dashboard (Bitbucket-only, GitHub-only, or both side-by-side), including `workflow_dispatch` inputs, job logs, native re-runs, and GitHub webhook support.
+All upstream APIs are mocked with `httpx.MockTransport`, so the test suite needs no credentials or network access. `tests/test_integration.py` holds the end-to-end flows (GitHub-only, hybrid, `workflow_dispatch`, webhooks, and XSS regressions).
 
 ---
 
