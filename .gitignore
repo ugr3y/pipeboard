@@ -1,0 +1,51 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Local environment & data
+.env
+.env.local
+data/
+*.db
+*.db-shm
+*.db-wal
+
+# Editors & OS
+.DS_Store
+.vscode/
+.idea/
+*.swp
+
+# Specs, requirements & agentic / AI assistant files (keep local only)
+AGENTS.md
+CLAUDE.md
+GEMINI.md
+SPEC.md
+SPECS.md
+REQUIREMENTS.md
+PRD.md
+*implementation_plan*.md
+*.plan.md
+docs/specs/
+.agent/
+.agents/
+.antigravity/
+.claude/
+.cursor/
+.cursorrules
+.gemini/
+.windsurf/
+.windsurfrules
+

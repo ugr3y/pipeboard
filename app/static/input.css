@@ -1,0 +1,54 @@
+@import "tailwindcss";
+@source "../templates";
+@source "../templating.py";
+@source "../routes";
+
+:root {
+  color-scheme: dark;
+}
+
+/* Native dialog styling */
+dialog.pb-dialog {
+  color: inherit;
+  background: transparent;
+  border: none;
+  padding: 0;
+  max-width: 100vw;
+  max-height: 100vh;
+}
+
+dialog.pb-dialog::backdrop {
+  background: rgb(2 6 23 / 0.78);
+  backdrop-filter: blur(4px);
+}
+
+/* HTMX loading indicator helpers */
+.htmx-indicator {
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 150ms ease;
+}
+
+.htmx-request .htmx-indicator,
+.htmx-request.htmx-indicator {
+  opacity: 1;
+}
+
+/* Subtle dark scrollbars */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: rgb(15 23 42);
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgb(51 65 85);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgb(71 85 105);
+}

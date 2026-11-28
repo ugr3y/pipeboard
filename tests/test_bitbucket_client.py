@@ -1,0 +1,259 @@
+"""Unit tests for the async Bitbucket Cloud REST API v2.0 client."""
+
+from __future__ import annotations
+
+import json
+
+import httpx
+import pytest
+
+from app.bitbucket_client import (
+    BitbucketClient,
+    BitbucketRateLimitError,
+    normalize_bitbucket_status,
+)
+from app.models import PipelineStatus, TriggerVariableInput
+from tests.conftest import make_settings
+
+
+@pytest.mark.asyncio
+async def test_list_repositories_pagination_and_regex_filter():
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(str(request.url))
+        assert request.headers["Authorization"] == "Bearer secret-token"
+        if "page=2" in str(request.url):
+            return httpx.Response(
+                200,
+                json={
+                    "values": [
+                        {
+                            "slug": "svc-billing",
+                            "uuid": "{r3}",
+                            "name": "Billing Service",
+                            "full_name": "acme-workspace/svc-billing",
+                            "mainbranch": {"name": "master"},
+                            "links": {
+                                "html": {"href": "https://bitbucket.org/acme-workspace/svc-billing"}
+                            },
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "values": [
+                    {
+                        "slug": "svc-auth",
+                        "uuid": "{r1}",
+                        "name": "Auth Service",
+                        "full_name": "acme-workspace/svc-auth",
+                        "mainbranch": {"name": "main"},
+                        "links": {"html": {"href": "https://bitbucket.org/acme-workspace/svc-auth"}},
+                    },
+                    {
+                        "slug": "legacy-docs",
+                        "uuid": "{r2}",
+                        "name": "Legacy Docs",
+                        "full_name": "acme-workspace/legacy-docs",
+                    },
+                ],
+                "next": "https://api.bitbucket.org/2.0/repositories/acme-workspace?pagelen=100&page=2",
+            },
+        )
+
+    settings = make_settings(repo_filter_regex=r"^svc-")
+    async with BitbucketClient(settings, transport=httpx.MockTransport(handler)) as client:
+        repos = await client.list_repositories()
+
+    assert len(calls) == 2
+    assert [r.slug for r in repos] == ["svc-auth", "svc-billing"]
+    assert repos[1].mainbranch == "master"
+
+
+@pytest.mark.asyncio
+async def test_list_pipelines_and_status_normalization():
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.endswith("/repositories/acme-workspace/svc-auth/pipelines/")
+        return httpx.Response(
+            200,
+            json={
+                "values": [
+                    {
+                        "uuid": "{pipe-1}",
+                        "build_number": 42,
+                        "state": {"name": "COMPLETED", "result": {"name": "SUCCESSFUL"}},
+                        "target": {
+                            "ref_type": "branch",
+                            "ref_name": "main",
+                            "selector": {"type": "custom", "pattern": "deploy-staging"},
+                            "commit": {
+                                "hash": "abc1234567890",
+                                "message": "Fix auth bug\nMore details",
+                            },
+                        },
+                        "creator": {"display_name": "Jane Doe"},
+                        "created_on": "2026-11-28T09:00:00Z",
+                        "completed_on": "2026-11-28T09:02:15Z",
+                        "duration_in_seconds": 135,
+                    }
+                ]
+            },
+        )
+
+    async with BitbucketClient(make_settings(), transport=httpx.MockTransport(handler)) as client:
+        runs = await client.list_pipelines("svc-auth")
+
+    assert len(runs) == 1
+    run = runs[0]
+    assert run.uuid == "{pipe-1}"
+    assert run.build_number == 42
+    assert run.status == PipelineStatus.SUCCESSFUL
+    assert run.is_custom is True
+    assert run.selector_pattern == "deploy-staging"
+    assert run.short_commit == "abc1234"
+    assert run.commit_subject == "Fix auth bug"
+    assert run.creator_name == "Jane Doe"
+    assert run.duration_seconds == 135
+
+
+@pytest.mark.asyncio
+async def test_get_pipelines_yaml_handles_404():
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "no-pipelines" in request.url.path:
+            return httpx.Response(404, json={"error": {"message": "Not found"}})
+        return httpx.Response(
+            200,
+            text="pipelines:\n  default:\n    - step:\n        script: [echo hi]",
+        )
+
+    async with BitbucketClient(make_settings(), transport=httpx.MockTransport(handler)) as client:
+        assert await client.get_pipelines_yaml("no-pipelines", "main") is None
+        content = await client.get_pipelines_yaml("has-pipelines", "main")
+        assert content is not None and "pipelines:" in content
+
+
+@pytest.mark.asyncio
+async def test_trigger_custom_pipeline_with_variables():
+    captured_body: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal captured_body
+        assert request.method == "POST"
+        captured_body = json.loads(request.content.decode("utf-8"))
+        return httpx.Response(
+            201,
+            json={
+                "uuid": "{new-pipe}",
+                "build_number": 99,
+                "state": {"name": "PENDING"},
+                "target": captured_body["target"],
+            },
+        )
+
+    async with BitbucketClient(make_settings(), transport=httpx.MockTransport(handler)) as client:
+        run = await client.trigger_pipeline(
+            "svc-auth",
+            branch="main",
+            custom_pipeline="deploy-staging",
+            variables=[TriggerVariableInput(key="DEPLOY_ENV", value="staging", secured=False)],
+        )
+
+    assert captured_body == {
+        "target": {
+            "ref_type": "branch",
+            "type": "pipeline_ref_target",
+            "ref_name": "main",
+            "selector": {"type": "custom", "pattern": "deploy-staging"},
+        },
+        "variables": [{"key": "DEPLOY_ENV", "value": "staging", "secured": False}],
+    }
+    assert run.build_number == 99
+    assert run.status == PipelineStatus.PENDING
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_429_retries_then_succeeds():
+    attempts = 0
+    rate_limit_delays: list[float] = []
+
+    async def on_rl(delay: float) -> None:
+        rate_limit_delays.append(delay)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(429, headers={"Retry-After": "0"})
+        return httpx.Response(200, json={"values": [{"name": "main"}, {"name": "develop"}]})
+
+    async with BitbucketClient(
+        make_settings(),
+        transport=httpx.MockTransport(handler),
+        max_retries=2,
+        base_backoff=0.01,
+        on_rate_limit=on_rl,
+    ) as client:
+        branches = await client.list_branches("svc-auth")
+
+    assert attempts == 2
+    assert branches == ["main", "develop"]
+    assert len(rate_limit_delays) == 1
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_429_exhausted_raises():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(429, headers={"Retry-After": "0"})
+
+    async with BitbucketClient(
+        make_settings(),
+        transport=httpx.MockTransport(handler),
+        max_retries=1,
+        base_backoff=0.01,
+    ) as client:
+        with pytest.raises(BitbucketRateLimitError):
+            await client.list_branches("svc-auth")
+
+
+@pytest.mark.asyncio
+async def test_steps_and_ansi_stripped_logs():
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/steps/"):
+            return httpx.Response(
+                200,
+                json={
+                    "values": [
+                        {
+                            "uuid": "{step-1}",
+                            "name": "Build & Test",
+                            "state": {"name": "COMPLETED", "result": {"name": "SUCCESSFUL"}},
+                            "duration_in_seconds": 45,
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(200, text="\x1b[32mPASSED\x1b[0m all tests\n")
+
+    async with BitbucketClient(make_settings(), transport=httpx.MockTransport(handler)) as client:
+        steps = await client.list_pipeline_steps("svc-auth", "{pipe-1}")
+        assert len(steps) == 1
+        assert steps[0].name == "Build & Test"
+        assert steps[0].status == PipelineStatus.SUCCESSFUL
+
+        log_text = await client.get_step_log("svc-auth", "{pipe-1}", "{step-1}")
+        assert log_text == "PASSED all tests\n"
+
+
+def test_normalize_bitbucket_status_variants():
+    running = normalize_bitbucket_status({"name": "IN_PROGRESS", "stage": {"name": "RUNNING"}})
+    paused = normalize_bitbucket_status({"name": "IN_PROGRESS", "stage": {"name": "PAUSED"}})
+    failed = normalize_bitbucket_status({"name": "COMPLETED", "result": {"name": "FAILED"}})
+    stopped = normalize_bitbucket_status({"name": "COMPLETED", "result": {"name": "STOPPED"}})
+
+    assert running[0] == PipelineStatus.IN_PROGRESS
+    assert paused[0] == PipelineStatus.PAUSED
+    assert failed[0] == PipelineStatus.FAILED
+    assert stopped[0] == PipelineStatus.STOPPED

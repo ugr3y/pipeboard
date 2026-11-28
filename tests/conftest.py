@@ -1,0 +1,33 @@
+"""Shared pytest fixtures for PipeBoard tests."""
+
+from __future__ import annotations
+
+import pytest_asyncio
+
+from app.config import Settings
+from app.database import Database
+
+
+@pytest_asyncio.fixture
+async def db():
+    """Provide a fresh in-memory SQLite Database instance for each test."""
+    database = Database(":memory:")
+    await database.connect()
+    try:
+        yield database
+    finally:
+        await database.close()
+
+
+def make_settings(**overrides: object) -> Settings:
+    """Create a Settings instance without reading any local .env file."""
+    defaults: dict[str, object] = {
+        "bitbucket_workspace": "acme-workspace",
+        "bitbucket_token": "secret-token",
+        "bitbucket_auth_type": "bearer",
+        "database_path": ":memory:",
+        "poll_interval_active": 15,
+        "poll_interval_idle": 180,
+    }
+    defaults.update(overrides)
+    return Settings(_env_file=None, **defaults)  # type: ignore[arg-type]

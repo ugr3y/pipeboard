@@ -1,0 +1,562 @@
+"""Async SQLite persistence layer for caching repositories, pipelines, and app state."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import UTC, datetime
+from pathlib import Path
+
+import aiosqlite
+
+from app.models import (
+    ACTIVE_STATUSES,
+    FAILED_STATUSES,
+    DashboardSummary,
+    PipelineRun,
+    PipelineStatus,
+    RepoDashboardItem,
+    Repository,
+)
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS repositories (
+    slug TEXT PRIMARY KEY,
+    uuid TEXT NOT NULL DEFAULT '',
+    name TEXT NOT NULL,
+    full_name TEXT NOT NULL DEFAULT '',
+    mainbranch TEXT NOT NULL DEFAULT 'main',
+    web_url TEXT NOT NULL DEFAULT '',
+    has_pipelines INTEGER DEFAULT NULL,
+    pipelines_checked_at TEXT DEFAULT NULL,
+    last_polled_at TEXT DEFAULT NULL,
+    is_active_run INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS pipelines (
+    uuid TEXT PRIMARY KEY,
+    repo_slug TEXT NOT NULL,
+    build_number INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    raw_state TEXT NOT NULL DEFAULT '',
+    raw_result TEXT DEFAULT NULL,
+    raw_stage TEXT DEFAULT NULL,
+    ref_type TEXT DEFAULT NULL,
+    ref_name TEXT DEFAULT NULL,
+    selector_type TEXT DEFAULT NULL,
+    selector_pattern TEXT DEFAULT NULL,
+    commit_hash TEXT DEFAULT NULL,
+    commit_message TEXT DEFAULT NULL,
+    creator_name TEXT DEFAULT NULL,
+    created_on TEXT DEFAULT NULL,
+    completed_on TEXT DEFAULT NULL,
+    duration_seconds INTEGER DEFAULT NULL,
+    target_json TEXT DEFAULT NULL,
+    synced_at TEXT NOT NULL,
+    FOREIGN KEY (repo_slug) REFERENCES repositories(slug) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_pipelines_repo_build
+    ON pipelines (repo_slug, build_number DESC);
+
+CREATE INDEX IF NOT EXISTS idx_pipelines_repo_created
+    ON pipelines (repo_slug, created_on DESC);
+
+CREATE TABLE IF NOT EXISTS app_state (
+    key TEXT PRIMARY KEY,
+    value TEXT DEFAULT NULL,
+    updated_at TEXT NOT NULL
+);
+"""
+
+
+def utc_now_iso() -> str:
+    """Return the current UTC timestamp as an ISO 8601 string."""
+    return datetime.now(UTC).isoformat()
+
+
+class Database:
+    """Async SQLite wrapper using WAL mode and serialized writes."""
+
+    def __init__(self, db_path: str) -> None:
+        self.db_path = db_path
+        self._conn: aiosqlite.Connection | None = None
+        self._write_lock = asyncio.Lock()
+
+    async def connect(self) -> None:
+        """Open the SQLite connection, enable WAL mode, and initialize tables."""
+        if self.db_path != ":memory:":
+            Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
+        self._conn = await aiosqlite.connect(self.db_path)
+        self._conn.row_factory = aiosqlite.Row
+        await self._conn.execute("PRAGMA journal_mode=WAL;")
+        await self._conn.execute("PRAGMA foreign_keys=ON;")
+        await self._conn.execute("PRAGMA busy_timeout=5000;")
+        await self._conn.executescript(SCHEMA_SQL)
+        await self._conn.commit()
+
+    async def close(self) -> None:
+        """Close the underlying SQLite connection."""
+        if self._conn is not None:
+            await self._conn.close()
+            self._conn = None
+
+    @property
+    def conn(self) -> aiosqlite.Connection:
+        if self._conn is None:
+            raise RuntimeError("Database is not connected. Call await db.connect() first.")
+        return self._conn
+
+    @staticmethod
+    def _row_to_repo(row: aiosqlite.Row) -> Repository:
+        has_pipelines_val = row["has_pipelines"]
+        has_pipelines = None if has_pipelines_val is None else bool(has_pipelines_val)
+        return Repository(
+            slug=row["slug"],
+            uuid=row["uuid"],
+            name=row["name"],
+            full_name=row["full_name"],
+            mainbranch=row["mainbranch"],
+            web_url=row["web_url"],
+            has_pipelines=has_pipelines,
+            pipelines_checked_at=row["pipelines_checked_at"],
+            last_polled_at=row["last_polled_at"],
+            is_active_run=bool(row["is_active_run"]),
+            updated_at=row["updated_at"],
+        )
+
+    @staticmethod
+    def _row_to_pipeline(row: aiosqlite.Row) -> PipelineRun:
+        try:
+            status = PipelineStatus(row["status"])
+        except ValueError:
+            status = PipelineStatus.UNKNOWN
+        return PipelineRun(
+            uuid=row["uuid"],
+            repo_slug=row["repo_slug"],
+            build_number=row["build_number"],
+            status=status,
+            raw_state=row["raw_state"],
+            raw_result=row["raw_result"],
+            raw_stage=row["raw_stage"],
+            ref_type=row["ref_type"],
+            ref_name=row["ref_name"],
+            selector_type=row["selector_type"],
+            selector_pattern=row["selector_pattern"],
+            commit_hash=row["commit_hash"],
+            commit_message=row["commit_message"],
+            creator_name=row["creator_name"],
+            created_on=row["created_on"],
+            completed_on=row["completed_on"],
+            duration_seconds=row["duration_seconds"],
+            target_json=row["target_json"],
+            synced_at=row["synced_at"],
+        )
+
+    async def upsert_repositories(self, repos: list[Repository]) -> None:
+        """Insert or update repository metadata while preserving pipeline probe state."""
+        if not repos:
+            return
+        now = utc_now_iso()
+        async with self._write_lock:
+            await self.conn.executemany(
+                """
+                INSERT INTO repositories (
+                    slug, uuid, name, full_name, mainbranch, web_url,
+                    has_pipelines, pipelines_checked_at, last_polled_at, is_active_run, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(slug) DO UPDATE SET
+                    uuid = excluded.uuid,
+                    name = excluded.name,
+                    full_name = excluded.full_name,
+                    mainbranch = excluded.mainbranch,
+                    web_url = excluded.web_url,
+                    updated_at = excluded.updated_at
+                """,
+                [
+                    (
+                        r.slug,
+                        r.uuid,
+                        r.name,
+                        r.full_name,
+                        r.mainbranch,
+                        r.web_url,
+                        None if r.has_pipelines is None else int(r.has_pipelines),
+                        r.pipelines_checked_at,
+                        r.last_polled_at,
+                        int(r.is_active_run),
+                        r.updated_at or now,
+                    )
+                    for r in repos
+                ],
+            )
+            await self.conn.commit()
+
+    async def prune_missing_repositories(self, active_slugs: set[str]) -> int:
+        """Remove repositories no longer present in the workspace or matching the regex filter."""
+        async with self._write_lock:
+            if not active_slugs:
+                cursor = await self.conn.execute("DELETE FROM repositories")
+                await self.conn.commit()
+                return cursor.rowcount
+            placeholders = ",".join("?" for _ in active_slugs)
+            cursor = await self.conn.execute(
+                f"DELETE FROM repositories WHERE slug NOT IN ({placeholders})",
+                tuple(active_slugs),
+            )
+            await self.conn.commit()
+            return cursor.rowcount
+
+    async def get_repository(self, slug: str) -> Repository | None:
+        """Fetch a single repository by slug."""
+        async with self.conn.execute(
+            "SELECT * FROM repositories WHERE slug = ?",
+            (slug,),
+        ) as cursor:
+            row = await cursor.fetchone()
+        return self._row_to_repo(row) if row else None
+
+    async def list_repositories(self, has_pipelines: bool | None = None) -> list[Repository]:
+        """List all cached repositories, optionally filtered by has_pipelines flag."""
+        if has_pipelines is None:
+            query = "SELECT * FROM repositories ORDER BY LOWER(name) ASC"
+            params: tuple[object, ...] = ()
+        else:
+            query = "SELECT * FROM repositories WHERE has_pipelines = ? ORDER BY LOWER(name) ASC"
+            params = (int(has_pipelines),)
+        async with self.conn.execute(query, params) as cursor:
+            rows = await cursor.fetchall()
+        return [self._row_to_repo(row) for row in rows]
+
+    async def update_repo_pipeline_status(
+        self,
+        slug: str,
+        has_pipelines: bool,
+        checked_at: str | None = None,
+    ) -> None:
+        """Persist whether a repository has Bitbucket Pipelines configured."""
+        ts = checked_at or utc_now_iso()
+        async with self._write_lock:
+            await self.conn.execute(
+                """
+                UPDATE repositories
+                SET has_pipelines = ?, pipelines_checked_at = ?, updated_at = ?
+                WHERE slug = ?
+                """,
+                (int(has_pipelines), ts, ts, slug),
+            )
+            await self.conn.commit()
+
+    async def update_repo_poll_state(
+        self,
+        slug: str,
+        is_active_run: bool,
+        last_polled_at: str | None = None,
+    ) -> None:
+        """Update polling timestamp and active-run indicator for a repository."""
+        ts = last_polled_at or utc_now_iso()
+        async with self._write_lock:
+            await self.conn.execute(
+                """
+                UPDATE repositories
+                SET last_polled_at = ?, is_active_run = ?, updated_at = ?
+                WHERE slug = ?
+                """,
+                (ts, int(is_active_run), ts, slug),
+            )
+            await self.conn.commit()
+
+    async def upsert_pipelines(self, pipelines: list[PipelineRun]) -> None:
+        """Insert or update pipeline runs for repositories."""
+        if not pipelines:
+            return
+        now = utc_now_iso()
+        async with self._write_lock:
+            await self.conn.executemany(
+                """
+                INSERT INTO pipelines (
+                    uuid, repo_slug, build_number, status, raw_state, raw_result, raw_stage,
+                    ref_type, ref_name, selector_type, selector_pattern,
+                    commit_hash, commit_message, creator_name,
+                    created_on, completed_on, duration_seconds, target_json, synced_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(uuid) DO UPDATE SET
+                    status = excluded.status,
+                    raw_state = excluded.raw_state,
+                    raw_result = excluded.raw_result,
+                    raw_stage = excluded.raw_stage,
+                    ref_type = excluded.ref_type,
+                    ref_name = excluded.ref_name,
+                    selector_type = excluded.selector_type,
+                    selector_pattern = excluded.selector_pattern,
+                    commit_hash = excluded.commit_hash,
+                    commit_message = excluded.commit_message,
+                    creator_name = excluded.creator_name,
+                    created_on = excluded.created_on,
+                    completed_on = excluded.completed_on,
+                    duration_seconds = excluded.duration_seconds,
+                    target_json = excluded.target_json,
+                    synced_at = excluded.synced_at
+                """,
+                [
+                    (
+                        p.uuid,
+                        p.repo_slug,
+                        p.build_number,
+                        p.status.value,
+                        p.raw_state,
+                        p.raw_result,
+                        p.raw_stage,
+                        p.ref_type,
+                        p.ref_name,
+                        p.selector_type,
+                        p.selector_pattern,
+                        p.commit_hash,
+                        p.commit_message,
+                        p.creator_name,
+                        p.created_on,
+                        p.completed_on,
+                        p.duration_seconds,
+                        p.target_json,
+                        p.synced_at or now,
+                    )
+                    for p in pipelines
+                ],
+            )
+            await self.conn.commit()
+
+    async def get_pipeline(self, repo_slug: str, pipeline_uuid: str) -> PipelineRun | None:
+        """Fetch a single cached pipeline by repository slug and UUID."""
+        async with self.conn.execute(
+            "SELECT * FROM pipelines WHERE repo_slug = ? AND uuid = ?",
+            (repo_slug, pipeline_uuid),
+        ) as cursor:
+            row = await cursor.fetchone()
+        return self._row_to_pipeline(row) if row else None
+
+    async def get_recent_pipelines(self, repo_slug: str, limit: int = 5) -> list[PipelineRun]:
+        """Return the most recent cached pipeline runs for a repository."""
+        async with self.conn.execute(
+            """
+            SELECT * FROM pipelines
+            WHERE repo_slug = ?
+            ORDER BY build_number DESC, created_on DESC
+            LIMIT ?
+            """,
+            (repo_slug, limit),
+        ) as cursor:
+            rows = await cursor.fetchall()
+        return [self._row_to_pipeline(row) for row in rows]
+
+    async def get_dashboard_items(
+        self,
+        search: str = "",
+        status: str = "all",
+        branch: str = "",
+    ) -> list[RepoDashboardItem]:
+        """Return repositories with Pipelines enabled along with their latest run."""
+        query = """
+            SELECT
+                r.slug AS r_slug,
+                r.uuid AS r_uuid,
+                r.name AS r_name,
+                r.full_name AS r_full_name,
+                r.mainbranch AS r_mainbranch,
+                r.web_url AS r_web_url,
+                r.has_pipelines AS r_has_pipelines,
+                r.pipelines_checked_at AS r_pipelines_checked_at,
+                r.last_polled_at AS r_last_polled_at,
+                r.is_active_run AS r_is_active_run,
+                r.updated_at AS r_updated_at,
+                p.uuid AS p_uuid,
+                p.repo_slug AS p_repo_slug,
+                p.build_number AS p_build_number,
+                p.status AS p_status,
+                p.raw_state AS p_raw_state,
+                p.raw_result AS p_raw_result,
+                p.raw_stage AS p_raw_stage,
+                p.ref_type AS p_ref_type,
+                p.ref_name AS p_ref_name,
+                p.selector_type AS p_selector_type,
+                p.selector_pattern AS p_selector_pattern,
+                p.commit_hash AS p_commit_hash,
+                p.commit_message AS p_commit_message,
+                p.creator_name AS p_creator_name,
+                p.created_on AS p_created_on,
+                p.completed_on AS p_completed_on,
+                p.duration_seconds AS p_duration_seconds,
+                p.target_json AS p_target_json,
+                p.synced_at AS p_synced_at
+            FROM repositories r
+            LEFT JOIN pipelines p
+                ON p.uuid = (
+                    SELECT p2.uuid
+                    FROM pipelines p2
+                    WHERE p2.repo_slug = r.slug
+                    ORDER BY p2.build_number DESC, p2.created_on DESC
+                    LIMIT 1
+                )
+            WHERE r.has_pipelines = 1
+            ORDER BY
+                CASE
+                    WHEN p.status IN ('IN_PROGRESS', 'PENDING', 'PAUSED') THEN 0
+                    WHEN p.status IN ('FAILED', 'ERROR') THEN 1
+                    ELSE 2
+                END,
+                COALESCE(p.created_on, '') DESC,
+                LOWER(r.name) ASC
+        """
+        async with self.conn.execute(query) as cursor:
+            rows = await cursor.fetchall()
+
+        search_q = search.strip().lower()
+        status_q = status.strip().lower()
+        branch_q = branch.strip().lower()
+
+        items: list[RepoDashboardItem] = []
+        for row in rows:
+            repo = Repository(
+                slug=row["r_slug"],
+                uuid=row["r_uuid"],
+                name=row["r_name"],
+                full_name=row["r_full_name"],
+                mainbranch=row["r_mainbranch"],
+                web_url=row["r_web_url"],
+                has_pipelines=bool(row["r_has_pipelines"]),
+                pipelines_checked_at=row["r_pipelines_checked_at"],
+                last_polled_at=row["r_last_polled_at"],
+                is_active_run=bool(row["r_is_active_run"]),
+                updated_at=row["r_updated_at"],
+            )
+            latest: PipelineRun | None = None
+            if row["p_uuid"] is not None:
+                try:
+                    p_status = PipelineStatus(row["p_status"])
+                except ValueError:
+                    p_status = PipelineStatus.UNKNOWN
+                latest = PipelineRun(
+                    uuid=row["p_uuid"],
+                    repo_slug=row["p_repo_slug"],
+                    build_number=row["p_build_number"],
+                    status=p_status,
+                    raw_state=row["p_raw_state"],
+                    raw_result=row["p_raw_result"],
+                    raw_stage=row["p_raw_stage"],
+                    ref_type=row["p_ref_type"],
+                    ref_name=row["p_ref_name"],
+                    selector_type=row["p_selector_type"],
+                    selector_pattern=row["p_selector_pattern"],
+                    commit_hash=row["p_commit_hash"],
+                    commit_message=row["p_commit_message"],
+                    creator_name=row["p_creator_name"],
+                    created_on=row["p_created_on"],
+                    completed_on=row["p_completed_on"],
+                    duration_seconds=row["p_duration_seconds"],
+                    target_json=row["p_target_json"],
+                    synced_at=row["p_synced_at"],
+                )
+
+            if search_q and search_q not in repo.name.lower() and search_q not in repo.slug.lower():
+                continue
+
+            if branch_q:
+                latest_branch = (latest.ref_name or "").lower() if latest else ""
+                if branch_q not in latest_branch:
+                    continue
+
+            if status_q and status_q != "all":
+                allowed_by_filter = {
+                    "running": ACTIVE_STATUSES,
+                    "failed": FAILED_STATUSES,
+                    "successful": frozenset({PipelineStatus.SUCCESSFUL}),
+                    "stopped": frozenset({PipelineStatus.STOPPED}),
+                }.get(status_q)
+                if latest is None or (
+                    allowed_by_filter is not None and latest.status not in allowed_by_filter
+                ):
+                    continue
+
+            items.append(RepoDashboardItem(repo=repo, latest_pipeline=latest))
+
+        return items
+
+    async def get_distinct_branches(self) -> list[str]:
+        """Return distinct branch names from latest cached pipeline runs."""
+        query = """
+            SELECT DISTINCT p.ref_name
+            FROM repositories r
+            JOIN pipelines p
+                ON p.uuid = (
+                    SELECT p2.uuid
+                    FROM pipelines p2
+                    WHERE p2.repo_slug = r.slug
+                    ORDER BY p2.build_number DESC, p2.created_on DESC
+                    LIMIT 1
+                )
+            WHERE r.has_pipelines = 1
+              AND p.ref_name IS NOT NULL
+              AND p.ref_name != ''
+            ORDER BY p.ref_name ASC
+        """
+        async with self.conn.execute(query) as cursor:
+            rows = await cursor.fetchall()
+        return [row["ref_name"] for row in rows]
+
+    async def get_dashboard_summary(self) -> DashboardSummary:
+        """Compute workspace summary counts and sync metadata."""
+        items = await self.get_dashboard_items()
+        running = sum(1 for i in items if i.latest_pipeline and i.latest_pipeline.is_active)
+        failed = sum(
+            1
+            for i in items
+            if i.latest_pipeline and i.latest_pipeline.status in FAILED_STATUSES
+        )
+        successful = sum(
+            1
+            for i in items
+            if i.latest_pipeline and i.latest_pipeline.status == PipelineStatus.SUCCESSFUL
+        )
+        state = await self.get_all_state()
+        return DashboardSummary(
+            total_repos=len(items),
+            running=running,
+            failed=failed,
+            successful=successful,
+            last_sync=state.get("last_full_sync"),
+            rate_limit_until=state.get("rate_limit_until"),
+            last_error=state.get("last_sync_error"),
+            is_syncing=state.get("is_syncing") == "true",
+        )
+
+    async def set_state(self, key: str, value: str | None) -> None:
+        """Persist a key-value entry in app_state."""
+        now = utc_now_iso()
+        async with self._write_lock:
+            await self.conn.execute(
+                """
+                INSERT INTO app_state (key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value,
+                    updated_at = excluded.updated_at
+                """,
+                (key, value, now),
+            )
+            await self.conn.commit()
+
+    async def get_state(self, key: str) -> str | None:
+        """Read a single value from app_state."""
+        async with self.conn.execute(
+            "SELECT value FROM app_state WHERE key = ?",
+            (key,),
+        ) as cursor:
+            row = await cursor.fetchone()
+        return row["value"] if row else None
+
+    async def get_all_state(self) -> dict[str, str | None]:
+        """Read all key-value entries from app_state."""
+        async with self.conn.execute("SELECT key, value FROM app_state") as cursor:
+            rows = await cursor.fetchall()
+        return {row["key"]: row["value"] for row in rows}

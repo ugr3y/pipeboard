@@ -1,0 +1,58 @@
+<div class="flex min-h-0 flex-1 flex-col">
+  <!-- Build Summary Strip -->
+  {% if selected_run %}
+  <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-slate-950/50 px-4 py-2.5 text-xs">
+    <div class="flex items-center gap-2">
+      <span class="font-mono font-semibold text-white">Build #{{ selected_run.build_number }}</span>
+      <span class="rounded-full px-2 py-0.5 text-[11px] font-medium {{ selected_run.status | status_badge_classes }}">
+        {{ selected_run.status | status_label }}
+      </span>
+      {% if selected_run.ref_name %}
+      <span class="rounded bg-slate-800 px-2 py-0.5 font-mono text-slate-300">{{ selected_run.ref_name }}</span>
+      {% endif %}
+    </div>
+    <span class="truncate text-slate-400">{{ selected_run.commit_subject or "" }}</span>
+  </div>
+  {% endif %}
+
+  {% if steps_error %}
+  <div class="m-4 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+    Failed to load pipeline steps: {{ steps_error }}
+  </div>
+  {% elif steps %}
+  <!-- Step Tabs -->
+  <div class="flex flex-wrap gap-1.5 border-b border-slate-800 px-4 py-2.5">
+    {% for step in steps %}
+    <button
+      type="button"
+      hx-get="/partials/repos/{{ repo_slug }}/pipelines/{{ pipeline_uuid | urlencode_path }}/steps/{{ step.uuid | urlencode_path }}/log?step_name={{ step.name | urlencode_path }}&amp;active={{ 'true' if step.is_active else 'false' }}"
+      hx-target="#step-log-container"
+      hx-swap="innerHTML"
+      class="inline-flex items-center gap-2 rounded-lg border border-slate-700/80 bg-slate-950 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:border-sky-500/50 hover:bg-slate-800"
+    >
+      <span class="h-2 w-2 rounded-full {% if step.status == 'SUCCESSFUL' %}bg-emerald-400{% elif step.status in ['FAILED', 'ERROR'] %}bg-rose-400{% elif step.is_active %}animate-pulse bg-sky-400{% else %}bg-zinc-400{% endif %}"></span>
+      <span>{{ step.name }}</span>
+      <span class="text-[11px] text-slate-500">{{ step.duration_seconds | format_duration }}</span>
+    </button>
+    {% endfor %}
+  </div>
+
+  <!-- Step Log Viewer Container (auto-loads first step) -->
+  {% set first_step = steps[0] %}
+  <div
+    id="step-log-container"
+    hx-get="/partials/repos/{{ repo_slug }}/pipelines/{{ pipeline_uuid | urlencode_path }}/steps/{{ first_step.uuid | urlencode_path }}/log?step_name={{ first_step.name | urlencode_path }}&amp;active={{ 'true' if first_step.is_active else 'false' }}"
+    hx-trigger="load"
+    hx-swap="innerHTML"
+    class="flex min-h-0 flex-1 flex-col p-4"
+  >
+    <div class="flex h-64 items-center justify-center rounded-lg border border-slate-800 bg-slate-950 font-mono text-xs text-slate-500">
+      Loading log for {{ first_step.name }}…
+    </div>
+  </div>
+  {% else %}
+  <div class="p-8 text-center text-xs text-slate-400">
+    No steps reported for this pipeline yet.
+  </div>
+  {% endif %}
+</div>

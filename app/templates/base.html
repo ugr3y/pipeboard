@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en" class="dark h-full">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{% block title %}PipeBoard — Bitbucket Pipelines Dashboard{% endblock %}</title>
+  <style>
+    :root { color-scheme: dark; }
+    dialog.pb-dialog {
+      color: inherit;
+      background: transparent;
+      border: none;
+      padding: 0;
+      max-width: 100vw;
+      max-height: 100vh;
+    }
+    dialog.pb-dialog::backdrop {
+      background: rgb(2 6 23 / 0.78);
+      backdrop-filter: blur(4px);
+    }
+    .htmx-indicator {
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 150ms ease;
+    }
+    .htmx-request .htmx-indicator,
+    .htmx-request.htmx-indicator {
+      opacity: 1;
+    }
+  </style>
+  {% if has_compiled_css() %}
+  <link rel="stylesheet" href="/static/app.css" />
+  {% else %}
+  <script src="https://cdn.tailwindcss.com"></script>
+  {% endif %}
+  {% if has_vendored_htmx() %}
+  <script src="/static/vendor/htmx.min.js" defer></script>
+  {% else %}
+  <script src="https://unpkg.com/htmx.org@2.0.4/dist/htmx.min.js" defer></script>
+  {% endif %}
+  <script src="/static/pipeboard.js" defer></script>
+</head>
+<body class="min-h-full bg-slate-950 text-slate-100 antialiased selection:bg-sky-500/30 selection:text-sky-100">
+  {% block content %}{% endblock %}
+
+  <!-- Modal/Drawer root lives outside auto-polling regions so open dialogs are never reset -->
+  <div id="modal-root"></div>
+
+  <!-- Toast notifications -->
+  <div
+    id="toast-root"
+    aria-live="polite"
+    class="pointer-events-none fixed right-4 bottom-4 z-50 flex max-w-md flex-col gap-2"
+  ></div>
+</body>
+</html>

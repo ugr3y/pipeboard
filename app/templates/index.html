@@ -1,0 +1,186 @@
+{% extends "base.html" %}
+
+{% block title %}PipeBoard · {{ workspace }}{% endblock %}
+
+{% block content %}
+<div class="mx-auto flex min-h-screen max-w-7xl flex-col px-4 py-6 sm:px-6 lg:px-8">
+  <!-- Header Bar -->
+  <header class="flex flex-col gap-4 border-b border-slate-800/80 pb-5 md:flex-row md:items-center md:justify-between">
+    <div class="flex items-center gap-3.5">
+      <div class="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br from-sky-500 to-indigo-600 shadow-lg shadow-sky-950/50">
+        <svg class="h-5 w-5 text-white" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M3 13.125C3 12.504 3.504 12 4.125 12h2.25c.621 0 1.125.504 1.125 1.125v6.75C7.5 20.496 6.996 21 6.375 21h-2.25A1.125 1.125 0 0 1 3 19.875v-6.75ZM9.75 8.625c0-.621.504-1.125 1.125-1.125h2.25c.621 0 1.125.504 1.125 1.125v11.25c0 .621-.504 1.125-1.125 1.125h-2.25a1.125 1.125 0 0 1-1.125-1.125V8.625ZM16.5 4.125c0-.621.504-1.125 1.125-1.125h2.25C20.496 3 21 3.504 21 4.125v15.75c0 .621-.504 1.125-1.125 1.125h-2.25a1.125 1.125 0 0 1-1.125-1.125V4.125Z" />
+        </svg>
+      </div>
+      <div>
+        <div class="flex items-center gap-2.5">
+          <h1 class="text-xl font-semibold tracking-tight text-white">PipeBoard</h1>
+          <span class="rounded-md border border-slate-700/80 bg-slate-900 px-2 py-0.5 font-mono text-xs text-sky-300">
+            {{ workspace }}
+          </span>
+          {% if read_only %}
+          <span class="rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-xs font-medium text-amber-300">
+            Read-Only
+          </span>
+          {% endif %}
+        </div>
+        <p class="mt-0.5 text-xs text-slate-400">
+          Bitbucket Cloud Pipelines Dashboard · Last synced
+          <span id="last-synced" class="font-medium text-slate-300">{{ summary.last_sync | relative_time }}</span>
+        </p>
+      </div>
+    </div>
+
+    <div class="flex flex-wrap items-center gap-3">
+      <!-- Summary Counters -->
+      <div id="header-stats" class="flex items-center gap-2">
+        <div class="rounded-lg border border-slate-800 bg-slate-900/70 px-3 py-1.5 text-center">
+          <div class="text-[11px] font-medium uppercase tracking-wider text-slate-400">Repos</div>
+          <div class="text-base font-semibold text-white">{{ summary.total_repos }}</div>
+        </div>
+        <div class="rounded-lg border border-sky-500/20 bg-sky-500/10 px-3 py-1.5 text-center">
+          <div class="text-[11px] font-medium uppercase tracking-wider text-sky-300/80">Running</div>
+          <div class="text-base font-semibold text-sky-300">{{ summary.running }}</div>
+        </div>
+        <div class="rounded-lg border border-rose-500/20 bg-rose-500/10 px-3 py-1.5 text-center">
+          <div class="text-[11px] font-medium uppercase tracking-wider text-rose-300/80">Failed</div>
+          <div class="text-base font-semibold text-rose-300">{{ summary.failed }}</div>
+        </div>
+      </div>
+
+      <!-- Manual Sync Button -->
+      <button
+        type="button"
+        hx-post="/api/sync"
+        hx-swap="none"
+        hx-indicator="#sync-spinner"
+        class="inline-flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-900 px-3.5 py-2 text-sm font-medium text-slate-200 transition hover:border-slate-600 hover:bg-slate-800 hover:text-white focus:outline-none focus:ring-2 focus:ring-sky-500/50"
+      >
+        <svg id="sync-spinner" class="h-4 w-4 text-sky-400 transition" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M16.023 9.348h4.992v-.001M2.985 19.644v-4.992m0 0h4.992m-4.993 0 3.181 3.183a8.25 8.25 0 0 0 13.803-3.7M4.031 9.865a8.25 8.25 0 0 1 13.803-3.7l3.181 3.182m0-4.991v4.99" />
+        </svg>
+        <span>Sync Now</span>
+      </button>
+    </div>
+  </header>
+
+  <!-- Rate Limit / Error Status Banner -->
+  <div id="status-banner" class="mt-4 empty:hidden">
+    {% if summary.rate_limit_until %}
+    <div class="rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-2.5 text-sm text-amber-200">
+      Bitbucket API rate limit active; polling paused until {{ summary.rate_limit_until }}.
+    </div>
+    {% elif summary.last_error %}
+    <div class="rounded-lg border border-rose-500/30 bg-rose-500/10 px-4 py-2.5 text-sm text-rose-200">
+      Sync warning: {{ summary.last_error }}
+    </div>
+    {% endif %}
+  </div>
+
+  <!-- Filter & Search Bar -->
+  <form
+    id="filter-form"
+    class="mt-5 flex flex-col gap-3 rounded-xl border border-slate-800/80 bg-slate-900/50 p-3.5 md:flex-row md:items-center md:justify-between"
+    onsubmit="return false;"
+  >
+    <div class="flex flex-1 flex-col gap-3 sm:flex-row sm:items-center">
+      <!-- Search Input -->
+      <div class="relative flex-1 sm:max-w-xs">
+        <svg class="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-slate-500" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <path stroke-linecap="round" stroke-linejoin="round" d="m21 21-5.197-5.197m0 0A7.5 7.5 0 1 0 5.196 5.196a7.5 7.5 0 0 0 10.607 10.607Z" />
+        </svg>
+        <input
+          type="search"
+          name="q"
+          value="{{ filter_q }}"
+          placeholder="Filter repositories..."
+          aria-label="Filter repositories"
+          hx-get="/partials/pipelines"
+          hx-trigger="input changed delay:200ms, search"
+          hx-target="#pipeline-tbody"
+          hx-include="#filter-form"
+          class="w-full rounded-lg border border-slate-700/80 bg-slate-950 py-1.5 pr-3 pl-9 text-sm text-slate-100 placeholder-slate-500 focus:border-sky-500 focus:outline-none"
+        />
+      </div>
+
+      <!-- Status Pills -->
+      <input type="hidden" id="filter-status-input" name="status" value="{{ filter_status }}" />
+      <div class="inline-flex rounded-lg border border-slate-800 bg-slate-950 p-1" role="group" aria-label="Filter by status">
+        {% set statuses = [("all", "All"), ("running", "Running"), ("failed", "Failed"), ("successful", "Successful")] %}
+        {% for val, label in statuses %}
+        <button
+          type="button"
+          data-status-pill="{{ val }}"
+          onclick="PipeBoard.setStatusFilter('{{ val }}')"
+          class="rounded-md px-3 py-1 text-xs font-medium transition {% if filter_status == val %}bg-sky-500/20 text-sky-200 ring-1 ring-sky-500/40{% else %}text-slate-400 hover:text-slate-200{% endif %}"
+        >
+          {{ label }}
+        </button>
+        {% endfor %}
+      </div>
+    </div>
+
+    <!-- Branch Filter -->
+    <div class="flex items-center gap-2">
+      <label for="branch-filter" class="text-xs font-medium text-slate-400">Branch</label>
+      <input
+        id="branch-filter"
+        type="text"
+        name="branch"
+        list="known-branches"
+        value="{{ filter_branch }}"
+        placeholder="All branches"
+        hx-get="/partials/pipelines"
+        hx-trigger="input changed delay:250ms, change"
+        hx-target="#pipeline-tbody"
+        hx-include="#filter-form"
+        class="w-40 rounded-lg border border-slate-700/80 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-slate-100 placeholder-slate-500 focus:border-sky-500 focus:outline-none"
+      />
+      <datalist id="known-branches">
+        {% for br in branches %}
+        <option value="{{ br }}"></option>
+        {% endfor %}
+      </datalist>
+    </div>
+  </form>
+
+  <!-- Main Pipelines Table -->
+  <main class="mt-5 flex-1">
+    <div class="overflow-hidden rounded-xl border border-slate-800/80 bg-slate-900/40 shadow-sm">
+      <div class="overflow-x-auto">
+        <table class="min-w-full divide-y divide-slate-800/80 text-left text-sm">
+          <thead class="bg-slate-900/90 text-xs font-medium uppercase tracking-wider text-slate-400">
+            <tr>
+              <th scope="col" class="px-4 py-3">Repository</th>
+              <th scope="col" class="px-4 py-3">Build &amp; Status</th>
+              <th scope="col" class="px-4 py-3">Target</th>
+              <th scope="col" class="px-4 py-3">Commit</th>
+              <th scope="col" class="px-4 py-3">Author &amp; Time</th>
+              <th scope="col" class="px-4 py-3 text-right">Actions</th>
+            </tr>
+          </thead>
+          <tbody
+            id="pipeline-tbody"
+            hx-get="/partials/pipelines"
+            hx-trigger="every 10s, refresh-pipelines from:body"
+            hx-include="#filter-form"
+            hx-swap="innerHTML"
+            class="divide-y divide-slate-800/70"
+          >
+            {% set include_oob = false %}
+            {% include "partials/pipeline_rows.html" %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </main>
+
+  <footer class="mt-8 flex items-center justify-between border-t border-slate-800/60 pt-4 text-xs text-slate-500">
+    <span>PipeBoard · Open-source Bitbucket Cloud Pipelines Dashboard</span>
+    <span class="flex items-center gap-1.5">
+      <span class="h-1.5 w-1.5 rounded-full bg-emerald-400"></span>
+      Auto-refresh every 10s
+    </span>
+  </footer>
+</div>
+{% endblock %}

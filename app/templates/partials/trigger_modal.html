@@ -1,0 +1,85 @@
+<dialog
+  class="pb-dialog m-auto w-full max-w-xl p-4"
+  aria-labelledby="trigger-modal-title"
+>
+  <div class="overflow-hidden rounded-2xl border border-slate-700/80 bg-slate-900 shadow-2xl">
+    <!-- Modal Header -->
+    <div class="flex items-center justify-between border-b border-slate-800 px-5 py-4">
+      <div>
+        <h2 id="trigger-modal-title" class="text-base font-semibold text-white">
+          Trigger Pipeline
+        </h2>
+        <p class="mt-0.5 font-mono text-xs text-sky-300">{{ repo.full_name or repo.slug }}</p>
+      </div>
+      <button
+        type="button"
+        onclick="PipeBoard.closeActiveDialog()"
+        aria-label="Close modal"
+        class="rounded-lg p-1.5 text-slate-400 transition hover:bg-slate-800 hover:text-white"
+      >
+        <svg class="h-5 w-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M6 18 18 6M6 6l12 12" />
+        </svg>
+      </button>
+    </div>
+
+    <!-- Trigger Form -->
+    <form
+      hx-post="/api/repos/{{ repo.slug }}/trigger"
+      hx-target="#trigger-form-error"
+      hx-swap="innerHTML"
+      hx-indicator="#trigger-submit-spinner"
+      class="space-y-4 px-5 py-4"
+    >
+      <div id="trigger-form-error" class="empty:hidden"></div>
+
+      {% if branch_error %}
+      <div class="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+        Could not fetch all branches ({{ branch_error }}). Using fallback branch.
+      </div>
+      {% endif %}
+
+      <!-- Branch Selector -->
+      <div>
+        <label for="trigger-branch-select" class="block text-xs font-medium uppercase tracking-wider text-slate-400">
+          Branch
+        </label>
+        <select
+          id="trigger-branch-select"
+          name="branch"
+          required
+          hx-get="/partials/repos/{{ repo.slug }}/trigger-vars"
+          hx-target="#trigger-vars-section"
+          hx-swap="outerHTML"
+          hx-include="[name='custom_pipeline']"
+          class="mt-1.5 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm text-slate-100 focus:border-sky-500 focus:outline-none"
+        >
+          {% for br in branches %}
+          <option value="{{ br }}" {% if br == selected_branch %}selected{% endif %}>{{ br }}</option>
+          {% endfor %}
+        </select>
+      </div>
+
+      <!-- Pipeline Type & Dynamic Variables -->
+      {% include "partials/trigger_vars.html" %}
+
+      <!-- Footer -->
+      <div class="flex items-center justify-end gap-2.5 border-t border-slate-800 pt-4">
+        <button
+          type="button"
+          onclick="PipeBoard.closeActiveDialog()"
+          class="rounded-lg border border-slate-700 bg-slate-800/70 px-4 py-2 text-sm font-medium text-slate-200 transition hover:bg-slate-800 hover:text-white"
+        >
+          Cancel
+        </button>
+        <button
+          type="submit"
+          class="inline-flex items-center gap-2 rounded-lg bg-sky-600 px-4 py-2 text-sm font-semibold text-white shadow-sm transition hover:bg-sky-500 focus:outline-none focus:ring-2 focus:ring-sky-500/50"
+        >
+          <span id="trigger-submit-spinner" class="htmx-indicator h-3.5 w-3.5 animate-spin rounded-full border-2 border-white/30 border-t-white"></span>
+          <span>Run Pipeline</span>
+        </button>
+      </div>
+    </form>
+  </div>
+</dialog>

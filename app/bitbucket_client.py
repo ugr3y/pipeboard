@@ -1,0 +1,455 @@
+"""Async Bitbucket Cloud REST API v2.0 client with pagination and 429 backoff."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+from collections.abc import Awaitable, Callable
+from typing import Any
+from urllib.parse import quote, urlparse
+
+import httpx
+
+from app.config import Settings
+from app.models import (
+    PipelineRun,
+    PipelineStatus,
+    PipelineStep,
+    Repository,
+    TriggerVariableInput,
+)
+
+logger = logging.getLogger(__name__)
+
+ANSI_ESCAPE_RE = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
+
+
+class BitbucketAPIError(Exception):
+    """Base error raised when Bitbucket Cloud API returns an unexpected response."""
+
+    def __init__(
+        self,
+        message: str,
+        status_code: int | None = None,
+        retry_after: float | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.message = message
+        self.status_code = status_code
+        self.retry_after = retry_after
+
+
+class BitbucketRateLimitError(BitbucketAPIError):
+    """Raised when Bitbucket Cloud responds with HTTP 429 after retries are exhausted."""
+
+
+class BitbucketNotFoundError(BitbucketAPIError):
+    """Raised when a requested Bitbucket resource returns HTTP 404."""
+
+
+def strip_ansi(text: str) -> str:
+    """Remove ANSI escape sequences from terminal log output."""
+    return ANSI_ESCAPE_RE.sub("", text)
+
+
+def normalize_bitbucket_status(
+    state: dict[str, Any] | None,
+) -> tuple[PipelineStatus, str, str | None, str | None]:
+    """Normalize Bitbucket nested state/result/stage payloads into PipelineStatus."""
+    state = state or {}
+    raw_state = str(state.get("name") or "").upper()
+    raw_result_val = (state.get("result") or {}).get("name")
+    raw_stage_val = (state.get("stage") or {}).get("name")
+    raw_result = str(raw_result_val).upper() if raw_result_val else None
+    raw_stage = str(raw_stage_val).upper() if raw_stage_val else None
+
+    if raw_state == "COMPLETED" and raw_result:
+        try:
+            return PipelineStatus(raw_result), raw_state, raw_result, raw_stage
+        except ValueError:
+            return PipelineStatus.UNKNOWN, raw_state, raw_result, raw_stage
+
+    if raw_state == "IN_PROGRESS":
+        if raw_stage in {"PAUSED", "HALTED"}:
+            return PipelineStatus.PAUSED, raw_state, raw_result, raw_stage
+        return PipelineStatus.IN_PROGRESS, raw_state, raw_result, raw_stage
+
+    if raw_state in {"PENDING", "NOT_RUN", "READY"}:
+        return PipelineStatus.PENDING, raw_state, raw_result, raw_stage
+
+    if raw_state in {"PAUSED", "HALTED"}:
+        return PipelineStatus.PAUSED, raw_state, raw_result, raw_stage
+
+    if raw_state == "STOPPED":
+        return PipelineStatus.STOPPED, raw_state, raw_result, raw_stage
+
+    candidate = raw_result or raw_state
+    try:
+        return PipelineStatus(candidate), raw_state, raw_result, raw_stage
+    except ValueError:
+        return PipelineStatus.UNKNOWN, raw_state, raw_result, raw_stage
+
+
+def parse_pipeline_payload(repo_slug: str, payload: dict[str, Any]) -> PipelineRun:
+    """Convert a Bitbucket pipeline JSON object into a PipelineRun model."""
+    status, raw_state, raw_result, raw_stage = normalize_bitbucket_status(payload.get("state"))
+    target = payload.get("target") or {}
+    selector = target.get("selector") or {}
+    commit = target.get("commit") or {}
+    creator = payload.get("creator") or {}
+
+    return PipelineRun(
+        uuid=str(payload.get("uuid") or ""),
+        repo_slug=repo_slug,
+        build_number=int(payload.get("build_number") or 0),
+        status=status,
+        raw_state=raw_state,
+        raw_result=raw_result,
+        raw_stage=raw_stage,
+        ref_type=target.get("ref_type"),
+        ref_name=target.get("ref_name"),
+        selector_type=selector.get("type"),
+        selector_pattern=selector.get("pattern"),
+        commit_hash=commit.get("hash"),
+        commit_message=commit.get("message"),
+        creator_name=creator.get("display_name") or creator.get("nickname"),
+        created_on=payload.get("created_on"),
+        completed_on=payload.get("completed_on"),
+        duration_seconds=payload.get("duration_in_seconds"),
+        target_json=json.dumps(target) if target else None,
+    )
+
+
+class BitbucketClient:
+    """Async HTTPX client for Bitbucket Cloud REST API v2.0."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        transport: httpx.AsyncBaseTransport | None = None,
+        max_retries: int = 3,
+        base_backoff: float = 1.0,
+        on_rate_limit: Callable[[float], Awaitable[None]] | None = None,
+    ) -> None:
+        self.settings = settings
+        self.base_url = settings.bitbucket_api_base
+        self.workspace = settings.bitbucket_workspace
+        self.max_retries = max_retries
+        self.base_backoff = base_backoff
+        self.on_rate_limit = on_rate_limit
+        self._allowed_host = urlparse(self.base_url).netloc
+
+        self._client = httpx.AsyncClient(
+            headers={
+                "Authorization": settings.bitbucket_auth_header(),
+                "Accept": "application/json",
+                "User-Agent": "PipeBoard/0.1.0",
+            },
+            timeout=httpx.Timeout(connect=10.0, read=30.0, write=15.0, pool=10.0),
+            follow_redirects=True,
+            transport=transport,
+        )
+
+    async def aclose(self) -> None:
+        """Close the underlying httpx.AsyncClient."""
+        await self._client.aclose()
+
+    async def __aenter__(self) -> BitbucketClient:
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        await self.aclose()
+
+    def _build_url(self, url_or_path: str) -> str:
+        if url_or_path.startswith("http://") or url_or_path.startswith("https://"):
+            parsed = urlparse(url_or_path)
+            if parsed.netloc != self._allowed_host:
+                raise BitbucketAPIError(
+                    f"Refusing to follow pagination URL to unexpected host: {parsed.netloc}"
+                )
+            return url_or_path
+        path = url_or_path if url_or_path.startswith("/") else f"/{url_or_path}"
+        return f"{self.base_url}{path}"
+
+    @staticmethod
+    def _parse_retry_after(response: httpx.Response, fallback: float) -> float:
+        raw = response.headers.get("Retry-After")
+        if raw:
+            try:
+                parsed = float(raw)
+                if parsed >= 0:
+                    return min(parsed, 120.0)
+            except ValueError:
+                pass
+        return fallback
+
+    async def _request(
+        self,
+        method: str,
+        url_or_path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        json_body: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> httpx.Response:
+        url = self._build_url(url_or_path)
+        last_exc: Exception | None = None
+
+        for attempt in range(self.max_retries + 1):
+            try:
+                response = await self._client.request(
+                    method,
+                    url,
+                    params=params,
+                    json=json_body,
+                    headers=headers,
+                )
+            except httpx.HTTPError as exc:
+                last_exc = exc
+                if attempt < self.max_retries:
+                    delay = self.base_backoff * (2**attempt)
+                    logger.warning(
+                        "Bitbucket network error on %s %s (%s); retrying in %.1fs",
+                        method,
+                        url,
+                        exc,
+                        delay,
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+                raise BitbucketAPIError(f"Network error contacting Bitbucket: {exc}") from exc
+
+            if response.status_code == 429:
+                delay = self._parse_retry_after(response, self.base_backoff * (2**attempt))
+                if self.on_rate_limit is not None:
+                    await self.on_rate_limit(delay)
+                if attempt < self.max_retries:
+                    logger.warning(
+                        "Bitbucket 429 rate limit on %s %s; backing off %.1fs",
+                        method,
+                        url,
+                        delay,
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+                raise BitbucketRateLimitError(
+                    "Bitbucket API rate limit exceeded (429).",
+                    status_code=429,
+                    retry_after=delay,
+                )
+
+            if response.status_code in {502, 503, 504} and attempt < self.max_retries:
+                delay = self.base_backoff * (2**attempt)
+                logger.warning(
+                    "Bitbucket transient %s on %s %s; retrying in %.1fs",
+                    response.status_code,
+                    method,
+                    url,
+                    delay,
+                )
+                await asyncio.sleep(delay)
+                continue
+
+            if response.status_code == 404:
+                raise BitbucketNotFoundError(
+                    f"Resource not found: {url}",
+                    status_code=404,
+                )
+
+            if response.is_error:
+                detail = response.text[:300]
+                try:
+                    err_json = response.json()
+                    detail = err_json.get("error", {}).get("message", detail)
+                except ValueError:
+                    pass
+                raise BitbucketAPIError(
+                    f"Bitbucket API error {response.status_code}: {detail}",
+                    status_code=response.status_code,
+                )
+
+            return response
+
+        raise BitbucketAPIError(f"Request failed after retries: {last_exc}")
+
+    async def list_repositories(self, max_pages: int = 50) -> list[Repository]:
+        """List all repositories in the configured workspace, applying REPO_FILTER_REGEX."""
+        repos: list[Repository] = []
+        next_url: str | None = f"/repositories/{quote(self.workspace, safe='')}"
+        params: dict[str, Any] | None = {"pagelen": 100}
+        pattern = self.settings.compiled_repo_filter
+
+        pages = 0
+        while next_url and pages < max_pages:
+            response = await self._request("GET", next_url, params=params)
+            payload = response.json()
+            pages += 1
+
+            for item in payload.get("values", []):
+                slug = str(item.get("slug") or "")
+                if not slug or not pattern.search(slug):
+                    continue
+                mainbranch_obj = item.get("mainbranch") or {}
+                links = item.get("links") or {}
+                html_href = (links.get("html") or {}).get("href") or (
+                    f"https://bitbucket.org/{self.workspace}/{slug}"
+                )
+                repos.append(
+                    Repository(
+                        slug=slug,
+                        uuid=str(item.get("uuid") or ""),
+                        name=str(item.get("name") or slug),
+                        full_name=str(item.get("full_name") or f"{self.workspace}/{slug}"),
+                        mainbranch=str(mainbranch_obj.get("name") or "main"),
+                        web_url=str(html_href),
+                    )
+                )
+
+            next_url = payload.get("next")
+            params = None  # Pagination 'next' URL already contains query params.
+
+        return repos
+
+    async def list_pipelines(self, repo_slug: str, pagelen: int = 10) -> list[PipelineRun]:
+        """Fetch the most recent pipelines for a repository."""
+        ws = quote(self.workspace, safe="")
+        slug = quote(repo_slug, safe="")
+        path = f"/repositories/{ws}/{slug}/pipelines/"
+        response = await self._request(
+            "GET",
+            path,
+            params={"sort": "-created_on", "pagelen": pagelen},
+        )
+        payload = response.json()
+        return [parse_pipeline_payload(repo_slug, item) for item in payload.get("values", [])]
+
+    async def get_pipelines_yaml(self, repo_slug: str, ref: str = "HEAD") -> str | None:
+        """Fetch raw bitbucket-pipelines.yml text for a branch or commit; return None on 404."""
+        ws = quote(self.workspace, safe="")
+        slug = quote(repo_slug, safe="")
+        path = f"/repositories/{ws}/{slug}/src/{quote(ref, safe='')}/bitbucket-pipelines.yml"
+        try:
+            response = await self._request("GET", path, headers={"Accept": "text/plain"})
+            return response.text
+        except BitbucketNotFoundError:
+            return None
+
+    async def list_branches(
+        self,
+        repo_slug: str,
+        pagelen: int = 50,
+        max_pages: int = 4,
+    ) -> list[str]:
+        """List branch names for a repository."""
+        branches: list[str] = []
+        ws = quote(self.workspace, safe="")
+        slug = quote(repo_slug, safe="")
+        next_url: str | None = f"/repositories/{ws}/{slug}/refs/branches"
+        params: dict[str, Any] | None = {"pagelen": pagelen}
+        pages = 0
+
+        while next_url and pages < max_pages:
+            response = await self._request("GET", next_url, params=params)
+            payload = response.json()
+            pages += 1
+            for item in payload.get("values", []):
+                name = item.get("name")
+                if name:
+                    branches.append(str(name))
+            next_url = payload.get("next")
+            params = None
+
+        return branches
+
+    async def trigger_pipeline(
+        self,
+        repo_slug: str,
+        branch: str,
+        custom_pipeline: str | None = None,
+        variables: list[TriggerVariableInput] | None = None,
+    ) -> PipelineRun:
+        """Trigger a default/branch or custom pipeline on a repository."""
+        target: dict[str, Any] = {
+            "ref_type": "branch",
+            "type": "pipeline_ref_target",
+            "ref_name": branch,
+        }
+        if custom_pipeline:
+            target["selector"] = {
+                "type": "custom",
+                "pattern": custom_pipeline,
+            }
+
+        body: dict[str, Any] = {"target": target}
+        if variables:
+            cleaned = [
+                {
+                    "key": var.key.strip(),
+                    "value": var.value,
+                    "secured": bool(var.secured),
+                }
+                for var in variables
+                if var.key.strip()
+            ]
+            if cleaned:
+                body["variables"] = cleaned
+
+        ws = quote(self.workspace, safe="")
+        slug = quote(repo_slug, safe="")
+        path = f"/repositories/{ws}/{slug}/pipelines/"
+        response = await self._request("POST", path, json_body=body)
+        return parse_pipeline_payload(repo_slug, response.json())
+
+    async def list_pipeline_steps(self, repo_slug: str, pipeline_uuid: str) -> list[PipelineStep]:
+        """Fetch steps for a specific pipeline execution."""
+        path = (
+            f"/repositories/{quote(self.workspace, safe='')}/{quote(repo_slug, safe='')}"
+            f"/pipelines/{quote(pipeline_uuid, safe='')}/steps/"
+        )
+        response = await self._request("GET", path)
+        payload = response.json()
+        steps: list[PipelineStep] = []
+
+        for idx, item in enumerate(payload.get("values", []), start=1):
+            status, raw_state, raw_result, _ = normalize_bitbucket_status(item.get("state"))
+            steps.append(
+                PipelineStep(
+                    uuid=str(item.get("uuid") or ""),
+                    name=str(item.get("name") or f"Step {idx}"),
+                    status=status,
+                    raw_state=raw_state,
+                    raw_result=raw_result,
+                    duration_seconds=item.get("duration_in_seconds"),
+                    started_on=item.get("started_on"),
+                    completed_on=item.get("completed_on"),
+                )
+            )
+
+        return steps
+
+    async def get_step_log(
+        self,
+        repo_slug: str,
+        pipeline_uuid: str,
+        step_uuid: str,
+        max_bytes: int = 512_000,
+    ) -> str:
+        """Fetch raw terminal log output for a pipeline step."""
+        path = (
+            f"/repositories/{quote(self.workspace, safe='')}/{quote(repo_slug, safe='')}"
+            f"/pipelines/{quote(pipeline_uuid, safe='')}/steps/{quote(step_uuid, safe='')}/log"
+        )
+        try:
+            response = await self._request("GET", path, headers={"Accept": "text/plain"})
+        except BitbucketNotFoundError:
+            return ""
+
+        text = strip_ansi(response.text)
+        encoded = text.encode("utf-8")
+        if len(encoded) > max_bytes:
+            tail = encoded[-max_bytes:].decode("utf-8", errors="ignore")
+            return f"... [log truncated to last {max_bytes // 1024} KB] ...\n{tail}"
+        return text
