@@ -174,20 +174,24 @@ class Settings(BaseSettings):
         owner: str = "",
         full_name: str = "",
     ) -> bool:
-        """Return True if a repository matches enabled providers, GITHUB_OWNER, and regex scope."""
+        """Return whether a repository matches the configured provider and repository scope."""
         if provider not in self.enabled_providers:
             return False
+        effective_owner = owner.strip()
+        if not effective_owner and "/" in full_name:
+            effective_owner = full_name.split("/", 1)[0].strip()
         if provider == ProviderType.GITHUB:
-            effective_owner = owner.strip()
-            if not effective_owner and "/" in full_name:
-                effective_owner = full_name.split("/", 1)[0].strip()
             if self.github_owner and effective_owner.lower() != self.github_owner.lower():
                 return False
             return bool(
                 self.compiled_repo_filter.search(slug)
                 or (full_name and self.compiled_repo_filter.search(full_name))
             )
-        return bool(self.compiled_repo_filter.search(slug))
+        return bool(
+            effective_owner
+            and effective_owner.lower() == self.bitbucket_workspace.lower()
+            and self.compiled_repo_filter.search(slug)
+        )
 
     def bitbucket_auth_header(self) -> str:
         """Return the formatted Authorization header for Bitbucket Cloud API requests."""

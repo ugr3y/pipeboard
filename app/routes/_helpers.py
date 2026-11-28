@@ -28,29 +28,27 @@ def _enforce_repo_scope(
     full_name: str = "",
 ) -> None:
     """Enforce configured owner and regex filters for cached and uncached repository requests."""
-    if provider_type == ProviderType.GITHUB:
-        if settings.github_owner and owner.lower() != settings.github_owner.lower():
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail=(
-                    f"Repository '{full_name or slug}' is outside configured GITHUB_OWNER "
-                    f"'{settings.github_owner}'."
-                ),
-            )
-        if not (
-            settings.compiled_repo_filter.search(slug)
-            or (full_name and settings.compiled_repo_filter.search(full_name))
-        ):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail=f"Repository '{full_name or slug}' is excluded by REPO_FILTER_REGEX.",
-            )
+    if settings.is_repo_in_scope(provider_type, slug, owner=owner, full_name=full_name):
+        return
+    if (
+        provider_type == ProviderType.GITHUB
+        and settings.github_owner
+        and owner.lower() != settings.github_owner.lower()
+    ):
+        detail = (
+            f"Repository '{full_name or slug}' is outside configured GITHUB_OWNER "
+            f"'{settings.github_owner}'."
+        )
+    elif provider_type == ProviderType.BITBUCKET and not owner:
+        detail = "Repository workspace is unknown; sync before accessing it."
+    elif (
+        provider_type == ProviderType.BITBUCKET
+        and owner.lower() != settings.bitbucket_workspace.lower()
+    ):
+        detail = f"Repository '{full_name or slug}' is outside configured BITBUCKET_WORKSPACE."
     else:
-        if not settings.compiled_repo_filter.search(slug):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail=f"Repository '{slug}' is excluded by REPO_FILTER_REGEX.",
-            )
+        detail = f"Repository '{full_name or slug}' is excluded by REPO_FILTER_REGEX."
+    raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=detail)
 
 
 async def resolve_repo_and_provider(
@@ -136,11 +134,14 @@ async def resolve_repo_and_provider(
     elif repo_identifier.startswith(f"{ProviderType.BITBUCKET.value}:"):
         slug = repo_identifier.split(":", 1)[1].strip("/")
         if _is_valid_segment(slug) and ProviderType.BITBUCKET in providers:
-            _enforce_repo_scope(settings, ProviderType.BITBUCKET, slug)
+            _enforce_repo_scope(
+                settings, ProviderType.BITBUCKET, slug, owner=settings.bitbucket_workspace
+            )
             return (
                 Repository(
                     provider=ProviderType.BITBUCKET,
                     repo_key=make_repo_key(ProviderType.BITBUCKET, slug),
+                    owner=settings.bitbucket_workspace,
                     slug=slug,
                     name=slug,
                 ),
@@ -175,10 +176,13 @@ async def resolve_repo_and_provider(
     elif ProviderType.BITBUCKET in providers:
         slug = repo_identifier.strip()
         if _is_valid_segment(slug):
-            _enforce_repo_scope(settings, ProviderType.BITBUCKET, slug)
+            _enforce_repo_scope(
+                settings, ProviderType.BITBUCKET, slug, owner=settings.bitbucket_workspace
+            )
             return (
                 Repository(
                     provider=ProviderType.BITBUCKET,
+                    owner=settings.bitbucket_workspace,
                     slug=slug,
                     name=slug,
                 ),

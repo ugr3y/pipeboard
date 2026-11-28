@@ -848,7 +848,22 @@ async def test_sync_all_all_provider_and_partial_provider_backoff(db: Database):
 
 
 @pytest.mark.asyncio
-async def test_malformed_discovery_response_preserves_cached_data(db: Database):
+@pytest.mark.parametrize(
+    ("gh_payload", "bb_payload"),
+    [
+        ({"message": "unexpected"}, {"unexpected": True}),
+        ([{}], {"values": [{}]}),
+        ([None], {"values": [None]}),
+        ([{"name": "svc-api", "owner": {}}], {"values": [{"slug": " "}]}),
+        (
+            [{"name": "svc-api", "owner": {"login": "octo-org"}, "full_name": "other/svc-api"}],
+            {"values": [{"slug": 123}]},
+        ),
+    ],
+)
+async def test_malformed_discovery_response_preserves_cached_data(
+    db: Database, gh_payload: object, bb_payload: object
+):
     gh_repo = Repository(
         provider=ProviderType.GITHUB,
         owner="octo-org",
@@ -890,10 +905,10 @@ async def test_malformed_discovery_response_preserves_cached_data(db: Database):
     )
 
     def malformed_gh(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json={"message": "unexpected"})
+        return httpx.Response(200, json=gh_payload)
 
     def malformed_bb(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json={"unexpected": True})
+        return httpx.Response(200, json=bb_payload)
 
     settings = make_settings(
         github_token="ghp_test",
@@ -923,6 +938,7 @@ async def test_malformed_discovery_response_preserves_cached_data(db: Database):
 async def test_github_user_403_recovers_and_clears_warning(db: Database):
     user_forbidden = True
     user_calls = 0
+    runs_calls = 0
 
     private_repo = Repository(
         provider=ProviderType.GITHUB,
@@ -935,7 +951,7 @@ async def test_github_user_403_recovers_and_clears_warning(db: Database):
     await db.upsert_repositories([private_repo])
 
     def handler(request: httpx.Request) -> httpx.Response:
-        nonlocal user_calls
+        nonlocal user_calls, runs_calls
         path = request.url.path
         if path == "/users/alice":
             return httpx.Response(200, json={"login": "alice", "type": "User"})
@@ -972,6 +988,7 @@ async def test_github_user_403_recovers_and_clears_warning(db: Database):
         if path.endswith("/actions/workflows"):
             return httpx.Response(200, json={"workflows": [{"id": 1, "state": "active"}]})
         if path.endswith("/actions/runs"):
+            runs_calls += 1
             return httpx.Response(200, json={"workflow_runs": []})
         return httpx.Response(404)
 
@@ -998,6 +1015,15 @@ async def test_github_user_403_recovers_and_clears_warning(db: Database):
         assert await db.get_state("last_sync_error") is not None
         assert await db.get_repository("github:alice/private-app") is not None
 
+        # A successful ordinary refresh must not clear an outstanding discovery warning.
+        warning = await db.get_state("last_sync_error")
+        old_poll = (datetime.now(UTC) - timedelta(seconds=20)).isoformat()
+        await db.update_repo_poll_state("github:alice/private-app", True, old_poll)
+        previous_runs_calls = runs_calls
+        await poller.poll_once()
+        assert runs_calls == previous_runs_calls + 1
+        assert await db.get_state("last_sync_error") == warning
+
         # Once /user access recovers, the next sync retries /user and discovers private repos
         user_forbidden = False
         second = await poller.sync_all()
@@ -1007,6 +1033,116 @@ async def test_github_user_403_recovers_and_clears_warning(db: Database):
         assert second == {"discovered": 2, "refreshed": 2}
         assert await db.get_state("last_sync_error") is None
         assert await db.get_repository("github:alice/new-private") is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner_type", [None, "Bot", 123])
+async def test_invalid_github_owner_type_preserves_cached_repositories(
+    db: Database, owner_type: object
+):
+    repo = Repository(
+        provider=ProviderType.GITHUB,
+        owner="octo-org",
+        slug="private",
+        name="private",
+        full_name="octo-org/private",
+        has_pipelines=True,
+    )
+    await db.upsert_repositories([repo])
+    await db.upsert_pipelines(
+        [
+            PipelineRun(
+                uuid="gh:private",
+                provider=ProviderType.GITHUB,
+                repo_key=repo.repo_key,
+                repo_slug=repo.slug,
+                build_number=1,
+                status=PipelineStatus.SUCCESSFUL,
+            )
+        ]
+    )
+    requests: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request.url.path)
+        payload: dict[str, object] = {"login": "octo-org"}
+        if owner_type is not None:
+            payload["type"] = owner_type
+        return httpx.Response(200, json=payload)
+
+    settings = make_settings(
+        bitbucket_workspace="",
+        bitbucket_token="",
+        github_token="ghp_test",
+        github_owner="octo-org",
+        github_owner_type="auto",
+    )
+    async with GitHubProvider(
+        settings, transport=httpx.MockTransport(handler), max_retries=0
+    ) as gh:
+        poller = PipelinePoller(settings, db, {ProviderType.GITHUB: gh})
+        with pytest.raises(ProviderAPIError, match="owner type"):
+            await poller.sync_all()
+
+    assert requests == ["/users/octo-org"]
+    assert await db.get_repository(repo.repo_key) is not None
+    assert [run.uuid for run in await db.get_recent_pipelines(repo.repo_key)] == ["gh:private"]
+
+
+@pytest.mark.asyncio
+async def test_workspace_change_reprobes_same_slug_without_old_runs(db: Database):
+    await db.upsert_repositories(
+        [
+            Repository(
+                slug="shared",
+                name="Old repo",
+                owner="old-workspace",
+                uuid="{old-repo}",
+                has_pipelines=False,
+            )
+        ]
+    )
+    await db.upsert_pipelines(
+        [
+            PipelineRun(
+                uuid="{old-run}",
+                repo_slug="shared",
+                build_number=1,
+                status=PipelineStatus.SUCCESSFUL,
+            )
+        ]
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/repositories/acme-workspace"):
+            return httpx.Response(200, json={"values": [{"slug": "shared", "uuid": "{new-repo}"}]})
+        if request.url.path.endswith("/bitbucket-pipelines.yml"):
+            return httpx.Response(200, text="pipelines:\n  default:\n    - step: {script: [ok]}")
+        if request.url.path.endswith("/pipelines/"):
+            return httpx.Response(
+                200,
+                json={
+                    "values": [
+                        {
+                            "uuid": "{new-run}",
+                            "build_number": 2,
+                            "state": {"name": "COMPLETED", "result": {"name": "SUCCESSFUL"}},
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
+    settings = make_settings()
+    async with BitbucketProvider(settings, transport=httpx.MockTransport(handler)) as bb:
+        poller = PipelinePoller(settings, db, {ProviderType.BITBUCKET: bb})
+        assert await poller.sync_all() == {"discovered": 1, "refreshed": 1}
+
+    repo = await db.get_repository("bitbucket:shared")
+    assert repo is not None
+    assert repo.owner == "acme-workspace"
+    assert repo.has_pipelines is True
+    assert [run.uuid for run in await db.get_recent_pipelines(repo.repo_key)] == ["{new-run}"]
 
 
 @pytest.mark.asyncio

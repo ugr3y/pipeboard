@@ -385,53 +385,80 @@ class Database:
         return None
 
     async def upsert_repositories(self, repos: list[Repository]) -> None:
-        """Insert or update repository metadata while preserving pipeline probe state."""
+        """Update metadata, retaining probe state only for the same repository."""
         if not repos:
             return
         now = utc_now_iso()
         async with self._write_lock:
-            await self.conn.executemany(
-                """
-                INSERT INTO repositories (
-                    repo_key, provider, owner, slug, uuid, name, full_name,
-                    mainbranch, web_url, pipelines_url,
-                    has_pipelines, pipelines_checked_at, last_polled_at, is_active_run, updated_at
+            try:
+                # Bitbucket keys contain only the slug, so a different repository must not
+                # inherit the previous workspace's cached runs or probe state.
+                replaced = await self.conn.executemany(
+                    """
+                    DELETE FROM repositories
+                    WHERE repo_key = ? AND provider = 'bitbucket'
+                      AND (
+                        (lower(owner) != lower(?) AND (uuid = '' OR ? = '' OR uuid != ?))
+                        OR (uuid != '' AND ? != '' AND uuid != ?)
+                      )
+                    """,
+                    [
+                        (r.repo_key, r.owner, r.uuid, r.uuid, r.uuid, r.uuid)
+                        for r in repos
+                        if r.provider == ProviderType.BITBUCKET and r.owner
+                    ],
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(repo_key) DO UPDATE SET
-                    provider = excluded.provider,
-                    owner = excluded.owner,
-                    slug = excluded.slug,
-                    uuid = excluded.uuid,
-                    name = excluded.name,
-                    full_name = excluded.full_name,
-                    mainbranch = excluded.mainbranch,
-                    web_url = excluded.web_url,
-                    pipelines_url = excluded.pipelines_url,
-                    updated_at = excluded.updated_at
-                """,
-                [
-                    (
-                        r.repo_key,
-                        r.provider.value,
-                        r.owner,
-                        r.slug,
-                        r.uuid,
-                        r.name,
-                        r.full_name,
-                        r.mainbranch,
-                        r.web_url,
-                        r.pipelines_url,
-                        None if r.has_pipelines is None else int(r.has_pipelines),
-                        r.pipelines_checked_at,
-                        r.last_polled_at,
-                        int(r.is_active_run),
-                        r.updated_at or now,
+                await self.conn.executemany(
+                    """
+                    INSERT INTO repositories (
+                        repo_key, provider, owner, slug, uuid, name, full_name,
+                        mainbranch, web_url, pipelines_url,
+                        has_pipelines, pipelines_checked_at, last_polled_at,
+                        is_active_run, updated_at
                     )
-                    for r in repos
-                ],
-            )
-            await self.conn.commit()
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(repo_key) DO UPDATE SET
+                        provider = excluded.provider,
+                        owner = excluded.owner,
+                        slug = excluded.slug,
+                        uuid = excluded.uuid,
+                        name = excluded.name,
+                        full_name = excluded.full_name,
+                        mainbranch = excluded.mainbranch,
+                        web_url = excluded.web_url,
+                        pipelines_url = excluded.pipelines_url,
+                        updated_at = excluded.updated_at
+                    """,
+                    [
+                        (
+                            r.repo_key,
+                            r.provider.value,
+                            r.owner,
+                            r.slug,
+                            r.uuid,
+                            r.name,
+                            r.full_name,
+                            r.mainbranch,
+                            r.web_url,
+                            r.pipelines_url,
+                            None if r.has_pipelines is None else int(r.has_pipelines),
+                            r.pipelines_checked_at,
+                            r.last_polled_at,
+                            int(r.is_active_run),
+                            r.updated_at or now,
+                        )
+                        for r in repos
+                    ],
+                )
+                await self.conn.commit()
+                if replaced.rowcount > 0:
+                    logger.warning(
+                        "Discarded cached runs and probe state for %d replaced Bitbucket repos.",
+                        replaced.rowcount,
+                    )
+            except BaseException:
+                await self.conn.rollback()
+                raise
 
     async def prune_missing_repositories(
         self,

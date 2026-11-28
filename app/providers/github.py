@@ -484,8 +484,13 @@ class GitHubProvider:
                 f"expected object, got {type(payload).__name__}.",
                 status_code=response.status_code,
             )
+        owner_type = payload.get("type")
+        if not isinstance(owner_type, str) or owner_type.lower() not in {"organization", "user"}:
+            raise GitHubAPIError(
+                f"Unexpected GitHub owner type for '{self.owner}': {owner_type!r}."
+            )
         resolved: Literal["org", "user"] = (
-            "org" if str(payload.get("type") or "").lower() == "organization" else "user"
+            "org" if owner_type.lower() == "organization" else "user"
         )
         self._resolved_owner_type = resolved
         return resolved
@@ -588,16 +593,23 @@ class GitHubProvider:
             pages += 1
 
             for item in payload:
-                if not isinstance(item, dict):
-                    continue
-                slug = str(item.get("name") or "").strip()
-                owner_obj = item.get("owner") or {}
-                owner_login = str(owner_obj.get("login") or self.owner or "").strip()
-                full_name = str(item.get("full_name") or "").strip()
+                if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+                    raise GitHubAPIError("Invalid repository in GitHub discovery response.")
+                slug = item["name"].strip()
+                owner_obj = item.get("owner")
+                if not isinstance(owner_obj, dict) or not isinstance(owner_obj.get("login"), str):
+                    raise GitHubAPIError("Invalid repository owner in GitHub discovery response.")
+                owner_login = owner_obj["login"].strip()
+                full_name_value = item.get("full_name")
+                if full_name_value is not None and not isinstance(full_name_value, str):
+                    raise GitHubAPIError("Invalid repository full name in GitHub discovery.")
+                full_name = (full_name_value or "").strip()
                 if not full_name and owner_login and slug:
                     full_name = f"{owner_login}/{slug}"
                 if not slug or not owner_login:
-                    continue
+                    raise GitHubAPIError("Missing repository name or owner in GitHub discovery.")
+                if full_name.lower() != f"{owner_login}/{slug}".lower():
+                    raise GitHubAPIError("Inconsistent repository identity in GitHub discovery.")
 
                 if filter_by_owner_login and owner_login.lower() != filter_by_owner_login:
                     continue

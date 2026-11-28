@@ -309,10 +309,12 @@ class BitbucketClient:
             pages += 1
 
             for item in payload["values"]:
-                if not isinstance(item, dict):
-                    continue
-                slug = str(item.get("slug") or "")
-                if not slug or not pattern.search(slug):
+                if not isinstance(item, dict) or not isinstance(item.get("slug"), str):
+                    raise BitbucketAPIError("Invalid repository in Bitbucket discovery response.")
+                slug = item["slug"].strip()
+                if not slug:
+                    raise BitbucketAPIError("Missing repository slug in Bitbucket discovery.")
+                if not pattern.search(slug):
                     continue
                 mainbranch_obj = item.get("mainbranch") or {}
                 links = item.get("links") or {}

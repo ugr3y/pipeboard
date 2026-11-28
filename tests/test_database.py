@@ -119,6 +119,77 @@ async def test_app_state_and_pruning(db: Database):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("old_owner", "old_uuid", "preserve"),
+    [
+        ("old-workspace", "{old}", False),
+        ("acme-workspace", "{old}", False),
+        ("", "{old}", False),
+        ("", "", False),
+        ("", "{new}", True),
+        ("old-workspace", "{new}", True),
+        ("acme-workspace", "{new}", True),
+    ],
+)
+async def test_bitbucket_discovery_does_not_inherit_other_repository_cache(
+    db: Database, old_owner: str, old_uuid: str, preserve: bool
+):
+    await db.upsert_repositories(
+        [Repository(slug="shared", name="Old", owner=old_owner, uuid=old_uuid, has_pipelines=True)]
+    )
+    await db.upsert_pipelines(
+        [
+            PipelineRun(
+                uuid="{old-run}",
+                repo_slug="shared",
+                build_number=1,
+                status=PipelineStatus.SUCCESSFUL,
+            )
+        ]
+    )
+
+    await db.upsert_repositories(
+        [Repository(slug="shared", name="New", owner="acme-workspace", uuid="{new}")]
+    )
+
+    repo = await db.get_repository("bitbucket:shared")
+    assert repo is not None
+    assert repo.owner == "acme-workspace"
+    assert repo.has_pipelines is (True if preserve else None)
+    runs = await db.get_recent_pipelines("bitbucket:shared")
+    assert [run.uuid for run in runs] == (["{old-run}"] if preserve else [])
+
+
+@pytest.mark.asyncio
+async def test_bitbucket_cache_replacement_rolls_back_on_insert_failure(db: Database):
+    import aiosqlite
+
+    await db.upsert_repositories(
+        [Repository(slug="shared", name="Old", owner="old-workspace", uuid="{old}")]
+    )
+    await db.upsert_pipelines(
+        [PipelineRun(uuid="{old-run}", repo_slug="shared", build_number=1)]
+    )
+    await db.conn.execute(
+        """
+        CREATE TRIGGER reject_new_repo BEFORE INSERT ON repositories
+        WHEN NEW.owner = 'acme-workspace'
+        BEGIN SELECT RAISE(ABORT, 'insert failed'); END
+        """
+    )
+    await db.conn.commit()
+
+    with pytest.raises(aiosqlite.IntegrityError, match="insert failed"):
+        await db.upsert_repositories(
+            [Repository(slug="shared", name="New", owner="acme-workspace", uuid="{new}")]
+        )
+
+    repo = await db.get_repository("bitbucket:shared")
+    assert repo is not None and repo.owner == "old-workspace"
+    assert [run.uuid for run in await db.get_recent_pipelines(repo.repo_key)] == ["{old-run}"]
+
+
+@pytest.mark.asyncio
 async def test_multi_provider_same_slug_coexistence_and_scoped_pruning(db: Database):
     from app.models import ProviderType
 

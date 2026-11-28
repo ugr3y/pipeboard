@@ -13,6 +13,8 @@
 4. **Main table granularity (v1):** Keep **1 row per repository** showing its latest workflow run (with a workflow name badge and recent runs in the logs drawer), consistent with Bitbucket Cloud rows.
 5. **Security / HTML & CSRF safety:** Never serialize upstream YAML/workflow metadata with raw `json.dumps()` + `| safe` in templates—use Jinja2's `| tojson` (HTML-safe JSON escaping) and escape any upstream API error strings before embedding in HTML responses. Protect state-changing browser routes (`POST /api/sync`, `/trigger`, `/rerun`) with stateless Fetch Metadata (`Sec-Fetch-Site`) + `Origin`/`Referer` CSRF validation, and enforce `GITHUB_OWNER` + `REPO_FILTER_REGEX` on direct uncached repository lookups as well as discovery and webhooks.
 
+Cached Bitbucket repositories are scoped to `BITBUCKET_WORKSPACE`. Entries with an unknown workspace are hidden until rediscovered; if a newly discovered repository shares a slug with a different or unverifiable cached repository, the old cached runs and probe state are discarded rather than attributed to the new repository.
+
 ---
 
 ## GitHub Actions ↔ Bitbucket Pipelines Concept Map

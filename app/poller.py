@@ -426,6 +426,12 @@ class PipelinePoller:
                     )
                     return False
 
+                if not self.settings.is_repo_in_scope(
+                    repo.provider, repo.slug, owner=repo.owner, full_name=repo.full_name
+                ):
+                    logger.warning("Skipping out-of-scope repository %s.", repo.repo_key)
+                    return False
+
                 now = datetime.now(UTC)
                 if self._is_rate_limited(repo.provider, now):
                     return False
@@ -529,9 +535,14 @@ class PipelinePoller:
         targets = [
             repo.repo_key
             for repo in repos
-            if force_probe
-            or repo.has_pipelines is True
-            or self._should_probe_pipelines(repo, now)
+            if self.settings.is_repo_in_scope(
+                repo.provider, repo.slug, owner=repo.owner, full_name=repo.full_name
+            )
+            and (
+                force_probe
+                or repo.has_pipelines is True
+                or self._should_probe_pipelines(repo, now)
+            )
         ]
         refreshed, refresh_errors = await self._refresh_targets(
             targets,
@@ -734,6 +745,10 @@ class PipelinePoller:
         repos = await self.db.list_repositories(provider=ptype)
         due_keys: list[str] = []
         for repo in repos:
+            if not self.settings.is_repo_in_scope(
+                repo.provider, repo.slug, owner=repo.owner, full_name=repo.full_name
+            ):
+                continue
             if repo.has_pipelines is None or self._should_probe_pipelines(repo, now):
                 due_keys.append(repo.repo_key)
                 continue
@@ -753,8 +768,10 @@ class PipelinePoller:
             return False
 
         _, refresh_errors = await self._refresh_targets(due_keys)
-        if refresh_errors:
-            self._provider_errors[ptype] = "; ".join(refresh_errors)
+        discovery_warning = self._provider_discovery_warnings.get(ptype)
+        issues = [*([discovery_warning] if discovery_warning else []), *refresh_errors]
+        if issues:
+            self._provider_errors[ptype] = "; ".join(issues)
         else:
             self._provider_errors.pop(ptype, None)
         return True

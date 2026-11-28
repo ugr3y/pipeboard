@@ -290,7 +290,14 @@ async def test_trigger_template_escapes_custom_variable_json():
     async with app.router.lifespan_context(app):
         app.state.poller.async_refresh_delay = 0.0
         await app.state.db.upsert_repositories(
-            [Repository(slug="api-service", name="API Service", has_pipelines=True)]
+            [
+                Repository(
+                    slug="api-service",
+                    name="API Service",
+                    owner="acme-workspace",
+                    has_pipelines=True,
+                )
+            ]
         )
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -331,7 +338,14 @@ async def test_read_only_mode_blocks_triggers():
     async with app.router.lifespan_context(app):
         app.state.poller.async_refresh_delay = 0.0
         await app.state.db.upsert_repositories(
-            [Repository(slug="api-service", name="API Service", has_pipelines=True)]
+            [
+                Repository(
+                    slug="api-service",
+                    name="API Service",
+                    owner="acme-workspace",
+                    has_pipelines=True,
+                )
+            ]
         )
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -388,7 +402,14 @@ async def test_trigger_api_and_webhook_hmac():
     async with app.router.lifespan_context(app):
         app.state.poller.async_refresh_delay = 0.0
         await app.state.db.upsert_repositories(
-            [Repository(slug="api-service", name="API Service", has_pipelines=True)]
+            [
+                Repository(
+                    slug="api-service",
+                    name="API Service",
+                    owner="acme-workspace",
+                    has_pipelines=True,
+                )
+            ]
         )
         await app.state.db.update_repo_pipeline_status("api-service", True)
         await app.state.db.upsert_pipelines(
@@ -709,7 +730,14 @@ async def test_csrf_blocks_cross_origin_and_allows_same_origin_api_and_webhooks(
     async with app.router.lifespan_context(app):
         app.state.poller.async_refresh_delay = 0.0
         await app.state.db.upsert_repositories(
-            [Repository(slug="api-service", name="API Service", has_pipelines=True)]
+            [
+                Repository(
+                    slug="api-service",
+                    name="API Service",
+                    owner="acme-workspace",
+                    has_pipelines=True,
+                )
+            ]
         )
         await app.state.db.upsert_pipelines(
             [
@@ -1291,6 +1319,82 @@ async def test_dashboard_and_partials_enforce_repository_scope():
                     "filtered-bb-branch",
                 ):
                     assert forbidden not in resp.text
+
+
+@pytest.mark.asyncio
+async def test_bitbucket_workspace_scope_blocks_stale_and_unknown_cached_repositories():
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        if request.method == "POST":
+            return httpx.Response(
+                201,
+                json={
+                    "uuid": "{new-run}",
+                    "build_number": 1,
+                    "state": {"name": "PENDING"},
+                    "target": json.loads(request.content)["target"],
+                },
+            )
+        return httpx.Response(200, json={"values": []})
+
+    settings = make_settings()
+    app = create_app(
+        settings=settings,
+        start_poller=False,
+        bitbucket_transport=httpx.MockTransport(handler),
+    )
+    async with app.router.lifespan_context(app):
+        await app.state.db.upsert_repositories(
+            [
+                Repository(
+                    slug="shared",
+                    name="Old workspace secret",
+                    owner="old-workspace",
+                    has_pipelines=True,
+                ),
+                Repository(slug="unknown", name="Unknown workspace", has_pipelines=True),
+                Repository(
+                    slug="current",
+                    name="Current workspace",
+                    owner="acme-workspace",
+                    has_pipelines=True,
+                ),
+            ]
+        )
+        await app.state.db.upsert_pipelines(
+            [
+                PipelineRun(
+                    uuid="{old-run}",
+                    repo_slug="shared",
+                    build_number=1,
+                    status=PipelineStatus.FAILED,
+                    ref_name="old-secret-branch",
+                )
+            ]
+        )
+        assert (await app.state.db.get_dashboard_summary(settings=settings)).total_repos == 1
+        assert await app.state.db.get_distinct_branches(settings=settings) == []
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            dashboard = await client.get("/")
+            assert "Current workspace" in dashboard.text
+            assert "Old workspace secret" not in dashboard.text
+            assert "Unknown workspace" not in dashboard.text
+            for slug in ("shared", "unknown"):
+                modal = await client.get(f"/partials/repos/{slug}/trigger-modal")
+                assert modal.status_code == 403
+                assert (
+                    await client.post(f"/api/repos/{slug}/trigger", json={"branch": "main"})
+                ).status_code == 403
+                assert not await app.state.poller.refresh_repo(f"bitbucket:{slug}")
+            assert calls == []
+            response = await client.post("/api/repos/uncached/trigger", json={"branch": "main"})
+            assert response.status_code == 201
+            assert any(
+                path.endswith("/repositories/acme-workspace/uncached/pipelines/") for path in calls
+            )
 
 
 @pytest.mark.asyncio
