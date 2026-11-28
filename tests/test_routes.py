@@ -6,6 +6,7 @@ import base64
 import hashlib
 import hmac
 import json
+import re
 
 import httpx
 import pytest
@@ -158,11 +159,29 @@ async def test_trigger_template_escapes_custom_variable_json():
         )
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            response = await client.get("/partials/repos/api-service/trigger-modal")
+            modal_response = await client.get("/partials/repos/api-service/trigger-modal")
+            vars_response = await client.get(
+                "/partials/repos/api-service/trigger-vars",
+                params={"branch": "main"},
+            )
 
-    assert response.status_code == 200
-    assert "</script><script>" not in response.text
-    assert "\\u003c/script\\u003e" in response.text
+    payload = "</script><script>alert(1)</script>"
+    for response in (modal_response, vars_response):
+        assert response.status_code == 200
+        assert "</script><script>" not in response.text
+        assert "\\u003c/script\\u003e" in response.text
+
+        match = re.search(
+            r'<script id="custom-vars-data" type="application/json">(.*?)</script>',
+            response.text,
+            re.DOTALL,
+        )
+        assert match is not None
+        parsed_vars = json.loads(match.group(1))
+        assert len(parsed_vars["deploy"]) == 1
+        assert parsed_vars["deploy"][0]["name"] == "ENV"
+        assert parsed_vars["deploy"][0]["default"] == payload
+        assert parsed_vars["deploy"][0]["allowed_values"] == []
 
 
 @pytest.mark.asyncio
