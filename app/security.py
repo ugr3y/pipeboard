@@ -1,4 +1,4 @@
-"""Authentication, read-only guards, and Bitbucket webhook signature verification."""
+"""Authentication, read-only guards, and webhook HMAC signature verification."""
 
 from __future__ import annotations
 
@@ -57,7 +57,7 @@ async def require_writable(request: Request) -> None:
 
 
 def verify_webhook_signature(raw_body: bytes, signature_header: str | None, secret: str) -> bool:
-    """Verify Bitbucket Cloud HMAC signature (X-Hub-Signature / X-Hub-Signature-256)."""
+    """Verify Bitbucket Cloud or GitHub HMAC signature (X-Hub-Signature / X-Hub-Signature-256)."""
     if not signature_header or "=" not in signature_header:
         return False
     algo_name, provided_sig = signature_header.split("=", 1)

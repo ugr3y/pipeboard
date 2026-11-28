@@ -15,7 +15,11 @@ from app import __version__
 from app.bitbucket_client import BitbucketClient
 from app.config import Settings
 from app.database import Database
+from app.models import ProviderType
 from app.poller import PipelinePoller
+from app.providers.base import CIProvider
+from app.providers.bitbucket import BitbucketProvider
+from app.providers.github import GitHubProvider
 from app.routes.api import router as api_router
 from app.routes.ui import router as ui_router
 
@@ -34,6 +38,8 @@ def create_app(
     *,
     start_poller: bool = True,
     bitbucket_transport: httpx.AsyncBaseTransport | None = None,
+    github_transport: httpx.AsyncBaseTransport | None = None,
+    github_blob_transport: httpx.AsyncBaseTransport | None = None,
 ) -> FastAPI:
     """Create and configure the FastAPI application instance."""
     resolved_settings = settings or Settings()  # type: ignore[call-arg]
@@ -44,16 +50,33 @@ def create_app(
         db = Database(resolved_settings.database_path)
         await db.connect()
 
-        client = BitbucketClient(
-            resolved_settings,
-            transport=bitbucket_transport,
-        )
-        poller = PipelinePoller(resolved_settings, db, client)
-        client.on_rate_limit = poller.record_rate_limit
+        providers: dict[ProviderType, CIProvider] = {}
+        bitbucket_client: BitbucketClient | None = None
+
+        if resolved_settings.bitbucket_enabled:
+            bb_provider = BitbucketProvider(
+                resolved_settings,
+                transport=bitbucket_transport,
+            )
+            providers[ProviderType.BITBUCKET] = bb_provider
+            bitbucket_client = bb_provider.client
+
+        if resolved_settings.github_enabled:
+            gh_provider = GitHubProvider(
+                resolved_settings,
+                transport=github_transport,
+                blob_transport=github_blob_transport,
+            )
+            providers[ProviderType.GITHUB] = gh_provider
+
+        poller = PipelinePoller(resolved_settings, db, providers)
+        for ptype, provider in providers.items():
+            provider.on_rate_limit = poller.make_rate_limit_callback(ptype)
 
         app.state.settings = resolved_settings
         app.state.db = db
-        app.state.bitbucket_client = client
+        app.state.providers = providers
+        app.state.bitbucket_client = bitbucket_client
         app.state.poller = poller
 
         if start_poller:
@@ -63,12 +86,13 @@ def create_app(
             yield
         finally:
             await poller.stop()
-            await client.aclose()
+            for provider in providers.values():
+                await provider.aclose()
             await db.close()
 
     app = FastAPI(
         title="PipeBoard",
-        description="Self-hosted Bitbucket Cloud Pipelines Dashboard",
+        description="Self-hosted Bitbucket Cloud & GitHub Actions Dashboard",
         version=__version__,
         lifespan=lifespan,
     )
@@ -78,12 +102,17 @@ def create_app(
 
     @app.get("/health", tags=["health"])
     async def health() -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "status": "ok",
             "version": __version__,
-            "workspace": resolved_settings.bitbucket_workspace,
+            "providers": [p.value for p in resolved_settings.enabled_providers],
             "read_only_mode": resolved_settings.read_only_mode,
         }
+        if resolved_settings.bitbucket_enabled:
+            payload["workspace"] = resolved_settings.bitbucket_workspace
+        if resolved_settings.github_enabled:
+            payload["github_owner"] = resolved_settings.github_owner or None
+        return payload
 
     app.include_router(ui_router)
     app.include_router(api_router)

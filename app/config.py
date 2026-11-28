@@ -7,8 +7,10 @@ import re
 from functools import cached_property
 from typing import Literal
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from app.models import ProviderType
 
 
 class Settings(BaseSettings):
@@ -21,9 +23,12 @@ class Settings(BaseSettings):
         case_sensitive=False,
     )
 
-    bitbucket_workspace: str = Field(..., description="Bitbucket Cloud workspace slug.")
+    bitbucket_workspace: str = Field(
+        default="",
+        description="Bitbucket Cloud workspace slug.",
+    )
     bitbucket_token: str = Field(
-        ...,
+        default="",
         description="Workspace/Repository Access Token or App Password.",
     )
     bitbucket_auth_type: Literal["bearer", "basic"] = Field(
@@ -33,6 +38,27 @@ class Settings(BaseSettings):
     bitbucket_api_base: str = Field(
         default="https://api.bitbucket.org/2.0",
         description="Bitbucket Cloud REST API v2.0 base URL.",
+    )
+
+    github_token: str = Field(
+        default="",
+        description="GitHub Fine-Grained or Classic Personal Access Token.",
+    )
+    github_owner: str = Field(
+        default="",
+        description="Optional GitHub org or user login to scope repository discovery.",
+    )
+    github_owner_type: Literal["auto", "org", "user"] = Field(
+        default="auto",
+        description="GitHub owner type: 'auto', 'org', or 'user'.",
+    )
+    github_api_base: str = Field(
+        default="https://api.github.com",
+        description="GitHub REST API base URL (override for GitHub Enterprise Server).",
+    )
+    github_webhook_secret: str = Field(
+        default="",
+        description="Optional HMAC secret for GitHub webhooks (falls back to WEBHOOK_SECRET).",
     )
 
     poll_interval_active: int = Field(
@@ -55,17 +81,21 @@ class Settings(BaseSettings):
     repo_filter_regex: str = Field(default=".*")
     log_level: str = Field(default="INFO")
 
-    @field_validator("bitbucket_workspace", "bitbucket_token")
+    @field_validator(
+        "bitbucket_workspace",
+        "bitbucket_token",
+        "github_token",
+        "github_owner",
+        "webhook_secret",
+        "github_webhook_secret",
+    )
     @classmethod
-    def _validate_non_empty(cls, value: str) -> str:
-        stripped = value.strip()
-        if not stripped:
-            raise ValueError("must not be empty")
-        return stripped
+    def _strip_whitespace(cls, value: str) -> str:
+        return value.strip()
 
-    @field_validator("bitbucket_auth_type", mode="before")
+    @field_validator("bitbucket_auth_type", "github_owner_type", mode="before")
     @classmethod
-    def _normalize_auth_type(cls, value: str) -> str:
+    def _normalize_lower(cls, value: str) -> str:
         if isinstance(value, str):
             return value.strip().lower()
         return value
@@ -79,15 +109,57 @@ class Settings(BaseSettings):
             raise ValueError(f"Invalid REPO_FILTER_REGEX: {exc}") from exc
         return value
 
-    @field_validator("bitbucket_api_base")
+    @field_validator("bitbucket_api_base", "github_api_base")
     @classmethod
     def _strip_trailing_slash(cls, value: str) -> str:
-        return value.rstrip("/")
+        cleaned = value.strip().rstrip("/")
+        if not cleaned:
+            raise ValueError("API base URL must not be empty")
+        return cleaned
+
+    @model_validator(mode="after")
+    def _validate_providers(self) -> Settings:
+        if bool(self.bitbucket_workspace) != bool(self.bitbucket_token):
+            raise ValueError(
+                "Both BITBUCKET_WORKSPACE and BITBUCKET_TOKEN must be set "
+                "to enable Bitbucket Cloud."
+            )
+        if not self.bitbucket_enabled and not self.github_enabled:
+            raise ValueError(
+                "At least one CI provider must be configured: set "
+                "BITBUCKET_WORKSPACE + BITBUCKET_TOKEN and/or GITHUB_TOKEN."
+            )
+        return self
 
     @cached_property
     def compiled_repo_filter(self) -> re.Pattern[str]:
         """Compiled regular expression for filtering repository slugs."""
         return re.compile(self.repo_filter_regex)
+
+    @property
+    def bitbucket_enabled(self) -> bool:
+        """Whether Bitbucket Cloud Pipelines integration is configured."""
+        return bool(self.bitbucket_workspace and self.bitbucket_token)
+
+    @property
+    def github_enabled(self) -> bool:
+        """Whether GitHub Actions integration is configured."""
+        return bool(self.github_token)
+
+    @property
+    def enabled_providers(self) -> list[ProviderType]:
+        """Ordered list of enabled CI/CD providers."""
+        providers: list[ProviderType] = []
+        if self.bitbucket_enabled:
+            providers.append(ProviderType.BITBUCKET)
+        if self.github_enabled:
+            providers.append(ProviderType.GITHUB)
+        return providers
+
+    @property
+    def effective_github_webhook_secret(self) -> str:
+        """Return GITHUB_WEBHOOK_SECRET if configured, else fall back to WEBHOOK_SECRET."""
+        return self.github_webhook_secret or self.webhook_secret
 
     @property
     def auth_enabled(self) -> bool:

@@ -38,7 +38,7 @@
 | :--- | :--- | :---: |
 | **Phase 1** | Provider abstraction, multi-provider models & SQLite migration | **Done** |
 | **Phase 2** | `GitHubProvider` REST client & `.github/workflows/*.yml` parser | **Done** |
-| **Phase 3** | Multi-provider `Settings`, `PipelinePoller`, `/api/webhooks/github` & routes | Pending |
+| **Phase 3** | Multi-provider `Settings`, `PipelinePoller`, `/api/webhooks/github` & routes | **Done** |
 | **Phase 4** | Unified dashboard UI, provider filter, GitHub trigger modal & log states | Pending |
 | **Phase 5** | End-to-end integration tests, `.env.example`, and `README.md` docs | Pending |
 
@@ -144,7 +144,7 @@ Implemented and verified (`ruff check app tests` + 25 passing tests):
 
 ---
 
-## Phase 3: Configuration, Multi-Provider Poller & Webhooks *(Next)*
+## Phase 3: Configuration, Multi-Provider Poller & Webhooks *(Done)*
 
 - **`app/config.py`:**
   - Make `bitbucket_workspace` and `bitbucket_token` default to `""`.
@@ -170,7 +170,7 @@ Implemented and verified (`ruff check app tests` + 25 passing tests):
 
 ---
 
-## Phase 4: Unified Dashboard UI
+## Phase 4: Unified Dashboard UI *(Next)*
 
 - **`app/templates/index.html`:**
   - Show configured provider source pills in header (Bitbucket workspace and/or GitHub owner).
