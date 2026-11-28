@@ -1,0 +1,884 @@
+"""Async GitHub Actions REST API client and CIProvider implementation."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import logging
+import re
+import time
+from collections.abc import Awaitable, Callable
+from datetime import datetime
+from typing import Any, Literal
+from urllib.parse import quote, urlparse
+
+import httpx
+
+from app.config import Settings
+from app.models import (
+    CustomPipelineDef,
+    ParsedPipelinesYaml,
+    PipelineRun,
+    PipelineStatus,
+    PipelineStep,
+    ProviderCapabilities,
+    ProviderType,
+    Repository,
+    TriggerPipelineRequest,
+    make_repo_key,
+)
+from app.providers.base import (
+    ProviderAPIError,
+    ProviderNotFoundError,
+    ProviderRateLimitError,
+    strip_ansi,
+)
+from app.workflow_parser import parse_github_workflow_yaml
+
+logger = logging.getLogger(__name__)
+
+_LINK_ENTRY_RE = re.compile(r"<([^>]+)>([^<]*)")
+_REL_NEXT_RE = re.compile(r';\s*rel\s*=\s*"?next"?(?:\s*;|\s*,|\s*$)', re.IGNORECASE)
+
+OwnerType = Literal["auto", "org", "user"]
+
+
+class GitHubAPIError(ProviderAPIError):
+    """Base error raised when the GitHub REST API returns an unexpected response."""
+
+    def __init__(
+        self,
+        message: str,
+        status_code: int | None = None,
+        retry_after: float | None = None,
+    ) -> None:
+        super().__init__(
+            message,
+            status_code=status_code,
+            retry_after=retry_after,
+            provider=ProviderType.GITHUB,
+        )
+
+
+class GitHubRateLimitError(GitHubAPIError, ProviderRateLimitError):
+    """Raised when GitHub enforces primary or secondary API rate limits."""
+
+
+class GitHubNotFoundError(GitHubAPIError, ProviderNotFoundError):
+    """Raised when a requested GitHub resource returns HTTP 404."""
+
+
+def parse_link_next(link_header: str | None) -> str | None:
+    """Extract the `rel=\"next\"` URL from an RFC 5988 GitHub `Link` header."""
+    if not link_header:
+        return None
+    for match in _LINK_ENTRY_RE.finditer(link_header):
+        url, params = match.group(1), match.group(2)
+        if _REL_NEXT_RE.search(params):
+            return url.strip()
+    return None
+
+
+def normalize_github_status(
+    status: str | None,
+    conclusion: str | None = None,
+) -> tuple[PipelineStatus, str, str | None]:
+    """Normalize GitHub Actions run/job `status` + `conclusion` into `PipelineStatus`.
+
+    Note: GitHub's `neutral` conclusion represents a non-failing completion and is mapped
+    to `PipelineStatus.SUCCESSFUL` (while retaining `raw_result="NEUTRAL"`) so dashboards
+    do not raise false failure alerts.
+    """
+    norm_status = (status or "").strip().lower()
+    norm_conclusion = (conclusion or "").strip().lower() or None
+    raw_state = norm_status.upper()
+    raw_result = norm_conclusion.upper() if norm_conclusion else None
+
+    if norm_status in {"queued", "requested", "pending"}:
+        return PipelineStatus.PENDING, raw_state, raw_result
+
+    if norm_status == "waiting":
+        return PipelineStatus.PAUSED, raw_state, raw_result
+
+    if norm_status == "in_progress":
+        return PipelineStatus.IN_PROGRESS, raw_state, raw_result
+
+    if norm_status == "completed":
+        conclusion_map = {
+            "success": PipelineStatus.SUCCESSFUL,
+            "neutral": PipelineStatus.SUCCESSFUL,
+            "failure": PipelineStatus.FAILED,
+            "startup_failure": PipelineStatus.FAILED,
+            "timed_out": PipelineStatus.EXPIRED,
+            "cancelled": PipelineStatus.STOPPED,
+            "skipped": PipelineStatus.STOPPED,
+            "stale": PipelineStatus.STOPPED,
+            "action_required": PipelineStatus.PAUSED,
+        }
+        mapped = conclusion_map.get(norm_conclusion or "", PipelineStatus.UNKNOWN)
+        return mapped, raw_state, raw_result
+
+    return PipelineStatus.UNKNOWN, raw_state, raw_result
+
+
+def _parse_iso_datetime(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _compute_duration_seconds(start_iso: str | None, end_iso: str | None) -> int | None:
+    start = _parse_iso_datetime(start_iso)
+    end = _parse_iso_datetime(end_iso)
+    if start is None or end is None:
+        return None
+    return max(0, int((end - start).total_seconds()))
+
+
+def _extract_github_run_id(pipeline_uuid: str) -> str:
+    cleaned = pipeline_uuid.strip()
+    if cleaned.startswith("gh:"):
+        cleaned = cleaned[3:]
+    if not cleaned:
+        raise GitHubAPIError("Invalid GitHub workflow run identifier.", status_code=400)
+    return cleaned
+
+
+def parse_workflow_run_payload(repo: Repository, payload: dict[str, Any]) -> PipelineRun:
+    """Convert a GitHub Actions workflow run JSON object into a `PipelineRun`."""
+    raw_status = payload.get("status")
+    raw_conclusion = payload.get("conclusion")
+    status, raw_state, raw_result = normalize_github_status(raw_status, raw_conclusion)
+
+    is_completed = str(raw_status or "").strip().lower() == "completed"
+    created_at = payload.get("created_at")
+    started_at = payload.get("run_started_at") or created_at
+    updated_at = payload.get("updated_at")
+    completed_on = updated_at if is_completed else None
+    duration_seconds = (
+        _compute_duration_seconds(started_at, updated_at) if is_completed else None
+    )
+
+    head_commit = payload.get("head_commit") or {}
+    actor = payload.get("actor") or payload.get("triggering_actor") or {}
+    head_branch = payload.get("head_branch")
+    workflow_id_raw = payload.get("workflow_id")
+
+    return PipelineRun(
+        uuid=f"gh:{payload.get('id', '')}",
+        provider=ProviderType.GITHUB,
+        repo_key=repo.repo_key,
+        repo_slug=repo.slug,
+        build_number=int(payload.get("run_number") or 0),
+        status=status,
+        raw_state=raw_state,
+        raw_result=raw_result,
+        ref_type="branch" if head_branch else None,
+        ref_name=head_branch,
+        selector_type=payload.get("event"),
+        selector_pattern=payload.get("name"),
+        workflow_id=str(workflow_id_raw) if workflow_id_raw is not None else None,
+        workflow_name=payload.get("name"),
+        run_url=payload.get("html_url"),
+        commit_hash=payload.get("head_sha"),
+        commit_message=head_commit.get("message") if isinstance(head_commit, dict) else None,
+        creator_name=actor.get("login") if isinstance(actor, dict) else None,
+        created_on=created_at,
+        completed_on=completed_on,
+        duration_seconds=duration_seconds,
+    )
+
+
+class GitHubProvider:
+    """Async GitHub Actions CIProvider implementation."""
+
+    provider_type: ProviderType = ProviderType.GITHUB
+    display_name: str = "GitHub Actions"
+    capabilities: ProviderCapabilities = ProviderCapabilities(
+        supports_live_logs=False,
+        supports_secured_vars=False,
+        supports_adhoc_vars=False,
+        supports_native_rerun=True,
+        supports_default_pipeline=False,
+    )
+
+    def __init__(
+        self,
+        settings: Settings | None = None,
+        *,
+        token: str | None = None,
+        owner: str | None = None,
+        owner_type: OwnerType | None = None,
+        api_base: str | None = None,
+        repo_filter_regex: str | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
+        blob_transport: httpx.AsyncBaseTransport | None = None,
+        max_retries: int = 3,
+        base_backoff: float = 1.0,
+        on_rate_limit: Callable[[float], Awaitable[None]] | None = None,
+    ) -> None:
+        self.settings = settings
+        raw_token = (
+            token
+            if token is not None
+            else str(getattr(settings, "github_token", "") or "")
+        )
+        raw_owner = (
+            owner
+            if owner is not None
+            else str(getattr(settings, "github_owner", "") or "")
+        )
+        raw_owner_type = (
+            owner_type
+            if owner_type is not None
+            else str(getattr(settings, "github_owner_type", "auto") or "auto")
+        )
+        raw_api_base = (
+            api_base
+            if api_base is not None
+            else str(getattr(settings, "github_api_base", "https://api.github.com") or "")
+        )
+
+        self.token = raw_token.strip()
+        self.owner = raw_owner.strip()
+        normalized_owner_type = raw_owner_type.strip().lower()
+        self.owner_type: OwnerType = (
+            normalized_owner_type
+            if normalized_owner_type in {"auto", "org", "user"}
+            else "auto"
+        )  # type: ignore[assignment]
+        self.base_url = (raw_api_base or "https://api.github.com").rstrip("/")
+        self._allowed_host = urlparse(self.base_url).netloc
+
+        if repo_filter_regex is not None:
+            self._repo_filter = re.compile(repo_filter_regex)
+        elif settings is not None:
+            self._repo_filter = settings.compiled_repo_filter
+        else:
+            self._repo_filter = re.compile(".*")
+
+        self.max_retries = max_retries
+        self.base_backoff = base_backoff
+        self.on_rate_limit = on_rate_limit
+
+        self._resolved_owner_type: Literal["org", "user"] | None = None
+        self._authenticated_login: str | None = None
+        self._authenticated_login_checked: bool = False
+
+        headers = {
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "PipeBoard/0.1.0",
+        }
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+
+        timeout = httpx.Timeout(connect=10.0, read=30.0, write=15.0, pool=10.0)
+        self._client = httpx.AsyncClient(
+            headers=headers,
+            timeout=timeout,
+            follow_redirects=True,
+            transport=transport,
+        )
+        # Separate client with NO Authorization header for signed log blob redirects.
+        self._blob_client = httpx.AsyncClient(
+            headers={"User-Agent": "PipeBoard/0.1.0"},
+            timeout=timeout,
+            follow_redirects=True,
+            transport=blob_transport or transport,
+        )
+
+    async def aclose(self) -> None:
+        """Close underlying HTTPX clients."""
+        await self._client.aclose()
+        await self._blob_client.aclose()
+
+    async def __aenter__(self) -> GitHubProvider:
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        await self.aclose()
+
+    def _build_url(self, url_or_path: str) -> str:
+        if url_or_path.startswith("http://") or url_or_path.startswith("https://"):
+            parsed = urlparse(url_or_path)
+            if parsed.netloc != self._allowed_host:
+                raise GitHubAPIError(
+                    f"Refusing to follow pagination URL to unexpected host: {parsed.netloc}"
+                )
+            return url_or_path
+        path = url_or_path if url_or_path.startswith("/") else f"/{url_or_path}"
+        return f"{self.base_url}{path}"
+
+    @staticmethod
+    def _is_rate_limit_response(response: httpx.Response) -> bool:
+        if response.status_code == 429:
+            return True
+        if response.status_code == 403:
+            if response.headers.get("X-RateLimit-Remaining") == "0":
+                return True
+            if response.headers.get("Retry-After") is not None:
+                return True
+        return False
+
+    @staticmethod
+    def _compute_rate_limit_delay(response: httpx.Response, fallback: float) -> float:
+        retry_after = response.headers.get("Retry-After")
+        if retry_after:
+            try:
+                parsed = float(retry_after)
+                if parsed >= 0:
+                    return min(parsed, 120.0)
+            except ValueError:
+                pass
+
+        reset_raw = response.headers.get("X-RateLimit-Reset")
+        if reset_raw:
+            try:
+                reset_ts = float(reset_raw)
+                delta = reset_ts - time.time()
+                if delta > 0:
+                    return min(delta, 120.0)
+            except ValueError:
+                pass
+
+        return fallback
+
+    async def _request(
+        self,
+        method: str,
+        url_or_path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        json_body: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+        follow_redirects: bool = True,
+        allow_statuses: frozenset[int] = frozenset(),
+    ) -> httpx.Response:
+        url = self._build_url(url_or_path)
+        last_exc: Exception | None = None
+
+        for attempt in range(self.max_retries + 1):
+            try:
+                response = await self._client.request(
+                    method,
+                    url,
+                    params=params,
+                    json=json_body,
+                    headers=headers,
+                    follow_redirects=follow_redirects,
+                )
+            except httpx.HTTPError as exc:
+                last_exc = exc
+                if attempt < self.max_retries:
+                    delay = self.base_backoff * (2**attempt)
+                    logger.warning(
+                        "GitHub network error on %s %s (%s); retrying in %.1fs",
+                        method,
+                        url,
+                        exc,
+                        delay,
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+                raise GitHubAPIError(f"Network error contacting GitHub: {exc}") from exc
+
+            if response.status_code in allow_statuses:
+                return response
+
+            if self._is_rate_limit_response(response):
+                delay = self._compute_rate_limit_delay(
+                    response,
+                    self.base_backoff * (2**attempt),
+                )
+                if self.on_rate_limit is not None:
+                    await self.on_rate_limit(delay)
+                if attempt < self.max_retries:
+                    logger.warning(
+                        "GitHub rate limit (%s) on %s %s; backing off %.1fs",
+                        response.status_code,
+                        method,
+                        url,
+                        delay,
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+                raise GitHubRateLimitError(
+                    f"GitHub API rate limit exceeded ({response.status_code}).",
+                    status_code=response.status_code,
+                    retry_after=delay,
+                )
+
+            if response.status_code in {502, 503, 504} and attempt < self.max_retries:
+                delay = self.base_backoff * (2**attempt)
+                logger.warning(
+                    "GitHub transient %s on %s %s; retrying in %.1fs",
+                    response.status_code,
+                    method,
+                    url,
+                    delay,
+                )
+                await asyncio.sleep(delay)
+                continue
+
+            if response.status_code == 404:
+                raise GitHubNotFoundError(
+                    f"Resource not found: {url}",
+                    status_code=404,
+                )
+
+            if response.is_error:
+                detail = response.text[:300]
+                try:
+                    err_json = response.json()
+                    if isinstance(err_json, dict) and err_json.get("message"):
+                        detail = str(err_json["message"])
+                except ValueError:
+                    pass
+                raise GitHubAPIError(
+                    f"GitHub API error {response.status_code}: {detail}",
+                    status_code=response.status_code,
+                )
+
+            return response
+
+        raise GitHubAPIError(f"Request failed after retries: {last_exc}")
+
+    def _owner_and_slug(self, repo: Repository) -> tuple[str, str]:
+        owner = repo.owner.strip()
+        if not owner and "/" in repo.full_name:
+            owner = repo.full_name.split("/", 1)[0].strip()
+        if not owner:
+            owner = self.owner
+        slug = repo.slug.strip()
+        if not owner or not slug:
+            raise GitHubAPIError(
+                f"Cannot determine GitHub owner/repo for repository '{repo.repo_key}'.",
+                status_code=400,
+            )
+        return owner, slug
+
+    async def _resolve_owner_type(self) -> Literal["org", "user"]:
+        if self.owner_type in {"org", "user"}:
+            return self.owner_type
+        if self._resolved_owner_type is not None:
+            return self._resolved_owner_type
+
+        response = await self._request("GET", f"/users/{quote(self.owner, safe='')}")
+        payload = response.json()
+        resolved: Literal["org", "user"] = (
+            "org" if str(payload.get("type") or "").lower() == "organization" else "user"
+        )
+        self._resolved_owner_type = resolved
+        return resolved
+
+    async def _get_authenticated_login(self) -> str | None:
+        if self._authenticated_login_checked:
+            return self._authenticated_login
+        self._authenticated_login_checked = True
+        try:
+            response = await self._request("GET", "/user")
+            payload = response.json()
+            login = payload.get("login")
+            self._authenticated_login = str(login).strip() if login else None
+        except GitHubAPIError:
+            self._authenticated_login = None
+        return self._authenticated_login
+
+    async def list_repositories(self, max_pages: int = 50) -> list[Repository]:
+        """Discover accessible GitHub repositories, applying `REPO_FILTER_REGEX`."""
+        filter_by_owner_login: str | None = None
+
+        if not self.owner:
+            next_url: str | None = "/user/repos"
+            params: dict[str, Any] | None = {"per_page": 100, "sort": "updated"}
+        else:
+            effective_type = await self._resolve_owner_type()
+            if effective_type == "org":
+                next_url = f"/orgs/{quote(self.owner, safe='')}/repos"
+                params = {"per_page": 100}
+            else:
+                auth_login = await self._get_authenticated_login()
+                if auth_login and auth_login.lower() == self.owner.lower():
+                    next_url = "/user/repos"
+                    params = {"per_page": 100, "affiliation": "owner", "sort": "updated"}
+                    filter_by_owner_login = self.owner.lower()
+                else:
+                    next_url = f"/users/{quote(self.owner, safe='')}/repos"
+                    params = {"per_page": 100}
+
+        repos: list[Repository] = []
+        pages = 0
+
+        while next_url and pages < max_pages:
+            response = await self._request("GET", next_url, params=params)
+            payload = response.json()
+            pages += 1
+
+            if isinstance(payload, list):
+                for item in payload:
+                    if not isinstance(item, dict):
+                        continue
+                    slug = str(item.get("name") or "").strip()
+                    owner_obj = item.get("owner") or {}
+                    owner_login = str(owner_obj.get("login") or self.owner or "").strip()
+                    full_name = str(item.get("full_name") or "").strip()
+                    if not full_name and owner_login and slug:
+                        full_name = f"{owner_login}/{slug}"
+                    if not slug or not owner_login:
+                        continue
+
+                    if filter_by_owner_login and owner_login.lower() != filter_by_owner_login:
+                        continue
+
+                    if not (
+                        self._repo_filter.search(slug)
+                        or (full_name and self._repo_filter.search(full_name))
+                    ):
+                        continue
+
+                    html_url = str(item.get("html_url") or f"https://github.com/{full_name}")
+                    repos.append(
+                        Repository(
+                            provider=ProviderType.GITHUB,
+                            repo_key=make_repo_key(ProviderType.GITHUB, slug, full_name),
+                            owner=owner_login,
+                            slug=slug,
+                            uuid=str(item.get("node_id") or item.get("id") or ""),
+                            name=slug,
+                            full_name=full_name,
+                            mainbranch=str(item.get("default_branch") or "main"),
+                            web_url=html_url,
+                        )
+                    )
+
+            next_url = parse_link_next(response.headers.get("Link"))
+            params = None
+
+        return repos
+
+    async def _list_workflows(self, repo: Repository, max_pages: int = 10) -> list[dict[str, Any]]:
+        owner, slug = self._owner_and_slug(repo)
+        next_url: str | None = (
+            f"/repos/{quote(owner, safe='')}/{quote(slug, safe='')}/actions/workflows"
+        )
+        params: dict[str, Any] | None = {"per_page": 100}
+        workflows: list[dict[str, Any]] = []
+        pages = 0
+
+        while next_url and pages < max_pages:
+            response = await self._request("GET", next_url, params=params)
+            payload = response.json()
+            pages += 1
+            for item in payload.get("workflows", []):
+                if isinstance(item, dict):
+                    workflows.append(item)
+            next_url = parse_link_next(response.headers.get("Link"))
+            params = None
+
+        return workflows
+
+    async def probe_has_pipelines(self, repo: Repository) -> bool:
+        """Return True if the repository has at least one active GitHub Actions workflow."""
+        try:
+            workflows = await self._list_workflows(repo, max_pages=2)
+        except GitHubNotFoundError:
+            return False
+        return any(str(wf.get("state") or "").lower() == "active" for wf in workflows)
+
+    async def list_pipelines(self, repo: Repository, limit: int = 10) -> list[PipelineRun]:
+        """Fetch recent GitHub Actions workflow runs for a repository."""
+        owner, slug = self._owner_and_slug(repo)
+        path = f"/repos/{quote(owner, safe='')}/{quote(slug, safe='')}/actions/runs"
+        per_page = max(1, min(limit, 100))
+        response = await self._request("GET", path, params={"per_page": per_page})
+        payload = response.json()
+        return [
+            parse_workflow_run_payload(repo, item)
+            for item in payload.get("workflow_runs", [])
+            if isinstance(item, dict)
+        ]
+
+    async def list_branches(
+        self,
+        repo: Repository,
+        per_page: int = 100,
+        max_pages: int = 4,
+    ) -> list[str]:
+        """List branch names for a GitHub repository."""
+        owner, slug = self._owner_and_slug(repo)
+        next_url: str | None = f"/repos/{quote(owner, safe='')}/{quote(slug, safe='')}/branches"
+        params: dict[str, Any] | None = {"per_page": per_page}
+        branches: list[str] = []
+        pages = 0
+
+        while next_url and pages < max_pages:
+            response = await self._request("GET", next_url, params=params)
+            payload = response.json()
+            pages += 1
+            if isinstance(payload, list):
+                for item in payload:
+                    name = item.get("name") if isinstance(item, dict) else None
+                    if name:
+                        branches.append(str(name))
+            next_url = parse_link_next(response.headers.get("Link"))
+            params = None
+
+        return branches
+
+    async def _fetch_file_text(self, repo: Repository, file_path: str, ref: str) -> str | None:
+        owner, slug = self._owner_and_slug(repo)
+        encoded_path = quote(file_path.lstrip("/"), safe="/")
+        api_path = f"/repos/{quote(owner, safe='')}/{quote(slug, safe='')}/contents/{encoded_path}"
+        try:
+            response = await self._request("GET", api_path, params={"ref": ref})
+        except GitHubNotFoundError:
+            return None
+
+        payload = response.json()
+        if not isinstance(payload, dict):
+            return None
+
+        raw_content = payload.get("content")
+        if not isinstance(raw_content, str):
+            return None
+
+        encoding = str(payload.get("encoding") or "").lower()
+        if encoding == "base64":
+            return base64.b64decode(raw_content).decode("utf-8", errors="replace")
+        return raw_content
+
+    async def get_trigger_metadata(
+        self,
+        repo: Repository,
+        branch: str,
+    ) -> tuple[ParsedPipelinesYaml, str | None]:
+        """Load active `workflow_dispatch`-enabled workflows and their inputs for a branch."""
+        try:
+            workflows = await self._list_workflows(repo)
+        except ProviderAPIError as exc:
+            return ParsedPipelinesYaml(has_default=False), exc.message
+
+        active_workflows = [
+            wf
+            for wf in workflows
+            if str(wf.get("state") or "").lower() == "active" and wf.get("path")
+        ]
+
+        custom_defs: list[CustomPipelineDef] = []
+        parse_errors: list[str] = []
+
+        for wf in active_workflows:
+            wf_path = str(wf.get("path") or "")
+            wf_id = str(wf.get("id") or wf_path)
+            wf_name = str(wf.get("name") or "")
+
+            try:
+                raw_yaml = await self._fetch_file_text(repo, wf_path, ref=branch)
+            except ProviderAPIError as exc:
+                logger.warning(
+                    "Failed to fetch workflow file %s@%s for %s: %s",
+                    wf_path,
+                    branch,
+                    repo.repo_key,
+                    exc.message,
+                )
+                continue
+
+            if raw_yaml is None:
+                continue
+
+            parsed = parse_github_workflow_yaml(
+                raw_yaml,
+                workflow_path=wf_path,
+                fallback_name=wf_name,
+            )
+            if parsed.parse_error:
+                parse_errors.append(f"{wf_path}: {parsed.parse_error}")
+                continue
+
+            if parsed.has_workflow_dispatch:
+                custom_defs.append(
+                    CustomPipelineDef(
+                        name=parsed.name or wf_name or wf_path,
+                        id=wf_id,
+                        path=wf_path,
+                        variables=parsed.inputs,
+                    )
+                )
+
+        error_msg = "; ".join(parse_errors) if parse_errors and not custom_defs else None
+        return (
+            ParsedPipelinesYaml(
+                has_default=False,
+                custom=custom_defs,
+                parse_error=error_msg,
+            ),
+            error_msg,
+        )
+
+    async def trigger_pipeline(
+        self,
+        repo: Repository,
+        request: TriggerPipelineRequest,
+    ) -> PipelineRun | None:
+        """Dispatch a GitHub Actions `workflow_dispatch` workflow (asynchronous 204)."""
+        workflow_id = (request.custom_pipeline or "").strip()
+        if not workflow_id:
+            raise GitHubAPIError(
+                "A workflow must be selected to trigger GitHub Actions.",
+                status_code=400,
+            )
+
+        owner, slug = self._owner_and_slug(repo)
+        path = (
+            f"/repos/{quote(owner, safe='')}/{quote(slug, safe='')}"
+            f"/actions/workflows/{quote(workflow_id, safe='')}/dispatches"
+        )
+        inputs = {
+            var.key.strip(): var.value
+            for var in request.variables
+            if var.key.strip()
+        }
+        body: dict[str, Any] = {"ref": request.branch}
+        if inputs:
+            body["inputs"] = inputs
+
+        await self._request("POST", path, json_body=body)
+        return None
+
+    async def rerun_pipeline(
+        self,
+        repo: Repository,
+        target_run: PipelineRun | None,
+    ) -> PipelineRun | None:
+        """Trigger a native GitHub Actions workflow run re-run."""
+        if target_run is None:
+            raise GitHubAPIError(
+                "No previous workflow run available to re-run.",
+                status_code=400,
+            )
+
+        run_id = _extract_github_run_id(target_run.uuid)
+        owner, slug = self._owner_and_slug(repo)
+        path = (
+            f"/repos/{quote(owner, safe='')}/{quote(slug, safe='')}"
+            f"/actions/runs/{quote(run_id, safe='')}/rerun"
+        )
+        await self._request("POST", path)
+        return None
+
+    async def list_steps(
+        self,
+        repo: Repository,
+        pipeline_uuid: str,
+        max_pages: int = 10,
+    ) -> list[PipelineStep]:
+        """List jobs belonging to a GitHub Actions workflow run."""
+        run_id = _extract_github_run_id(pipeline_uuid)
+        owner, slug = self._owner_and_slug(repo)
+        next_url: str | None = (
+            f"/repos/{quote(owner, safe='')}/{quote(slug, safe='')}"
+            f"/actions/runs/{quote(run_id, safe='')}/jobs"
+        )
+        params: dict[str, Any] | None = {"per_page": 100}
+        steps: list[PipelineStep] = []
+        pages = 0
+
+        while next_url and pages < max_pages:
+            response = await self._request("GET", next_url, params=params)
+            payload = response.json()
+            pages += 1
+            for item in payload.get("jobs", []):
+                if not isinstance(item, dict):
+                    continue
+                status, raw_state, raw_result = normalize_github_status(
+                    item.get("status"),
+                    item.get("conclusion"),
+                )
+                started_at = item.get("started_at")
+                completed_at = item.get("completed_at")
+                steps.append(
+                    PipelineStep(
+                        uuid=str(item.get("id") or ""),
+                        name=str(item.get("name") or f"Job {len(steps) + 1}"),
+                        status=status,
+                        raw_state=raw_state,
+                        raw_result=raw_result,
+                        duration_seconds=_compute_duration_seconds(started_at, completed_at),
+                        started_on=started_at,
+                        completed_on=completed_at,
+                    )
+                )
+            next_url = parse_link_next(response.headers.get("Link"))
+            params = None
+
+        return steps
+
+    async def get_step_log(
+        self,
+        repo: Repository,
+        pipeline_uuid: str,
+        step_uuid: str,
+        max_bytes: int = 512_000,
+    ) -> str:
+        """Fetch ANSI-stripped terminal log output for a GitHub Actions job.
+
+        GitHub responds with a 302 redirect to a signed blob storage URL. We follow
+        the redirect using a separate client without the GitHub `Authorization` header
+        so credentials are never leaked cross-origin and blob storage does not reject
+        the request.
+        """
+        _ = pipeline_uuid  # Job logs are addressed directly by job ID in GitHub Actions.
+        owner, slug = self._owner_and_slug(repo)
+        path = (
+            f"/repos/{quote(owner, safe='')}/{quote(slug, safe='')}"
+            f"/actions/jobs/{quote(step_uuid, safe='')}/logs"
+        )
+        try:
+            response = await self._request(
+                "GET",
+                path,
+                follow_redirects=False,
+                allow_statuses=frozenset({301, 302, 303, 307, 308, 410}),
+            )
+        except GitHubNotFoundError:
+            return ""
+
+        if response.status_code == 410:
+            return ""
+
+        if response.status_code in {301, 302, 303, 307, 308}:
+            location = response.headers.get("Location")
+            if not location:
+                return ""
+            parsed_loc = urlparse(location)
+            if parsed_loc.scheme not in {"http", "https"}:
+                raise GitHubAPIError(
+                    f"Refusing to follow non-HTTP log redirect scheme: {parsed_loc.scheme}"
+                )
+            try:
+                blob_response = await self._blob_client.get(location)
+            except httpx.HTTPError as exc:
+                raise GitHubAPIError(f"Network error downloading GitHub job logs: {exc}") from exc
+
+            if blob_response.status_code in {404, 410}:
+                return ""
+            if blob_response.is_error:
+                raise GitHubAPIError(
+                    f"GitHub log download error {blob_response.status_code}",
+                    status_code=blob_response.status_code,
+                )
+            raw_text = blob_response.text
+        else:
+            raw_text = response.text
+
+        text = strip_ansi(raw_text)
+        encoded = text.encode("utf-8")
+        if len(encoded) > max_bytes:
+            tail = encoded[-max_bytes:].decode("utf-8", errors="ignore")
+            return f"... [log truncated to last {max_bytes // 1024} KB] ...\n{tail}"
+        return text

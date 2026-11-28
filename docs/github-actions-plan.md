@@ -37,7 +37,7 @@
 | Phase | Scope | Status |
 | :--- | :--- | :---: |
 | **Phase 1** | Provider abstraction, multi-provider models & SQLite migration | **Done** |
-| **Phase 2** | `GitHubProvider` REST client & `.github/workflows/*.yml` parser | Pending |
+| **Phase 2** | `GitHubProvider` REST client & `.github/workflows/*.yml` parser | **Done** |
 | **Phase 3** | Multi-provider `Settings`, `PipelinePoller`, `/api/webhooks/github` & routes | Pending |
 | **Phase 4** | Unified dashboard UI, provider filter, GitHub trigger modal & log states | Pending |
 | **Phase 5** | End-to-end integration tests, `.env.example`, and `README.md` docs | Pending |
@@ -70,7 +70,7 @@ Implemented and verified (`ruff check app tests` + 25 passing tests):
 
 ---
 
-## Phase 2: GitHub Actions Provider & Workflow YAML Parser *(Next)*
+## Phase 2: GitHub Actions Provider & Workflow YAML Parser *(Done)*
 
 ### 2.1 Workflow YAML Parser (`app/workflow_parser.py`)
 - Parse `.github/workflows/*.yml` / `.yaml` content via `yaml.safe_load`.
@@ -144,7 +144,7 @@ Implemented and verified (`ruff check app tests` + 25 passing tests):
 
 ---
 
-## Phase 3: Configuration, Multi-Provider Poller & Webhooks
+## Phase 3: Configuration, Multi-Provider Poller & Webhooks *(Next)*
 
 - **`app/config.py`:**
   - Make `bitbucket_workspace` and `bitbucket_token` default to `""`.
