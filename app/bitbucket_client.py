@@ -5,7 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Any
 from urllib.parse import quote, urlparse
 
@@ -30,6 +33,10 @@ from app.providers.base import (
 
 logger = logging.getLogger(__name__)
 _IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+MIN_RATE_LIMIT_FALLBACK_SECONDS = 60.0
+MAX_RATE_LIMIT_WINDOW_SECONDS = 86_400.0
+MAX_INLINE_RETRY_SLEEP_SECONDS = 5.0
 
 
 class BitbucketAPIError(ProviderAPIError):
@@ -137,6 +144,7 @@ class BitbucketClient:
         transport: httpx.AsyncBaseTransport | None = None,
         max_retries: int = 3,
         base_backoff: float = 1.0,
+        max_inline_retry_sleep: float = MAX_INLINE_RETRY_SLEEP_SECONDS,
         on_rate_limit: Callable[[float], Awaitable[None]] | None = None,
     ) -> None:
         self.settings = settings
@@ -144,6 +152,7 @@ class BitbucketClient:
         self.workspace = settings.bitbucket_workspace
         self.max_retries = max_retries
         self.base_backoff = base_backoff
+        self.max_inline_retry_sleep = max_inline_retry_sleep
         self.on_rate_limit = on_rate_limit
         self._allowed_host = urlparse(self.base_url).netloc
 
@@ -185,13 +194,22 @@ class BitbucketClient:
     def _parse_retry_after(response: httpx.Response, fallback: float) -> float:
         raw = response.headers.get("Retry-After")
         if raw:
+            stripped = raw.strip()
             try:
-                parsed = float(raw)
-                if parsed >= 0:
-                    return min(parsed, 120.0)
+                parsed = float(stripped)
+                if math.isfinite(parsed) and parsed >= 0:
+                    return min(parsed, MAX_RATE_LIMIT_WINDOW_SECONDS)
             except ValueError:
-                pass
-        return fallback
+                try:
+                    parsed_dt = parsedate_to_datetime(stripped)
+                    if parsed_dt.tzinfo is None:
+                        parsed_dt = parsed_dt.replace(tzinfo=UTC)
+                    delta = (parsed_dt - datetime.now(UTC)).total_seconds()
+                    if math.isfinite(delta):
+                        return min(max(delta, 0.0), MAX_RATE_LIMIT_WINDOW_SECONDS)
+                except (TypeError, ValueError, OverflowError):
+                    pass
+        return max(fallback, MIN_RATE_LIMIT_FALLBACK_SECONDS)
 
     async def _request(
         self,
@@ -231,10 +249,17 @@ class BitbucketClient:
                 raise BitbucketAPIError(f"Network error contacting Bitbucket: {exc}") from exc
 
             if response.status_code == 429:
-                delay = self._parse_retry_after(response, self.base_backoff * (2**attempt))
+                delay = self._parse_retry_after(
+                    response,
+                    max(self.base_backoff * (2**attempt), MIN_RATE_LIMIT_FALLBACK_SECONDS),
+                )
                 if self.on_rate_limit is not None:
                     await self.on_rate_limit(delay)
-                if is_idempotent and attempt < self.max_retries:
+                if (
+                    is_idempotent
+                    and attempt < self.max_retries
+                    and delay <= self.max_inline_retry_sleep
+                ):
                     logger.warning(
                         "Bitbucket 429 rate limit on %s %s; backing off %.1fs",
                         method,

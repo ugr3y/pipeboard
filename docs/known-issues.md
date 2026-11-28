@@ -46,8 +46,8 @@ findings are kept under [Resolved history](#resolved-history).
 |----|---------|------|--------|
 | PB-001 ✔︎ | Non-idempotent POSTs are retried, so a dispatch or rerun can run twice | GitHub provider | Fixed (Batch 1) |
 | PB-002 ✔︎ | YAML alias bomb in a workflow file causes memory/CPU DoS | Workflow parser | Fixed (Batch 1) |
-| PB-003 ✔︎ | Rate-limit backoff capped at 120 s, and requests sleep up to ~6 min | GitHub / Bitbucket clients | Open |
-| PB-004 ✔︎ | A failed discovery retries every 5 s and stops all run polling for that provider | Poller | Open |
+| PB-003 ✔︎ | Rate-limit backoff capped at 120 s, and requests sleep up to ~6 min | GitHub / Bitbucket clients | Fixed (Batch 2) |
+| PB-004 ✔︎ | A failed discovery retries every 5 s and stops all run polling for that provider | Poller | Fixed (Batch 2) |
 | PB-005 ✔︎ | Rerun with an unknown `pipeline_uuid` triggers the default pipeline on the main branch | Routes / Bitbucket | Fixed (Batch 1) |
 | PB-006 | DNS rebinding bypasses the CSRF check on instances without `DASHBOARD_PASSWORD` | Security | Open |
 
@@ -55,13 +55,13 @@ findings are kept under [Resolved history](#resolved-history).
 
 | ID | Finding | Area | Status |
 |----|---------|------|--------|
-| PB-007 | GitHub secondary rate limits are not detected | GitHub provider | Open |
-| PB-008 | `get_trigger_metadata` swallows rate limits and per-workflow errors | GitHub provider | Open |
+| PB-007 | GitHub secondary rate limits are not detected | GitHub provider | Fixed (Batch 2) |
+| PB-008 | `get_trigger_metadata` swallows rate limits and per-workflow errors | GitHub provider | Fixed (Batch 2) |
 | PB-009 | A webhook for an unknown repo runs a full rediscovery every time | Webhooks / Poller | Open |
 | PB-010 | Every webhook forces a probe (≥2 API calls per event) | Webhooks | Open |
 | PB-011 | Webhooks are unauthenticated when neither secret nor dashboard password is set | Webhooks / Security | Open |
 | PB-012 | No clickjacking protection (`X-Frame-Options` / `frame-ancestors`) | Security | Open |
-| PB-013 | A provider's poll loop dies if its error handler raises, and shutdown then hangs | Poller | Open |
+| PB-013 | A provider's poll loop dies if its error handler raises, and shutdown then hangs | Poller | Fixed (Batch 2) |
 | PB-014 | Latest-run tie-break uses the per-workflow `run_number`, which can hide a failure | GitHub provider / Database | Open |
 | PB-015 | A `GITHUB_TOKEN` in the host environment silently enables GitHub on upgrade | Config / Security | Open |
 | PB-016 ✔︎ | Non-ASCII Basic Auth credentials or signature headers return 500 | Security | Open |
@@ -89,7 +89,7 @@ findings are kept under [Resolved history](#resolved-history).
 | PB-033 | Migration check runs outside the write transaction (multi-worker race) | Database | Open |
 | PB-034 | Uncached GitHub routes can read any public repo when `GITHUB_OWNER` is empty | Routes / Scope | Open |
 | PB-035 | Empty optional inputs override workflow defaults on dispatch | GitHub provider | Open |
-| PB-036 | Expected API errors during the initial sync are logged as unexpected tracebacks | Poller | Open |
+| PB-036 | Expected API errors during the initial sync are logged as unexpected tracebacks | Poller | Fixed (Batch 2) |
 | PB-043 | YAML 1.1 coercion corrupts Bitbucket variable defaults and allowed values | Bitbucket parser | Won't fix (matches Bitbucket's own YAML 1.1 parsing) |
 
 ### Nits
@@ -185,6 +185,14 @@ findings are kept under [Resolved history](#resolved-history).
   request/response paths, fail fast with `ProviderRateLimitError` instead of
   sleeping longer than a few seconds. Use at least a 60 s fallback when no
   headers are present.
+- **Resolution (Batch 2):** Removed the 120 s clamp in `GitHubProvider` and
+  `BitbucketClient` (using an 86,400 s sanity ceiling and a 60 s minimum
+  fallback when no rate-limit headers are present), always notify
+  `on_rate_limit` with the full window, and only sleep/retry inline when the
+  delay is at most `MAX_INLINE_RETRY_SLEEP_SECONDS` (5 s); longer delays
+  immediately raise `ProviderRateLimitError`. Regression tests:
+  `test_rate_limit_preserves_full_window_and_fails_fast`,
+  `test_rate_limit_429_preserves_full_retry_after_fails_fast_and_uses_60s_fallback`.
 
 ### PB-004. A failed discovery retries every 5 s and stops all run polling for that provider
 
@@ -198,6 +206,30 @@ findings are kept under [Resolved history](#resolved-history).
 - **Fix direction:** Record a failed-discovery timestamp and retry with
   backoff, e.g. on the idle interval. On discovery failure, keep polling the
   cached repositories.
+- **Resolution (Batch 2):** Tracked `_last_discovery_attempt` and
+  `_provider_discovery_errors` per provider in `PipelinePoller`. Failed
+  non-rate-limit discoveries now back off to `POLL_INTERVAL_IDLE`, preserve the
+  discovery error across subsequent repo refreshes, and fall through to poll due
+  cached repositories. Regression test:
+  `test_discovery_failure_backs_off_to_idle_and_polls_cached_repos`.
+- **Review follow-up (Batch 2):**
+  - Any discovery failure, not only `ProviderAPIError` (for example a locked
+    SQLite during upsert/prune), now records the attempt and falls through to
+    cached repositories.
+  - When a provider has no cached repositories, a failing discovery is retried
+    from `POLL_INTERVAL_ACTIVE`, with each wait as long as the outage so far,
+    capped at `POLL_INTERVAL_IDLE`. A startup network blip no longer leaves an
+    empty dashboard for a full idle interval.
+  - `last_full_sync` is not advanced while a provider's discovery is failing.
+  - `record_rate_limit` keeps the later of the existing and new windows, so a
+    short `Retry-After` from an interactive request cannot cut short a longer
+    backoff. An explicit `Retry-After: 0` is honoured instead of becoming 60 s.
+  - Regression tests:
+    `test_discovery_failure_with_no_cached_repos_retries_quickly_with_backoff`,
+    `test_non_api_discovery_failure_is_throttled_and_polls_cached_repos`,
+    `test_last_full_sync_not_advanced_while_discovery_failing`,
+    `test_shorter_rate_limit_does_not_truncate_active_window`,
+    `test_retry_delay_honours_explicit_zero`.
 
 ### PB-005. Rerun with an unknown `pipeline_uuid` triggers the default pipeline on the main branch
 
@@ -243,6 +275,13 @@ findings are kept under [Resolved history](#resolved-history).
   headers are retried at 1/2/4 s, but GitHub asks for at least 60 s.
 - **Fix direction:** Also treat a 403 whose body mentions "secondary rate
   limit" as rate-limited, with a fallback of at least 60 s.
+- **Resolution (Batch 2):** Updated `GitHubProvider._is_rate_limit_response` to
+  match HTTP 403 responses whose JSON `message` or body snippet mentions
+  `"secondary rate limit"` or `"abuse detection"`, and restricted
+  `X-RateLimit-Reset` fallback to responses where primary
+  `X-RateLimit-Remaining` is absent or `"0"` so secondary limits without
+  `Retry-After` use the 60 s fallback. Regression test:
+  `test_secondary_rate_limit_403_detected_with_min_60s_fallback`.
 
 ### PB-008. `get_trigger_metadata` swallows rate limits and per-workflow errors
 
@@ -254,6 +293,23 @@ findings are kept under [Resolved history](#resolved-history).
   at least one workflow parses.
 - **Fix direction:** Re-raise `ProviderRateLimitError`, and show per-workflow
   errors in the modal.
+- **Resolution (Batch 2):** `get_trigger_metadata` now re-raises
+  `ProviderRateLimitError` immediately without fetching remaining workflows and
+  collects all per-workflow fetch and parse errors even when other workflows
+  succeed. `trigger_modal` and `trigger_vars_partial` catch `ProviderAPIError`
+  to surface `yaml_error` cleanly and avoid showing the misleading "No manually
+  triggerable workflows" message. Regression tests:
+  `test_get_trigger_metadata_reraises_rate_limit_and_surfaces_per_workflow_errors`,
+  `test_github_trigger_modal_and_vars_surface_rate_limit_and_partial_errors`.
+- **Review follow-up (Batch 2):** "Unable to load workflows" is now shown only
+  when the metadata fetch itself failed (`metadata_unavailable`), including
+  non-rate-limit `_list_workflows` API errors. A parse error in one workflow
+  keeps the `workflow_dispatch` hint. When branches are rate limited, the
+  workflows banner shows a short "skipped" note instead of repeating the
+  rate-limit message. Regression tests:
+  `test_github_trigger_modal_branch_rate_limit_shown_once`,
+  `test_github_trigger_vars_parse_error_without_dispatch_keeps_hint`,
+  `test_github_trigger_vars_workflow_list_api_error_marks_metadata_unavailable`.
 
 ### PB-009. A webhook for an unknown repo runs a full rediscovery every time
 
@@ -318,6 +374,18 @@ findings are kept under [Resolved history](#resolved-history).
   - Use `return_exceptions=True` or supervise and restart each loop.
   - Make `stop()` log rather than raise, and always close resources (use
     `try/finally` in the lifespan).
+- **Resolution (Batch 2):** Added `_safe_persist_sync_error` and
+  `_safe_set_state` guards in `PipelinePoller`, switched `_run_loop`'s
+  `asyncio.gather` to `return_exceptions=True`, hardened `PipelinePoller.stop()`
+  to log non-`CancelledError` failures without re-raising, and isolated
+  `poller.stop()`, each `provider.aclose()`, and `db.close()` in independent
+  `try/except` blocks in `app/main.py` lifespan shutdown. Regression test:
+  `test_raising_error_handler_does_not_kill_poll_loop_or_hang_shutdown`.
+- **Review follow-up (Batch 2):** Errors collected from `asyncio.gather`
+  results are logged with `exc_info=result` instead of `logger.exception`
+  outside an `except` block, which logged "NoneType: None" instead of the
+  traceback. Regression test:
+  `test_unexpected_refresh_error_logged_with_traceback`.
 
 ### PB-014. Latest-run tie-break uses the per-workflow `run_number`, which can hide a failure
 
@@ -602,6 +670,10 @@ findings are kept under [Resolved history](#resolved-history).
   sync failed". This was observed in the Docker smoke test.
 - **Fix direction:** Add an `except ProviderAPIError` branch that logs a
   warning, as the discovery path does.
+- **Resolution (Batch 2):** Added an `except ProviderAPIError` branch in
+  `PipelinePoller._run_provider_loop` initial sync to log a clean `WARNING`
+  without a traceback while persisting `last_sync_error`. Regression test:
+  `test_initial_sync_401_logged_as_warning_without_traceback`.
 
 ### PB-043. YAML 1.1 coercion corrupts Bitbucket variable defaults and allowed values
 
@@ -697,12 +769,9 @@ Each of these should get a regression test when the matching issue is fixed:
 
 - **GitHub provider:**
   - GHES path-prefix pagination.
-  - Secondary rate limit.
   - 301 and relative-`Location` log redirects.
   - Base64 contents with newlines (handled correctly today, but untested).
 - **Poller:**
-  - Discovery-failure path (PB-004).
-  - An error handler that raises (PB-013).
   - Webhook amplification (PB-009, PB-010).
 - **Database:** migration failure and rollback, and `upsert_pipelines` rollback.
 - **Security:** each of these mutations still passes the current suite:

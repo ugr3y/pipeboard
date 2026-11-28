@@ -1221,3 +1221,457 @@ async def test_overlapping_discovery_rechecks_backoff_after_lock(db: Database):
         "skipped_providers": ["github"],
     }
     assert await db.get_repository("bitbucket:bb-svc") is not None
+
+
+@pytest.mark.asyncio
+async def test_discovery_failure_backs_off_to_idle_and_polls_cached_repos(db: Database):
+    cached_repo = Repository(
+        provider=ProviderType.GITHUB,
+        owner="octo-org",
+        slug="svc-api",
+        name="svc-api",
+        full_name="octo-org/svc-api",
+        has_pipelines=True,
+        is_active_run=True,
+        last_polled_at=(datetime.now(UTC) - timedelta(seconds=60)).isoformat(),
+    )
+    await db.upsert_repositories([cached_repo])
+
+    discovery_should_fail = True
+    discovery_calls = 0
+    runs_calls = 0
+
+    def gh_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal discovery_calls, runs_calls
+        if request.url.path == "/orgs/octo-org/repos":
+            discovery_calls += 1
+            if discovery_should_fail:
+                return httpx.Response(500, json={"message": "Discovery exploded"})
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": 1,
+                        "name": "svc-api",
+                        "full_name": "octo-org/svc-api",
+                        "owner": {"login": "octo-org"},
+                        "default_branch": "main",
+                        "html_url": "https://github.com/octo-org/svc-api",
+                    }
+                ],
+            )
+        if request.url.path.endswith("/actions/runs"):
+            runs_calls += 1
+            return httpx.Response(
+                200,
+                json={
+                    "workflow_runs": [
+                        {
+                            "id": 1000 + runs_calls,
+                            "run_number": runs_calls,
+                            "workflow_id": 10,
+                            "name": "CI",
+                            "status": "in_progress",
+                            "conclusion": None,
+                            "head_branch": "main",
+                            "head_sha": "abc1234",
+                            "html_url": "https://github.com/octo-org/svc-api/actions/runs/1001",
+                            "created_at": "2026-11-28T10:00:00Z",
+                            "updated_at": "2026-11-28T10:01:00Z",
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
+    settings = make_settings(
+        bitbucket_workspace="",
+        bitbucket_token="",
+        github_token="ghp_test",
+        github_owner="octo-org",
+        github_owner_type="org",
+        poll_interval_active=15,
+        poll_interval_idle=180,
+    )
+
+    async with GitHubProvider(
+        settings, transport=httpx.MockTransport(gh_handler), max_retries=0
+    ) as gh:
+        poller = PipelinePoller(settings, db, {ProviderType.GITHUB: gh})
+        t0 = datetime.now(UTC)
+
+        # Tick 1: discovery fails with 500, but poller falls through and refreshes cached repo
+        polled_1 = await poller._poll_provider_once(ProviderType.GITHUB, t0)
+        assert polled_1 is True
+        assert discovery_calls == 1
+        assert runs_calls == 1
+        assert "Discovery exploded" in poller._provider_errors[ProviderType.GITHUB]
+
+        # Tick 2 (10s later): discovery is backed off, active repo not yet due (<15s)
+        await db.update_repo_poll_state(
+            cached_repo.repo_key, True, t0.isoformat()
+        )
+        polled_2 = await poller._poll_provider_once(
+            ProviderType.GITHUB, t0 + timedelta(seconds=10)
+        )
+        assert polled_2 is False
+        assert discovery_calls == 1
+        assert runs_calls == 1
+
+        # Tick 3 (20s later): discovery STILL backed off (<180s), cached active repo IS polled
+        polled_3 = await poller._poll_provider_once(
+            ProviderType.GITHUB, t0 + timedelta(seconds=20)
+        )
+        assert polled_3 is True
+        assert discovery_calls == 1
+        assert runs_calls == 2
+        # Successful repo refresh must not erase the outstanding discovery error
+        assert "Discovery exploded" in poller._provider_errors[ProviderType.GITHUB]
+
+        # Tick 4 (185s later): idle interval elapsed, discovery retries and recovers
+        discovery_should_fail = False
+        polled_4 = await poller._poll_provider_once(
+            ProviderType.GITHUB, t0 + timedelta(seconds=185)
+        )
+        assert polled_4 is True
+        assert discovery_calls == 2
+        assert runs_calls == 3
+        assert ProviderType.GITHUB not in poller._provider_errors
+
+
+@pytest.mark.asyncio
+async def test_raising_error_handler_does_not_kill_poll_loop_or_hang_shutdown(db: Database):
+    from app.main import create_app
+
+    discovery_calls = 0
+    tick_observed = asyncio.Event()
+
+    def failing_gh_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal discovery_calls
+        discovery_calls += 1
+        if discovery_calls >= 1:
+            tick_observed.set()
+        return httpx.Response(500, json={"message": "Upstream broken"})
+
+    settings = make_settings(
+        bitbucket_workspace="",
+        bitbucket_token="",
+        github_token="ghp_test",
+        github_owner="octo-org",
+        github_owner_type="org",
+        poll_interval_active=5,
+        poll_interval_idle=180,
+    )
+
+    original_set_state = db.set_state
+
+    async def broken_set_state(key: str, value: str | None) -> None:
+        raise RuntimeError("database is locked")
+
+    db.set_state = broken_set_state  # type: ignore[method-assign]
+
+    async with GitHubProvider(
+        settings, transport=httpx.MockTransport(failing_gh_handler), max_retries=0
+    ) as gh:
+        poller = PipelinePoller(settings, db, {ProviderType.GITHUB: gh})
+        poller.start()
+        await asyncio.wait_for(tick_observed.wait(), timeout=2.0)
+        # Allow error-handler path to run; background loop task must stay alive
+        await asyncio.sleep(0.05)
+        assert poller._task is not None and not poller._task.done()
+
+        # stop() must return cleanly and never hang or re-raise
+        await asyncio.wait_for(poller.stop(), timeout=2.0)
+        assert poller._task is None
+
+    db.set_state = original_set_state  # type: ignore[method-assign]
+
+    # Lifespan shutdown must close all remaining providers and DB even if stop()/aclose() raise
+    closed_providers: list[str] = []
+    db_closed = False
+
+    app = create_app(
+        settings=make_settings(
+            github_token="ghp_test",
+            github_owner="octo-org",
+            github_owner_type="org",
+        ),
+        start_poller=False,
+        bitbucket_transport=httpx.MockTransport(
+            lambda req: httpx.Response(200, json={"values": []})
+        ),
+        github_transport=httpx.MockTransport(lambda req: httpx.Response(200, json=[])),
+    )
+    async with app.router.lifespan_context(app):
+        async def exploding_stop() -> None:
+            raise RuntimeError("stop exploded")
+
+        orig_bb_close = app.state.providers[ProviderType.BITBUCKET].aclose
+        orig_gh_close = app.state.providers[ProviderType.GITHUB].aclose
+        orig_db_close = app.state.db.close
+
+        async def exploding_bb_close() -> None:
+            closed_providers.append("bitbucket")
+            await orig_bb_close()
+            raise RuntimeError("bb close exploded")
+
+        async def tracking_gh_close() -> None:
+            closed_providers.append("github")
+            await orig_gh_close()
+
+        async def tracking_db_close() -> None:
+            nonlocal db_closed
+            db_closed = True
+            await orig_db_close()
+
+        app.state.poller.stop = exploding_stop  # type: ignore[method-assign]
+        app.state.providers[ProviderType.BITBUCKET].aclose = exploding_bb_close  # type: ignore[method-assign]
+        app.state.providers[ProviderType.GITHUB].aclose = tracking_gh_close  # type: ignore[method-assign]
+        app.state.db.close = tracking_db_close  # type: ignore[method-assign]
+
+    assert closed_providers == ["bitbucket", "github"]
+    assert db_closed is True
+
+
+@pytest.mark.asyncio
+async def test_initial_sync_401_logged_as_warning_without_traceback(
+    db: Database,
+    caplog: pytest.LogCaptureFixture,
+):
+    import logging
+
+    def unauthorized_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(401, json={"message": "Bad credentials"})
+
+    settings = make_settings(
+        bitbucket_workspace="",
+        bitbucket_token="",
+        github_token="ghp_invalid",
+        github_owner="octo-org",
+        github_owner_type="org",
+    )
+
+    async with GitHubProvider(
+        settings, transport=httpx.MockTransport(unauthorized_handler), max_retries=0
+    ) as gh:
+        poller = PipelinePoller(settings, db, {ProviderType.GITHUB: gh})
+        poller._stop_event.set()
+        with caplog.at_level(logging.WARNING, logger="app.poller"):
+            await poller._run_provider_loop(ProviderType.GITHUB)
+
+    warning_records = [
+        r for r in caplog.records if "Initial PipeBoard sync failed for github" in r.message
+    ]
+    assert len(warning_records) == 1
+    assert warning_records[0].levelno == logging.WARNING
+    assert warning_records[0].exc_info is None
+    assert not any(r.levelno >= logging.ERROR for r in caplog.records)
+    last_err = await db.get_state("last_sync_error")
+    assert last_err is not None and "401" in last_err
+
+
+def _gh_org_settings():
+    return make_settings(
+        bitbucket_workspace="",
+        bitbucket_token="",
+        github_token="ghp_test",
+        github_owner="octo-org",
+        github_owner_type="org",
+        poll_interval_active=15,
+        poll_interval_idle=180,
+    )
+
+
+_SVC_API_REPO_JSON = {
+    "id": 1,
+    "name": "svc-api",
+    "full_name": "octo-org/svc-api",
+    "owner": {"login": "octo-org"},
+    "default_branch": "main",
+    "html_url": "https://github.com/octo-org/svc-api",
+}
+
+
+@pytest.mark.asyncio
+async def test_discovery_failure_with_no_cached_repos_retries_quickly_with_backoff(
+    db: Database,
+):
+    """A startup discovery blip must not leave an empty dashboard for a full idle interval."""
+    discovery_should_fail = True
+    discovery_calls = 0
+
+    def gh_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal discovery_calls
+        if request.url.path == "/orgs/octo-org/repos":
+            discovery_calls += 1
+            if discovery_should_fail:
+                return httpx.Response(500, json={"message": "Network not ready"})
+            return httpx.Response(200, json=[_SVC_API_REPO_JSON])
+        if request.url.path.endswith("/actions/runs"):
+            return httpx.Response(200, json={"workflow_runs": []})
+        return httpx.Response(404)
+
+    async with GitHubProvider(
+        _gh_org_settings(), transport=httpx.MockTransport(gh_handler), max_retries=0
+    ) as gh:
+        poller = PipelinePoller(_gh_org_settings(), db, {ProviderType.GITHUB: gh})
+        # Offset t0 behind wall clock to also verify outage math uses one clock
+        t0 = datetime.now(UTC) - timedelta(hours=1)
+
+        assert await poller._poll_provider_once(ProviderType.GITHUB, t0) is False
+        assert discovery_calls == 1
+
+        # Retried at the active interval (15s), not the idle interval (180s)
+        await poller._poll_provider_once(ProviderType.GITHUB, t0 + timedelta(seconds=10))
+        assert discovery_calls == 1
+        await poller._poll_provider_once(ProviderType.GITHUB, t0 + timedelta(seconds=16))
+        assert discovery_calls == 2
+
+        # Backs off: the next wait matches the outage so far (~16s)
+        await poller._poll_provider_once(ProviderType.GITHUB, t0 + timedelta(seconds=26))
+        assert discovery_calls == 2
+        await poller._poll_provider_once(ProviderType.GITHUB, t0 + timedelta(seconds=34))
+        assert discovery_calls == 3
+
+        # After 34s of outage, the next wait is 34s (> 15s floor), so +55s (+21s) is held back
+        await poller._poll_provider_once(ProviderType.GITHUB, t0 + timedelta(seconds=55))
+        assert discovery_calls == 3
+
+        # Recovers on the next attempt and populates the dashboard
+        discovery_should_fail = False
+        await poller._poll_provider_once(ProviderType.GITHUB, t0 + timedelta(seconds=70))
+        assert discovery_calls == 4
+        assert [r.slug for r in await db.list_repositories(provider=ProviderType.GITHUB)] == [
+            "svc-api"
+        ]
+        assert ProviderType.GITHUB not in poller._first_discovery_failure
+
+
+@pytest.mark.asyncio
+async def test_non_api_discovery_failure_is_throttled_and_polls_cached_repos(
+    db: Database, monkeypatch: pytest.MonkeyPatch
+):
+    """A DB error during discovery must not retry discovery every tick or freeze cached rows."""
+    import sqlite3
+
+    cached_repo = Repository(
+        provider=ProviderType.GITHUB,
+        owner="octo-org",
+        slug="svc-api",
+        name="svc-api",
+        full_name="octo-org/svc-api",
+        has_pipelines=True,
+        is_active_run=True,
+        last_polled_at=(datetime.now(UTC) - timedelta(seconds=60)).isoformat(),
+    )
+    await db.upsert_repositories([cached_repo])
+
+    discovery_calls = 0
+    runs_calls = 0
+
+    def gh_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal discovery_calls, runs_calls
+        if request.url.path == "/orgs/octo-org/repos":
+            discovery_calls += 1
+            return httpx.Response(200, json=[_SVC_API_REPO_JSON])
+        if request.url.path.endswith("/actions/runs"):
+            runs_calls += 1
+            return httpx.Response(200, json={"workflow_runs": []})
+        return httpx.Response(404)
+
+    async def locked_upsert(_repos):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(db, "upsert_repositories", locked_upsert)
+
+    async with GitHubProvider(
+        _gh_org_settings(), transport=httpx.MockTransport(gh_handler), max_retries=0
+    ) as gh:
+        poller = PipelinePoller(_gh_org_settings(), db, {ProviderType.GITHUB: gh})
+        t0 = datetime.now(UTC)
+
+        assert await poller._poll_provider_once(ProviderType.GITHUB, t0) is True
+        assert discovery_calls == 1
+        assert runs_calls == 1
+        assert "database is locked" in poller._provider_errors[ProviderType.GITHUB]
+
+        # Cached repos exist, so discovery waits the idle interval
+        await poller._poll_provider_once(ProviderType.GITHUB, t0 + timedelta(seconds=20))
+        assert discovery_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_last_full_sync_not_advanced_while_discovery_failing(db: Database):
+    cached_repo = Repository(
+        provider=ProviderType.GITHUB,
+        owner="octo-org",
+        slug="svc-api",
+        name="svc-api",
+        full_name="octo-org/svc-api",
+        has_pipelines=True,
+        is_active_run=True,
+        last_polled_at=(datetime.now(UTC) - timedelta(seconds=60)).isoformat(),
+    )
+    await db.upsert_repositories([cached_repo])
+    runs_calls = 0
+
+    def gh_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal runs_calls
+        if request.url.path == "/orgs/octo-org/repos":
+            return httpx.Response(500, json={"message": "Discovery exploded"})
+        if request.url.path.endswith("/actions/runs"):
+            runs_calls += 1
+            return httpx.Response(200, json={"workflow_runs": []})
+        return httpx.Response(404)
+
+    async with GitHubProvider(
+        _gh_org_settings(), transport=httpx.MockTransport(gh_handler), max_retries=0
+    ) as gh:
+        poller = PipelinePoller(_gh_org_settings(), db, {ProviderType.GITHUB: gh})
+        await poller.poll_once()
+
+    assert runs_calls == 1  # cached repo still refreshed
+    assert await db.get_state("last_full_sync") is None
+
+
+@pytest.mark.asyncio
+async def test_shorter_rate_limit_does_not_truncate_active_window(db: Database):
+    poller = PipelinePoller(_gh_org_settings(), db, {})
+    await poller.record_rate_limit(3600, provider=ProviderType.GITHUB)
+    long_until = poller._rate_limit_until[ProviderType.GITHUB]
+
+    await poller.record_rate_limit(2, provider=ProviderType.GITHUB)
+
+    assert poller._rate_limit_until[ProviderType.GITHUB] == long_until
+    assert await db.get_state("rate_limit_until:github") == long_until.isoformat()
+
+    # A longer window still extends the current one
+    await poller.record_rate_limit(7200, provider=ProviderType.GITHUB)
+    assert poller._rate_limit_until[ProviderType.GITHUB] > long_until
+
+
+def test_retry_delay_honours_explicit_zero():
+    from app.poller import _retry_delay
+
+    assert _retry_delay(ProviderRateLimitError("x", status_code=429, retry_after=0.0)) == 0.0
+    assert _retry_delay(ProviderRateLimitError("x", status_code=429, retry_after=None)) == 60.0
+    assert _retry_delay(ProviderRateLimitError("x", status_code=429, retry_after=5.0)) == 5.0
+
+
+@pytest.mark.asyncio
+async def test_unexpected_refresh_error_logged_with_traceback(
+    db: Database, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    poller = PipelinePoller(_gh_org_settings(), db, {})
+
+    async def boom(_key, *, force_probe=False):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(poller, "refresh_repo", boom)
+    with caplog.at_level("ERROR", logger="app.poller"):
+        _, errors = await poller._refresh_targets(["github:octo-org/svc-api"])
+
+    assert errors == ["github:octo-org/svc-api: boom"]
+    record = next(r for r in caplog.records if "Unexpected error refreshing" in r.getMessage())
+    assert record.exc_info is not None
+    assert record.exc_info[0] is RuntimeError

@@ -784,3 +784,296 @@ async def test_github_post_is_never_retried_on_timeout_or_502():
 
     assert bad_gateway_calls == 1
 
+
+@pytest.mark.asyncio
+async def test_rate_limit_preserves_full_window_and_fails_fast():
+    repo = make_repo()
+
+    # Primary rate limit reset 30 minutes away: full window recorded, fails fast (1 attempt)
+    reset_delays: list[float] = []
+    reset_attempts = 0
+
+    async def on_reset_rl(delay: float) -> None:
+        reset_delays.append(delay)
+
+    def reset_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal reset_attempts
+        reset_attempts += 1
+        return httpx.Response(
+            403,
+            json={"message": "API rate limit exceeded"},
+            headers={
+                "X-RateLimit-Remaining": "0",
+                "X-RateLimit-Reset": str(int(time.time()) + 1800),
+            },
+        )
+
+    async with GitHubProvider(
+        token="ghp_test",
+        transport=httpx.MockTransport(reset_handler),
+        max_retries=3,
+        base_backoff=0.01,
+        on_rate_limit=on_reset_rl,
+    ) as prov:
+        with pytest.raises(ProviderRateLimitError) as exc_info:
+            await prov.list_branches(repo)
+        assert exc_info.value.retry_after is not None
+        assert exc_info.value.retry_after > 1700.0
+
+    assert reset_attempts == 1
+    assert len(reset_delays) == 1
+    assert reset_delays[0] > 1700.0
+
+    # Retry-After > 120s is not clamped to 120s and fails fast without sleeping
+    retry_after_delays: list[float] = []
+    retry_after_attempts = 0
+
+    async def on_ra_rl(delay: float) -> None:
+        retry_after_delays.append(delay)
+
+    def retry_after_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal retry_after_attempts
+        retry_after_attempts += 1
+        return httpx.Response(429, headers={"Retry-After": "900"})
+
+    async with GitHubProvider(
+        token="ghp_test",
+        transport=httpx.MockTransport(retry_after_handler),
+        max_retries=3,
+        base_backoff=0.01,
+        on_rate_limit=on_ra_rl,
+    ) as prov:
+        with pytest.raises(ProviderRateLimitError) as exc_info:
+            await prov.list_branches(repo)
+        assert exc_info.value.retry_after == 900.0
+
+    assert retry_after_attempts == 1
+    assert retry_after_delays == [900.0]
+
+    # 429 without headers falls back to >= 60s and fails fast
+    fallback_delays: list[float] = []
+    fallback_attempts = 0
+
+    async def on_fb_rl(delay: float) -> None:
+        fallback_delays.append(delay)
+
+    def no_header_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal fallback_attempts
+        fallback_attempts += 1
+        return httpx.Response(429, json={"message": "Too many requests"})
+
+    async with GitHubProvider(
+        token="ghp_test",
+        transport=httpx.MockTransport(no_header_handler),
+        max_retries=3,
+        base_backoff=0.01,
+        on_rate_limit=on_fb_rl,
+    ) as prov:
+        with pytest.raises(ProviderRateLimitError) as exc_info:
+            await prov.list_branches(repo)
+        assert exc_info.value.retry_after == 60.0
+
+    assert fallback_attempts == 1
+    assert fallback_delays == [60.0]
+
+
+@pytest.mark.asyncio
+async def test_secondary_rate_limit_403_detected_with_min_60s_fallback():
+    repo = make_repo()
+    delays: list[float] = []
+    attempts = 0
+
+    async def on_rl(delay: float) -> None:
+        delays.append(delay)
+
+    # Secondary rate limit with non-zero primary remaining and primary reset far away
+    def secondary_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        return httpx.Response(
+            403,
+            json={
+                "message": "You have exceeded a secondary rate limit. Please wait a few minutes."
+            },
+            headers={
+                "X-RateLimit-Remaining": "4321",
+                "X-RateLimit-Reset": str(int(time.time()) + 2400),
+            },
+        )
+
+    async with GitHubProvider(
+        token="ghp_test",
+        transport=httpx.MockTransport(secondary_handler),
+        max_retries=3,
+        base_backoff=0.01,
+        on_rate_limit=on_rl,
+    ) as prov:
+        with pytest.raises(ProviderRateLimitError) as exc_info:
+            await prov.list_branches(repo)
+        assert exc_info.value.status_code == 403
+        assert exc_info.value.retry_after == 60.0
+
+    assert attempts == 1
+    assert delays == [60.0]
+
+    # Abuse detection plain-text 403 with Retry-After honors full Retry-After window
+    abuse_delays: list[float] = []
+
+    async def on_abuse_rl(delay: float) -> None:
+        abuse_delays.append(delay)
+
+    def abuse_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            403,
+            text="You have triggered an abuse detection mechanism.",
+            headers={"Retry-After": "180"},
+        )
+
+    async with GitHubProvider(
+        token="ghp_test",
+        transport=httpx.MockTransport(abuse_handler),
+        max_retries=3,
+        base_backoff=0.01,
+        on_rate_limit=on_abuse_rl,
+    ) as prov:
+        with pytest.raises(ProviderRateLimitError) as exc_info:
+            await prov.list_branches(repo)
+        assert exc_info.value.retry_after == 180.0
+
+    assert abuse_delays == [180.0]
+
+
+@pytest.mark.asyncio
+async def test_get_trigger_metadata_reraises_rate_limit_and_surfaces_per_workflow_errors():
+    repo = make_repo()
+
+    # 1) Rate limit while fetching first workflow aborts immediately without fetching others
+    fetched_paths: list[str] = []
+
+    def rate_limit_mid_loop(request: httpx.Request) -> httpx.Response:
+        fetched_paths.append(request.url.path)
+        if request.url.path == "/repos/octo-org/svc-api/actions/workflows":
+            return httpx.Response(
+                200,
+                json={
+                    "workflows": [
+                        {
+                            "id": 1,
+                            "name": "One",
+                            "path": ".github/workflows/one.yml",
+                            "state": "active",
+                        },
+                        {
+                            "id": 2,
+                            "name": "Two",
+                            "path": ".github/workflows/two.yml",
+                            "state": "active",
+                        },
+                        {
+                            "id": 3,
+                            "name": "Three",
+                            "path": ".github/workflows/three.yml",
+                            "state": "active",
+                        },
+                    ]
+                },
+            )
+        if request.url.path.endswith("/one.yml"):
+            return httpx.Response(
+                403,
+                json={"message": "You have exceeded a secondary rate limit"},
+                headers={"X-RateLimit-Remaining": "4000"},
+            )
+        return httpx.Response(200, json={"encoding": "utf-8", "content": "on: workflow_dispatch\n"})
+
+    async with GitHubProvider(
+        token="ghp_test",
+        transport=httpx.MockTransport(rate_limit_mid_loop),
+        max_retries=2,
+        base_backoff=0.01,
+    ) as prov:
+        with pytest.raises(ProviderRateLimitError):
+            await prov.get_trigger_metadata(repo, "main")
+
+    assert fetched_paths == [
+        "/repos/octo-org/svc-api/actions/workflows",
+        "/repos/octo-org/svc-api/contents/.github/workflows/one.yml",
+    ]
+
+    # 2) Rate limit on _list_workflows itself also propagates
+    def list_rate_limited(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(429, headers={"Retry-After": "120"})
+
+    async with GitHubProvider(
+        token="ghp_test",
+        transport=httpx.MockTransport(list_rate_limited),
+        max_retries=2,
+        base_backoff=0.01,
+    ) as prov:
+        with pytest.raises(ProviderRateLimitError):
+            await prov.get_trigger_metadata(repo, "main")
+
+    # 3) Per-workflow fetch and parse errors are surfaced even when another workflow succeeds
+    good_yaml = "name: Deploy\non:\n  workflow_dispatch:\n"
+    bad_yaml = "name: Broken\non: [unterminated"
+
+    def partial_error_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/repos/octo-org/svc-api/actions/workflows":
+            return httpx.Response(
+                200,
+                json={
+                    "workflows": [
+                        {
+                            "id": 10,
+                            "name": "Deploy",
+                            "path": ".github/workflows/deploy.yml",
+                            "state": "active",
+                        },
+                        {
+                            "id": 11,
+                            "name": "FetchFail",
+                            "path": ".github/workflows/fetch.yml",
+                            "state": "active",
+                        },
+                        {
+                            "id": 12,
+                            "name": "BadYaml",
+                            "path": ".github/workflows/bad.yml",
+                            "state": "active",
+                        },
+                    ]
+                },
+            )
+        if request.url.path.endswith("/deploy.yml"):
+            return httpx.Response(
+                200,
+                json={
+                    "encoding": "base64",
+                    "content": base64.b64encode(good_yaml.encode()).decode(),
+                },
+            )
+        if request.url.path.endswith("/fetch.yml"):
+            return httpx.Response(500, json={"message": "Internal server error"})
+        if request.url.path.endswith("/bad.yml"):
+            return httpx.Response(
+                200,
+                json={
+                    "encoding": "base64",
+                    "content": base64.b64encode(bad_yaml.encode()).decode(),
+                },
+            )
+        return httpx.Response(404)
+
+    async with GitHubProvider(
+        token="ghp_test",
+        transport=httpx.MockTransport(partial_error_handler),
+        max_retries=0,
+    ) as prov:
+        parsed, err = await prov.get_trigger_metadata(repo, "main")
+
+    assert [c.name for c in parsed.custom] == ["Deploy"]
+    assert err is not None
+    assert ".github/workflows/fetch.yml" in err
+    assert ".github/workflows/bad.yml" in err
+    assert parsed.parse_error == err
+

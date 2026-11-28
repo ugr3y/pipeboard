@@ -11,9 +11,9 @@ from fastapi.responses import HTMLResponse
 
 from app.config import Settings
 from app.database import Database
-from app.models import PipelineStep, ProviderType, Repository
+from app.models import ParsedPipelinesYaml, PipelineStep, ProviderType, Repository
 from app.poller import PipelinePoller
-from app.providers.base import CIProvider, ProviderAPIError
+from app.providers.base import CIProvider, ProviderAPIError, ProviderRateLimitError
 from app.routes._helpers import resolve_repo_and_provider
 from app.security import require_dashboard_auth, require_writable
 from app.templating import templates
@@ -188,6 +188,11 @@ async def pipelines_partial(
     )
 
 
+
+def _trigger_config_noun(provider: CIProvider) -> str:
+    return "workflows" if provider.provider_type == ProviderType.GITHUB else "pipelines"
+
+
 @router.get(
     "/partials/repos/{repo_key:path}/trigger-modal",
     response_class=HTMLResponse,
@@ -203,8 +208,13 @@ async def trigger_modal(
     repo, provider, _ = await resolve_repo_and_provider(request, repo_key, require_in_db=True)
 
     branch_error: str | None = None
+    branch_rate_limited = False
     try:
         branches = await provider.list_branches(repo)
+    except ProviderRateLimitError as exc:
+        branches = []
+        branch_error = exc.message
+        branch_rate_limited = True
     except ProviderAPIError as exc:
         branches = []
         branch_error = exc.message
@@ -221,7 +231,25 @@ async def trigger_modal(
     else:
         branches = [default_branch]
 
-    parsed_yaml, yaml_error = await provider.get_trigger_metadata(repo, default_branch)
+    metadata_unavailable = False
+    if branch_rate_limited:
+        # The branch banner already shows the rate-limit message; keep this one short.
+        parsed_yaml = ParsedPipelinesYaml(
+            has_default=provider.capabilities.supports_default_pipeline
+        )
+        yaml_error: str | None = (
+            f"Skipped loading {_trigger_config_noun(provider)} while rate limited."
+        )
+        metadata_unavailable = True
+    else:
+        try:
+            parsed_yaml, yaml_error = await provider.get_trigger_metadata(repo, default_branch)
+        except ProviderAPIError as exc:
+            parsed_yaml = ParsedPipelinesYaml(
+                has_default=provider.capabilities.supports_default_pipeline
+            )
+            yaml_error = exc.message
+            metadata_unavailable = True
     custom_vars_map = {
         c.id: [v.model_dump() for v in c.variables]
         for c in parsed_yaml.custom
@@ -241,6 +269,7 @@ async def trigger_modal(
             "custom_vars_json": custom_vars_map,
             "branch_error": branch_error,
             "yaml_error": yaml_error,
+            "metadata_unavailable": metadata_unavailable,
         },
     )
 
@@ -258,7 +287,15 @@ async def trigger_vars_partial(
 ) -> HTMLResponse:
     """Re-parse pipeline/workflow configs when the user changes branches inside the modal."""
     repo, provider, _ = await resolve_repo_and_provider(request, repo_key)
-    parsed_yaml, yaml_error = await provider.get_trigger_metadata(repo, branch)
+    metadata_unavailable = False
+    try:
+        parsed_yaml, yaml_error = await provider.get_trigger_metadata(repo, branch)
+    except ProviderAPIError as exc:
+        parsed_yaml = ParsedPipelinesYaml(
+            has_default=provider.capabilities.supports_default_pipeline
+        )
+        yaml_error = exc.message
+        metadata_unavailable = True
     custom_vars_map = {
         c.id: [v.model_dump() for v in c.variables]
         for c in parsed_yaml.custom
@@ -275,6 +312,7 @@ async def trigger_vars_partial(
             "selected_custom": custom_pipeline,
             "custom_vars_json": custom_vars_map,
             "yaml_error": yaml_error,
+            "metadata_unavailable": metadata_unavailable,
         },
     )
 

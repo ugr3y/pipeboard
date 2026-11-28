@@ -329,3 +329,56 @@ async def test_bitbucket_post_is_never_retried_on_timeout_or_502():
 
     assert bad_gateway_calls == 1
 
+
+@pytest.mark.asyncio
+async def test_rate_limit_429_preserves_full_retry_after_fails_fast_and_uses_60s_fallback():
+    recorded_delays: list[float] = []
+    attempts = 0
+
+    async def on_rl(delay: float) -> None:
+        recorded_delays.append(delay)
+
+    def long_retry_after_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        return httpx.Response(429, headers={"Retry-After": "600"})
+
+    async with BitbucketClient(
+        make_settings(),
+        transport=httpx.MockTransport(long_retry_after_handler),
+        max_retries=3,
+        base_backoff=0.01,
+        on_rate_limit=on_rl,
+    ) as client:
+        with pytest.raises(BitbucketRateLimitError) as exc_info:
+            await client.list_branches("svc-auth")
+        assert exc_info.value.retry_after == 600.0
+
+    assert attempts == 1
+    assert recorded_delays == [600.0]
+
+    fallback_delays: list[float] = []
+    fallback_attempts = 0
+
+    async def on_fb_rl(delay: float) -> None:
+        fallback_delays.append(delay)
+
+    def no_header_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal fallback_attempts
+        fallback_attempts += 1
+        return httpx.Response(429, json={"error": {"message": "Rate limit exceeded"}})
+
+    async with BitbucketClient(
+        make_settings(),
+        transport=httpx.MockTransport(no_header_handler),
+        max_retries=3,
+        base_backoff=0.01,
+        on_rate_limit=on_fb_rl,
+    ) as client:
+        with pytest.raises(BitbucketRateLimitError) as exc_info:
+            await client.list_branches("svc-auth")
+        assert exc_info.value.retry_after == 60.0
+
+    assert fallback_attempts == 1
+    assert fallback_delays == [60.0]
+

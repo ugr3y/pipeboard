@@ -637,3 +637,178 @@ async def test_htmx_trigger_error_targets_modal_error_slot_as_html():
         assert resp.status_code == 400
         assert resp.headers["content-type"].startswith("text/html")
         assert "Unexpected inputs provided" in resp.text
+
+
+@pytest.mark.asyncio
+async def test_github_trigger_modal_and_vars_surface_rate_limit_and_partial_errors():
+    import base64
+
+    workflow_calls = 0
+
+    def rate_limited_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal workflow_calls
+        if request.url.path == "/repos/octo-org/svc-api/branches":
+            return httpx.Response(200, json=[{"name": "main"}])
+        if request.url.path == "/repos/octo-org/svc-api/actions/workflows":
+            workflow_calls += 1
+            return httpx.Response(
+                403,
+                json={"message": "You have exceeded a secondary rate limit"},
+                headers={"Retry-After": "600"},
+            )
+        return httpx.Response(404)
+
+    async with _client(
+        _github_settings(),
+        repos=[GH_REPO],
+        github_transport=httpx.MockTransport(rate_limited_handler),
+    ) as (client, _):
+        modal_resp = await client.get(f"/partials/repos/{GH_KEY}/trigger-modal")
+        assert modal_resp.status_code == 200
+        assert "rate limit" in modal_resp.text.lower()
+        assert "data-no-dispatch-workflows" not in modal_resp.text
+        assert "No manually triggerable workflows on this branch" not in modal_resp.text
+        assert "Unable to load workflows" in modal_resp.text
+
+        vars_resp = await client.get(
+            f"/partials/repos/{GH_KEY}/trigger-vars", params={"branch": "main"}
+        )
+        assert vars_resp.status_code == 200
+        assert "rate limit" in vars_resp.text.lower()
+        assert "data-no-dispatch-workflows" not in vars_resp.text
+        assert "No manually triggerable workflows on this branch" not in vars_resp.text
+
+    # Fail-fast: 1 call for trigger-modal + 1 call for trigger-vars (zero inline retries)
+    assert workflow_calls == 2
+
+    # Partial workflow fetch error is shown alongside valid workflows in the modal
+    good_yaml = "name: Deploy\non:\n  workflow_dispatch:\n"
+
+    def partial_error_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/repos/octo-org/svc-api/branches":
+            return httpx.Response(200, json=[{"name": "main"}])
+        if request.url.path == "/repos/octo-org/svc-api/actions/workflows":
+            return httpx.Response(
+                200,
+                json={
+                    "workflows": [
+                        {
+                            "id": 101,
+                            "name": "Deploy",
+                            "path": ".github/workflows/deploy.yml",
+                            "state": "active",
+                        },
+                        {
+                            "id": 102,
+                            "name": "Broken",
+                            "path": ".github/workflows/broken.yml",
+                            "state": "active",
+                        },
+                    ]
+                },
+            )
+        if request.url.path.endswith("/deploy.yml"):
+            return httpx.Response(
+                200,
+                json={
+                    "encoding": "base64",
+                    "content": base64.b64encode(good_yaml.encode()).decode(),
+                },
+            )
+        if request.url.path.endswith("/broken.yml"):
+            return httpx.Response(500, json={"message": "Upstream error"})
+        return httpx.Response(404)
+
+    async with _client(
+        _github_settings(),
+        repos=[GH_REPO],
+        github_transport=httpx.MockTransport(partial_error_handler),
+    ) as (client, _):
+        resp = await client.get(f"/partials/repos/{GH_KEY}/trigger-modal")
+        assert resp.status_code == 200
+        assert "Deploy" in resp.text
+        assert ".github/workflows/broken.yml" in resp.text
+
+
+@pytest.mark.asyncio
+async def test_github_trigger_modal_branch_rate_limit_shown_once():
+    rate_limit_message = "You have exceeded a secondary rate limit"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/repos/octo-org/svc-api/branches":
+            return httpx.Response(
+                403, json={"message": rate_limit_message}, headers={"Retry-After": "600"}
+            )
+        return httpx.Response(404)
+
+    async with _client(
+        _github_settings(), repos=[GH_REPO], github_transport=httpx.MockTransport(handler)
+    ) as (client, _):
+        resp = await client.get(f"/partials/repos/{GH_KEY}/trigger-modal")
+
+    assert resp.status_code == 200
+    assert resp.text.count("GitHub API rate limit exceeded") == 1
+    assert "Skipped loading workflows while rate limited." in resp.text
+    assert "Unable to load workflows" in resp.text
+    assert "data-no-dispatch-workflows" not in resp.text
+
+
+@pytest.mark.asyncio
+async def test_github_trigger_vars_parse_error_without_dispatch_keeps_hint():
+    import base64
+
+    push_only_yaml = "name: CI\non: push\n"
+    broken_yaml = "name: Broken\non: [workflow_dispatch\n"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/repos/octo-org/svc-api/actions/workflows":
+            return httpx.Response(
+                200,
+                json={
+                    "workflows": [
+                        {"id": 201, "name": "CI", "path": ".github/workflows/ci.yml",
+                         "state": "active"},
+                        {"id": 202, "name": "Broken", "path": ".github/workflows/broken.yml",
+                         "state": "active"},
+                    ]
+                },
+            )
+        for name, body in (("ci.yml", push_only_yaml), ("broken.yml", broken_yaml)):
+            if request.url.path.endswith(f"/{name}"):
+                content = base64.b64encode(body.encode()).decode()
+                return httpx.Response(200, json={"encoding": "base64", "content": content})
+        return httpx.Response(404)
+
+    async with _client(
+        _github_settings(), repos=[GH_REPO], github_transport=httpx.MockTransport(handler)
+    ) as (client, _):
+        resp = await client.get(
+            f"/partials/repos/{GH_KEY}/trigger-vars", params={"branch": "main"}
+        )
+
+    assert resp.status_code == 200
+    assert "broken.yml" in resp.text  # parse error still surfaced in the banner
+    assert "Unable to load workflows" not in resp.text
+    assert "No manually triggerable workflows on this branch" in resp.text
+    assert "data-no-dispatch-workflows" in resp.text
+
+
+@pytest.mark.asyncio
+async def test_github_trigger_vars_workflow_list_api_error_marks_metadata_unavailable():
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/repos/octo-org/svc-api/actions/workflows":
+            return httpx.Response(500, json={"message": "GitHub workflows endpoint down"})
+        return httpx.Response(404)
+
+    async with _client(
+        _github_settings(), repos=[GH_REPO], github_transport=httpx.MockTransport(handler)
+    ) as (client, _):
+        resp = await client.get(
+            f"/partials/repos/{GH_KEY}/trigger-vars", params={"branch": "main"}
+        )
+
+    assert resp.status_code == 200
+    assert "GitHub workflows endpoint down" in resp.text
+    assert "Unable to load workflows" in resp.text
+    assert "No manually triggerable workflows on this branch" not in resp.text
+    assert "data-no-dispatch-workflows" not in resp.text

@@ -49,7 +49,7 @@
       {% endif %}
       {% else %}
       <option value="" disabled {% if not ns.selected %}selected{% endif %}>
-        {% if customs %}Select a workflow…{% else %}No manually triggerable workflows on this branch{% endif %}
+        {% if customs %}Select a workflow…{% elif metadata_unavailable %}Unable to load workflows{% else %}No manually triggerable workflows on this branch{% endif %}
       </option>
       {% for custom in customs %}
       <option value="{{ custom.id }}" {% if ns.selected == custom.id %}selected{% endif %}>
@@ -58,7 +58,7 @@
       {% endfor %}
       {% endif %}
     </select>
-    {% if is_gh and not customs and not yaml_error %}
+    {% if is_gh and not customs and not metadata_unavailable %}
     <p class="mt-1.5 text-[11px] text-amber-300/90" data-no-dispatch-workflows>
       No active workflows on this branch declare an
       <code class="font-mono">on: workflow_dispatch</code> trigger. Add one, or pick another branch.
