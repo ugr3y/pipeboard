@@ -41,7 +41,7 @@
 | **Phase 1** | Provider abstraction, multi-provider models & SQLite migration | **Done** |
 | **Phase 2** | `GitHubProvider` REST client & `.github/workflows/*.yml` parser | **Done** |
 | **Phase 3** | Multi-provider `Settings`, `PipelinePoller`, `/api/webhooks/github` & routes | **Done** |
-| **Phase 4** | Unified dashboard UI, provider filter, GitHub trigger modal & log states | Pending |
+| **Phase 4** | Unified dashboard UI, provider filter, GitHub trigger modal & log states | **Done** |
 | **Phase 5** | End-to-end integration tests, `.env.example`, and `README.md` docs | Pending |
 
 ---
@@ -180,24 +180,25 @@ Implemented and verified (`ruff check app tests` + 25 passing tests):
 
 ---
 
-## Phase 4: Unified Dashboard UI *(Next)*
+## Phase 4: Unified Dashboard UI *(Done)*
 
-- **`app/templates/index.html`:**
-  - Show configured provider source pills in header (Bitbucket workspace and/or GitHub owner).
-  - When both providers are active, show a **Provider filter** (`All` | `Bitbucket` | `GitHub`) wired to HTMX `hx-include="#filter-form"`.
-  - Render per-provider rate-limit banners clearly naming the rate-limited provider.
-- **`app/templates/partials/pipeline_rows.html`:**
-  - Show a compact provider badge/icon next to repo name when multiple providers are enabled.
-  - Use `repo.pipelines_url`, `repo.commit_url(p.commit_hash)`, and `repo.repo_key | urlencode_path` in links and HTMX URLs.
-  - Display GitHub `p.workflow_name` badge alongside branch badge.
-  - For GitHub runs, Re-run triggers native rerun directly (`POST /api/repos/{repo_key}/rerun`).
-- **`app/templates/partials/trigger_modal.html`, `trigger_vars.html`, `app/static/pipeboard.js`:**
-  - Pass `capabilities` and `custom_vars_map` (rendered with `{{ custom_vars_map | tojson }}`, never raw `| safe`).
-  - For Bitbucket: unchanged UX (default/branch + custom pipelines + variables + Secret toggle + Add Variable).
-  - For GitHub: select a `workflow_dispatch` workflow (required; no "Default / Branch Pipeline" option), render declared inputs (`choice`/`boolean` selects, `required` indicators, `description` helper text), and hide Secret checkbox & "+ Add Variable".
-- **`app/templates/partials/logs_modal.html` & `step_log.html`:**
-  - Dynamic header button: `Open in Bitbucket ↗` vs `Open in GitHub ↗` (linking to `selected_run.run_url or repo.pipelines_url`).
-  - When `not supports_live_logs` and a GitHub job is still active with empty logs, display a friendly status notice explaining logs appear once the job finishes (auto-polling until complete).
+Implemented and verified (`ruff check app tests` + 111 passing tests, including 23 UI tests in `tests/test_ui.py`):
+
+- **Dashboard (`index.html`, `pipeline_rows.html`, new `partials/_macros.html`, `header_stats.html`, `status_banner.html`):**
+  - Source pills for the Bitbucket workspace and GitHub owner (`GitHub · all accessible` when `GITHUB_OWNER` is empty); title, subtitle, footer, and empty state adapt to the enabled providers.
+  - `All | Bitbucket | GitHub` provider filter (only when both providers are enabled) via a hidden `provider` input in `#filter-form`; unknown `provider` values fall back to `all` server-side.
+  - Branch filter suggestions (`#known-branches`) are re-sent out-of-band on each table refresh, so they follow the selected provider.
+  - Per-provider rate-limit banners (`summary.rate_limits`), shown alongside the (escaped) per-provider sync warning. Header stats and banner are shared partials used for both the initial render and OOB refreshes.
+  - Rows: provider badge (multi-provider only), `repo.pipelines_url`, `repo.commit_url()`, linked run number (`run_url`), workflow-name badge, `repo_key | urlencode_path` in all HTMX URLs; GitHub Re-run posts a native rerun of the displayed run (`?pipeline_uuid=`), and the trigger button reads "Run workflow…".
+- **Trigger modal (`trigger_modal.html`, `trigger_vars.html`, `pipeboard.js`):**
+  - Driven by `ProviderCapabilities`: GitHub requires a workflow (no default option; the only dispatchable workflow is preselected; notice when none exist), hides "+ Add Variable" and the Secret toggle, and renders typed input rows (choice/boolean selects, required markers, description help text). Bitbucket UX is unchanged.
+  - Variable defs still travel as `{{ custom_vars_json | tojson }}`; options are keyed by `CustomPipelineDef.id`.
+- **Logs drawer (`logs_modal.html`, `logs_steps.html`, `step_log.html`):**
+  - `Open in Bitbucket/GitHub ↗` links to `selected_run.run_url or repo.pipelines_url` and is OOB-updated when switching runs; the selected run is highlighted client-side.
+  - Job tabs open in auto-refresh mode while a job runs **or** within the 90s log-publish grace period after it finishes; provider errors while checking job status stop polling and are shown instead of a "still running" notice.
+  - GitHub jobs that are still running show a "waiting for job to finish" notice and poll every 5s; polling stops once the log arrives, or when the job has finished for longer than a 90s publish grace period with no log (expired/skipped jobs no longer poll forever).
+- **Safety & feedback:** upstream URLs pass through a `safe_url` filter (http/https only) before reaching `href`; HTMX trigger errors (HTTP 400 HTML fragments) swap into the modal, and JSON errors from user-initiated requests surface as toasts (htmx 2 drops 4xx swaps by default).
+- **Build:** `app/static/input.css` now scans `pipeboard.js` so Tailwind classes used only in JS-built rows are compiled.
 
 ---
 

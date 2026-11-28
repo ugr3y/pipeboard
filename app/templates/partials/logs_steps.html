@@ -1,12 +1,16 @@
+{% from "partials/_macros.html" import external_run_link, workflow_badge %}
+{% set is_gh = repo.provider == "github" %}
+{% set repo_path = repo_key | urlencode_path %}
 <div class="flex min-h-0 flex-1 flex-col">
   <!-- Build Summary Strip -->
   {% if selected_run %}
   <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-slate-950/50 px-4 py-2.5 text-xs">
     <div class="flex items-center gap-2">
-      <span class="font-mono font-semibold text-white">Build #{{ selected_run.build_number }}</span>
+      <span class="font-mono font-semibold text-white">{% if is_gh %}Run{% else %}Build{% endif %} #{{ selected_run.build_number }}</span>
       <span class="rounded-full px-2 py-0.5 text-[11px] font-medium {{ selected_run.status | status_badge_classes }}">
         {{ selected_run.status | status_label }}
       </span>
+      {% if selected_run.workflow_name %}{{ workflow_badge(selected_run.workflow_name) }}{% endif %}
       {% if selected_run.ref_name %}
       <span class="rounded bg-slate-800 px-2 py-0.5 font-mono text-slate-300">{{ selected_run.ref_name }}</span>
       {% endif %}
@@ -17,7 +21,7 @@
 
   {% if steps_error %}
   <div class="m-4 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
-    Failed to load pipeline steps: {{ steps_error }}
+    Failed to load {% if is_gh %}workflow jobs{% else %}pipeline steps{% endif %}: {{ steps_error }}
   </div>
   {% elif steps %}
   <!-- Step Tabs -->
@@ -25,7 +29,7 @@
     {% for step in steps %}
     <button
       type="button"
-      hx-get="/partials/repos/{{ repo_slug }}/pipelines/{{ pipeline_uuid | urlencode_path }}/steps/{{ step.uuid | urlencode_path }}/log?step_name={{ step.name | urlencode_path }}&amp;active={{ 'true' if step.is_active else 'false' }}"
+      hx-get="/partials/repos/{{ repo_path }}/pipelines/{{ pipeline_uuid | urlencode_path }}/steps/{{ step.uuid | urlencode_path }}/log?step_name={{ step.name | urlencode_path }}&amp;active={{ 'true' if step.uuid in (poll_steps or []) else 'false' }}"
       hx-target="#step-log-container"
       hx-swap="innerHTML"
       class="inline-flex items-center gap-2 rounded-lg border border-slate-700/80 bg-slate-950 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:border-sky-500/50 hover:bg-slate-800"
@@ -41,7 +45,7 @@
   {% set first_step = steps[0] %}
   <div
     id="step-log-container"
-    hx-get="/partials/repos/{{ repo_slug }}/pipelines/{{ pipeline_uuid | urlencode_path }}/steps/{{ first_step.uuid | urlencode_path }}/log?step_name={{ first_step.name | urlencode_path }}&amp;active={{ 'true' if first_step.is_active else 'false' }}"
+    hx-get="/partials/repos/{{ repo_path }}/pipelines/{{ pipeline_uuid | urlencode_path }}/steps/{{ first_step.uuid | urlencode_path }}/log?step_name={{ first_step.name | urlencode_path }}&amp;active={{ 'true' if first_step.uuid in (poll_steps or []) else 'false' }}"
     hx-trigger="load"
     hx-swap="innerHTML"
     class="flex min-h-0 flex-1 flex-col p-4"
@@ -52,7 +56,11 @@
   </div>
   {% else %}
   <div class="p-8 text-center text-xs text-slate-400">
-    No steps reported for this pipeline yet.
+    {% if is_gh %}No jobs reported for this workflow run yet.{% else %}No steps reported for this pipeline yet.{% endif %}
   </div>
   {% endif %}
 </div>
+
+{% if include_oob %}
+{{ external_run_link(repo, selected_run, oob=true) }}
+{% endif %}

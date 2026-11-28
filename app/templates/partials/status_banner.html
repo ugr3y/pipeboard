@@ -1,0 +1,18 @@
+{#- Per-provider rate-limit banners plus the latest sync warning. Autoescaped: error text comes from upstream APIs. -#}
+<div id="status-banner" {% if oob %}hx-swap-oob="true" {% endif %}class="mt-4 space-y-2 empty:hidden">
+  {%- for provider_name, until in (summary.rate_limits or {}) | dictsort %}
+  <div
+    class="rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-2.5 text-sm text-amber-200"
+    data-rate-limit-banner="{{ provider_name }}"
+  >
+    <span class="font-semibold">{{ provider_name | provider_label }}</span> API rate limit active;
+    {{ provider_name | provider_label }} polling paused until
+    <time datetime="{{ until }}" class="font-mono">{{ until | format_timestamp }}</time>.
+  </div>
+  {%- endfor %}
+  {%- if summary.last_error %}
+  <div class="rounded-lg border border-rose-500/30 bg-rose-500/10 px-4 py-2.5 text-sm text-rose-200">
+    Sync warning: {{ summary.last_error }}
+  </div>
+  {%- endif -%}
+</div>

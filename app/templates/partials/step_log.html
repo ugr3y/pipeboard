@@ -1,8 +1,10 @@
+{%- set is_gh = repo.provider == "github" -%}
+{%- set unit = "job" if is_gh else "step" -%}
 <div
   class="flex min-h-0 flex-1 flex-col"
   {% if active %}
-  hx-get="/partials/repos/{{ repo_slug }}/pipelines/{{ pipeline_uuid | urlencode_path }}/steps/{{ step_uuid | urlencode_path }}/log?step_name={{ step_name | urlencode_path }}&amp;active=true"
-  hx-trigger="every 4s"
+  hx-get="/partials/repos/{{ repo_key | urlencode_path }}/pipelines/{{ pipeline_uuid | urlencode_path }}/steps/{{ step_uuid | urlencode_path }}/log?step_name={{ step_name | urlencode_path }}&amp;active=true"
+  hx-trigger="every {{ '4s' if live_tail else '5s' }}"
   hx-target="#step-log-container"
   hx-swap="innerHTML"
   {% endif %}
@@ -10,13 +12,19 @@
   <div class="mb-2 flex items-center justify-between">
     <div class="flex items-center gap-2 text-xs">
       <span class="font-medium text-slate-200">{{ step_name }}</span>
-      {% if active %}
+      {% if live_tail %}
       <span class="inline-flex items-center gap-1 rounded-full bg-sky-500/15 px-2 py-0.5 text-[10px] font-medium text-sky-300">
         <span class="h-1.5 w-1.5 animate-pulse rounded-full bg-sky-400"></span>
         Live tail (4s)
       </span>
+      {% elif awaiting_log %}
+      <span class="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-300">
+        <span class="h-1.5 w-1.5 animate-pulse rounded-full bg-amber-400"></span>
+        {% if wait_reason == "publishing" %}Waiting for log{% else %}Waiting for {{ unit }} to finish{% endif %}
+      </span>
       {% endif %}
     </div>
+    {% if not awaiting_log %}
     <button
       type="button"
       onclick="PipeBoard.copyStepLog(this)"
@@ -24,17 +32,38 @@
     >
       Copy log
     </button>
+    {% endif %}
   </div>
 
   {% if log_error %}
   <div class="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
     Failed to fetch log: {{ log_error }}
   </div>
+  {% elif awaiting_log %}
+  <div
+    class="flex h-80 flex-1 flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-slate-700 bg-slate-950 p-6 text-center"
+    data-awaiting-log
+  >
+    <span class="h-5 w-5 animate-spin rounded-full border-2 border-slate-600 border-t-amber-400" aria-hidden="true"></span>
+    {% if wait_reason == "publishing" %}
+    <p class="text-sm text-slate-300">This {{ unit }} has finished.</p>
+    <p class="max-w-sm text-xs text-slate-500">
+      Waiting for {{ repo.provider | provider_label }} to publish the {{ unit }} log.
+      This view checks again every few seconds and will show the log automatically.
+    </p>
+    {% else %}
+    <p class="text-sm text-slate-300">This {{ unit }} is still running.</p>
+    <p class="max-w-sm text-xs text-slate-500">
+      {{ repo.provider | provider_label }} publishes {{ unit }} logs once the {{ unit }} finishes.
+      This view checks again every few seconds and will show the log automatically.
+    </p>
+    {% endif %}
+  </div>
   {% else %}
   <pre
     id="step-log-pre"
-    data-active="{{ 'true' if active else 'false' }}"
+    data-active="{{ 'true' if live_tail else 'false' }}"
     class="h-80 flex-1 overflow-auto rounded-lg border border-slate-800 bg-slate-950 p-3.5 font-mono text-xs leading-relaxed text-slate-200 whitespace-pre-wrap break-words"
-  >{{ log_text or "No log output available yet for this step." }}</pre>
+  >{{ log_text or "No log output available " ~ ("yet " if live_tail else "") ~ "for this " ~ unit ~ "." }}</pre>
   {% endif %}
 </div>

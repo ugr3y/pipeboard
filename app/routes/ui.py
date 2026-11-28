@@ -3,20 +3,106 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime
+from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import HTMLResponse
 
 from app.config import Settings
 from app.database import Database
-from app.models import PipelineStep
+from app.models import PipelineStep, ProviderType, Repository
 from app.poller import PipelinePoller
-from app.providers.base import ProviderAPIError
+from app.providers.base import CIProvider, ProviderAPIError
 from app.routes._helpers import resolve_repo_and_provider
 from app.security import require_dashboard_auth, require_writable
 from app.templating import templates
 
 router = APIRouter(tags=["ui"], dependencies=[Depends(require_dashboard_auth)])
+
+
+def _provider_context(request: Request) -> dict[str, Any]:
+    """Shared template context describing configured providers and their capabilities."""
+    settings: Settings = request.app.state.settings
+    providers: dict[ProviderType, CIProvider] = request.app.state.providers
+    enabled = [p.value for p in settings.enabled_providers]
+    return {
+        "workspace": settings.bitbucket_workspace,
+        "github_owner": settings.github_owner,
+        "enabled_providers": enabled,
+        "multi_provider": len(enabled) > 1,
+        "provider_capabilities": {
+            ptype.value: provider.capabilities for ptype, provider in providers.items()
+        },
+        "read_only": settings.read_only_mode,
+    }
+
+
+# GitHub publishes job logs a few seconds after a job completes; keep waiting this long.
+_LOG_PUBLISH_GRACE_SECONDS = 90
+
+
+def _step_log_wait_reason(step: PipelineStep | None) -> str | None:
+    """Why a provider without live logs may still publish this step's log.
+
+    Returns ``"running"`` while the job is active, ``"publishing"`` within the grace period
+    after it completes, or ``None`` when no log is expected any more.
+    """
+    if step is None:
+        return None
+    if step.is_active:
+        return "running"
+    completed = _parse_iso(step.completed_on)
+    if completed is None:
+        return None
+    if (datetime.now(UTC) - completed).total_seconds() < _LOG_PUBLISH_GRACE_SECONDS:
+        return "publishing"
+    return None
+
+
+def _log_poll_step_uuids(provider: CIProvider, steps: list[PipelineStep]) -> set[str]:
+    """Step/job UUIDs whose log viewer should open in auto-refresh mode."""
+    if provider.capabilities.supports_live_logs:
+        return {s.uuid for s in steps if s.is_active}
+    return {s.uuid for s in steps if _step_log_wait_reason(s) is not None}
+
+
+async def _job_log_wait_state(
+    provider: CIProvider,
+    repo: Repository,
+    pipeline_uuid: str,
+    step_uuid: str,
+) -> tuple[str | None, str | None]:
+    """Return ``(wait_reason, error)`` for an empty job log.
+
+    Any provider error (rate limit, missing run, bad credentials) stops polling and is
+    surfaced to the user rather than shown as a job that is still running.
+    """
+    try:
+        steps = await provider.list_steps(repo, pipeline_uuid)
+    except ProviderAPIError as exc:
+        return None, exc.message
+    step = next((s for s in steps if s.uuid == step_uuid), None)
+    return _step_log_wait_reason(step), None
+
+
+def _parse_iso(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
+def _normalize_provider_filter(request: Request, provider: str) -> str:
+    """Return a valid provider filter value (``all`` or an enabled provider name)."""
+    settings: Settings = request.app.state.settings
+    value = (provider or "all").strip().lower()
+    if value in {p.value for p in settings.enabled_providers}:
+        return value
+    return "all"
 
 
 @router.get("/", response_class=HTMLResponse)
@@ -30,6 +116,7 @@ async def dashboard(
     """Render the main PipeBoard dashboard shell."""
     settings: Settings = request.app.state.settings
     db: Database = request.app.state.db
+    provider = _normalize_provider_filter(request, provider)
 
     items, summary, branches = await asyncio.gather(
         db.get_dashboard_items(
@@ -47,10 +134,7 @@ async def dashboard(
         request=request,
         name="index.html",
         context={
-            "workspace": settings.bitbucket_workspace,
-            "github_owner": settings.github_owner,
-            "enabled_providers": [p.value for p in settings.enabled_providers],
-            "read_only": settings.read_only_mode,
+            **_provider_context(request),
             "items": items,
             "summary": summary,
             "branches": branches,
@@ -73,8 +157,9 @@ async def pipelines_partial(
     """Render auto-refreshing table rows plus OOB header counters."""
     settings: Settings = request.app.state.settings
     db: Database = request.app.state.db
+    provider = _normalize_provider_filter(request, provider)
 
-    items, summary = await asyncio.gather(
+    items, summary, branches = await asyncio.gather(
         db.get_dashboard_items(
             search=q,
             status=status,
@@ -83,16 +168,17 @@ async def pipelines_partial(
             settings=settings,
         ),
         db.get_dashboard_summary(settings=settings),
+        db.get_distinct_branches(provider=provider, settings=settings),
     )
 
     return templates.TemplateResponse(
         request=request,
         name="partials/pipeline_rows.html",
         context={
+            **_provider_context(request),
             "items": items,
             "summary": summary,
-            "enabled_providers": [p.value for p in settings.enabled_providers],
-            "read_only": settings.read_only_mode,
+            "branches": branches,
             "include_oob": True,
             "filter_q": q,
             "filter_status": status,
@@ -234,6 +320,7 @@ async def logs_modal(
             "runs": runs,
             "selected_run": selected_run,
             "steps": steps,
+            "poll_steps": _log_poll_step_uuids(provider, steps),
             "steps_error": steps_error,
         },
     )
@@ -261,6 +348,17 @@ async def step_log_partial(
     except ProviderAPIError as exc:
         log_error = exc.message
 
+    # Providers without live logs (GitHub Actions) only publish job logs once the job
+    # finishes: keep polling while the log is still empty, then stop once it arrives.
+    supports_live = provider.capabilities.supports_live_logs
+    live_tail = active and supports_live
+    wait_reason: str | None = None
+    if active and not supports_live and not log_text and not log_error:
+        wait_reason, log_error = await _job_log_wait_state(
+            provider, repo, pipeline_uuid, step_uuid
+        )
+    awaiting_log = wait_reason is not None
+
     return templates.TemplateResponse(
         request=request,
         name="partials/step_log.html",
@@ -272,7 +370,10 @@ async def step_log_partial(
             "pipeline_uuid": pipeline_uuid,
             "step_uuid": step_uuid,
             "step_name": step_name,
-            "active": active,
+            "active": live_tail or awaiting_log,
+            "live_tail": live_tail,
+            "awaiting_log": awaiting_log,
+            "wait_reason": wait_reason,
             "log_text": log_text,
             "log_error": log_error,
         },
@@ -311,6 +412,8 @@ async def logs_steps_partial(
             "selected_run": selected_run,
             "pipeline_uuid": pipeline_uuid,
             "steps": steps,
+            "poll_steps": _log_poll_step_uuids(provider, steps),
             "steps_error": steps_error,
+            "include_oob": True,
         },
     )

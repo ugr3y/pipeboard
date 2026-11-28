@@ -1,0 +1,14 @@
+<div id="header-stats" {% if oob %}hx-swap-oob="true" {% endif %}class="flex items-center gap-2">
+  <div class="rounded-lg border border-slate-800 bg-slate-900/70 px-3 py-1.5 text-center">
+    <div class="text-[11px] font-medium uppercase tracking-wider text-slate-400">Repos</div>
+    <div class="text-base font-semibold text-white">{{ summary.total_repos }}</div>
+  </div>
+  <div class="rounded-lg border border-sky-500/20 bg-sky-500/10 px-3 py-1.5 text-center">
+    <div class="text-[11px] font-medium uppercase tracking-wider text-sky-300/80">Running</div>
+    <div class="text-base font-semibold text-sky-300">{{ summary.running }}</div>
+  </div>
+  <div class="rounded-lg border border-rose-500/20 bg-rose-500/10 px-3 py-1.5 text-center">
+    <div class="text-[11px] font-medium uppercase tracking-wider text-rose-300/80">Failed</div>
+    <div class="text-base font-semibold text-rose-300">{{ summary.failed }}</div>
+  </div>
+</div>
