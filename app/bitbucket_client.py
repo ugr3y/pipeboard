@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import re
 from collections.abc import Awaitable, Callable
 from typing import Any
 from urllib.parse import quote, urlparse
@@ -17,16 +16,22 @@ from app.models import (
     PipelineRun,
     PipelineStatus,
     PipelineStep,
+    ProviderType,
     Repository,
     TriggerVariableInput,
+    make_repo_key,
+)
+from app.providers.base import (
+    ProviderAPIError,
+    ProviderNotFoundError,
+    ProviderRateLimitError,
+    strip_ansi,
 )
 
 logger = logging.getLogger(__name__)
 
-ANSI_ESCAPE_RE = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
 
-
-class BitbucketAPIError(Exception):
+class BitbucketAPIError(ProviderAPIError):
     """Base error raised when Bitbucket Cloud API returns an unexpected response."""
 
     def __init__(
@@ -35,23 +40,20 @@ class BitbucketAPIError(Exception):
         status_code: int | None = None,
         retry_after: float | None = None,
     ) -> None:
-        super().__init__(message)
-        self.message = message
-        self.status_code = status_code
-        self.retry_after = retry_after
+        super().__init__(
+            message,
+            status_code=status_code,
+            retry_after=retry_after,
+            provider=ProviderType.BITBUCKET,
+        )
 
 
-class BitbucketRateLimitError(BitbucketAPIError):
+class BitbucketRateLimitError(BitbucketAPIError, ProviderRateLimitError):
     """Raised when Bitbucket Cloud responds with HTTP 429 after retries are exhausted."""
 
 
-class BitbucketNotFoundError(BitbucketAPIError):
+class BitbucketNotFoundError(BitbucketAPIError, ProviderNotFoundError):
     """Raised when a requested Bitbucket resource returns HTTP 404."""
-
-
-def strip_ansi(text: str) -> str:
-    """Remove ANSI escape sequences from terminal log output."""
-    return ANSI_ESCAPE_RE.sub("", text)
 
 
 def normalize_bitbucket_status(
@@ -102,6 +104,8 @@ def parse_pipeline_payload(repo_slug: str, payload: dict[str, Any]) -> PipelineR
 
     return PipelineRun(
         uuid=str(payload.get("uuid") or ""),
+        provider=ProviderType.BITBUCKET,
+        repo_key=make_repo_key(ProviderType.BITBUCKET, repo_slug),
         repo_slug=repo_slug,
         build_number=int(payload.get("build_number") or 0),
         status=status,
@@ -299,6 +303,9 @@ class BitbucketClient:
                 )
                 repos.append(
                     Repository(
+                        provider=ProviderType.BITBUCKET,
+                        repo_key=make_repo_key(ProviderType.BITBUCKET, slug),
+                        owner=self.workspace,
                         slug=slug,
                         uuid=str(item.get("uuid") or ""),
                         name=str(item.get("name") or slug),

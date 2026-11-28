@@ -123,6 +123,12 @@ pytest
 
 ---
 
+## Roadmap / Upcoming Features
+
+- **GitHub Actions Support (In Progress):** Monitor and trigger GitHub Actions workflows alongside Bitbucket Cloud Pipelines in the same unified dashboard (Bitbucket-only, GitHub-only, or both side-by-side), including `workflow_dispatch` inputs, job logs, native re-runs, and GitHub webhook support.
+
+---
+
 ## License
 
 MIT License — see [LICENSE](LICENSE).
