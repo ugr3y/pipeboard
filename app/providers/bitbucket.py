@@ -60,6 +60,14 @@ class BitbucketProvider:
     def on_rate_limit(self, callback: Callable[[float], Awaitable[None]] | None) -> None:
         self.client.on_rate_limit = callback
 
+    @property
+    def last_discovery_complete(self) -> bool:
+        return self.client.last_discovery_complete
+
+    @property
+    def last_discovery_warning(self) -> str | None:
+        return self.client.last_discovery_warning
+
     async def aclose(self) -> None:
         """Close the underlying BitbucketClient."""
         await self.client.aclose()

@@ -642,6 +642,37 @@ async def test_authenticated_login_transient_failure_propagates_and_retries():
 
 
 @pytest.mark.asyncio
+async def test_malformed_discovery_payload_raises_and_marks_incomplete():
+    def bad_object_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"message": "unexpected"})
+
+    async with GitHubProvider(
+        token="ghp_test",
+        owner="octo-org",
+        owner_type="org",
+        transport=httpx.MockTransport(bad_object_handler),
+        max_retries=0,
+    ) as prov:
+        with pytest.raises(GitHubAPIError, match="expected JSON list"):
+            await prov.list_repositories()
+        assert prov.last_discovery_complete is False
+
+    def bad_json_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text="<html>not json</html>")
+
+    async with GitHubProvider(
+        token="ghp_test",
+        owner="octo-org",
+        owner_type="org",
+        transport=httpx.MockTransport(bad_json_handler),
+        max_retries=0,
+    ) as prov:
+        with pytest.raises(GitHubAPIError, match="Malformed JSON"):
+            await prov.list_repositories()
+        assert prov.last_discovery_complete is False
+
+
+@pytest.mark.asyncio
 async def test_discovery_completeness_for_403_fallback_other_user_and_truncation():
     # Non-rate-limit 403 on /user -> public fallback is marked incomplete across repeated calls
     def forbidden_handler(request: httpx.Request) -> httpx.Response:

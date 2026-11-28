@@ -1166,3 +1166,263 @@ async def test_sync_route_surfaces_all_and_partial_rate_limit_backoff():
 
     assert bb_calls == 0
     assert gh_calls > 0
+
+
+@pytest.mark.asyncio
+async def test_dashboard_and_partials_enforce_repository_scope():
+    settings = make_settings(
+        github_token="ghp_scoped",
+        github_owner="octo-org",
+        github_owner_type="org",
+        repo_filter_regex=r"^svc-",
+    )
+    app = create_app(
+        settings=settings,
+        start_poller=False,
+        bitbucket_transport=_mock_bitbucket_transport(),
+        github_transport=_mock_github_transport(),
+    )
+
+    async with app.router.lifespan_context(app):
+        await app.state.db.upsert_repositories(
+            [
+                Repository(
+                    provider=ProviderType.GITHUB,
+                    owner="other-org",
+                    slug="svc-secret",
+                    name="Other Org Secret",
+                    full_name="other-org/svc-secret",
+                    has_pipelines=True,
+                ),
+                Repository(
+                    provider=ProviderType.GITHUB,
+                    owner="octo-org",
+                    slug="private-notes",
+                    name="Private Notes",
+                    full_name="octo-org/private-notes",
+                    has_pipelines=True,
+                ),
+                Repository(
+                    provider=ProviderType.BITBUCKET,
+                    slug="hidden-bb",
+                    name="Hidden BB",
+                    full_name="acme-workspace/hidden-bb",
+                    has_pipelines=True,
+                ),
+                Repository(
+                    provider=ProviderType.GITHUB,
+                    owner="octo-org",
+                    slug="svc-api",
+                    name="In-Scope Service",
+                    full_name="octo-org/svc-api",
+                    has_pipelines=True,
+                ),
+            ]
+        )
+        await app.state.db.upsert_pipelines(
+            [
+                PipelineRun(
+                    uuid="gh:2001",
+                    provider=ProviderType.GITHUB,
+                    repo_key="github:other-org/svc-secret",
+                    repo_slug="svc-secret",
+                    build_number=1,
+                    status=PipelineStatus.FAILED,
+                    ref_name="other-owner-branch",
+                    commit_message="LEAKED_OTHER_OWNER_COMMIT",
+                ),
+                PipelineRun(
+                    uuid="gh:2002",
+                    provider=ProviderType.GITHUB,
+                    repo_key="github:octo-org/private-notes",
+                    repo_slug="private-notes",
+                    build_number=2,
+                    status=PipelineStatus.IN_PROGRESS,
+                    ref_name="filtered-gh-branch",
+                    commit_message="LEAKED_FILTERED_GH_COMMIT",
+                ),
+                PipelineRun(
+                    uuid="{bb-2003}",
+                    provider=ProviderType.BITBUCKET,
+                    repo_key="bitbucket:hidden-bb",
+                    repo_slug="hidden-bb",
+                    build_number=3,
+                    status=PipelineStatus.FAILED,
+                    ref_name="filtered-bb-branch",
+                    commit_message="LEAKED_FILTERED_BB_COMMIT",
+                ),
+                PipelineRun(
+                    uuid="gh:9001",
+                    provider=ProviderType.GITHUB,
+                    repo_key="github:octo-org/svc-api",
+                    repo_slug="svc-api",
+                    build_number=42,
+                    status=PipelineStatus.SUCCESSFUL,
+                    ref_name="release-v2",
+                    commit_message="VISIBLE_IN_SCOPE_COMMIT",
+                ),
+            ]
+        )
+
+        # Summary and branch queries scoped with settings must exclude stale out-of-scope repos
+        scoped_summary = await app.state.db.get_dashboard_summary(settings=settings)
+        assert scoped_summary.total_repos == 1
+        assert scoped_summary.running == 0
+        assert scoped_summary.failed == 0
+        assert scoped_summary.successful == 1
+        assert await app.state.db.get_distinct_branches(settings=settings) == ["release-v2"]
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            for url in ("/", "/partials/pipelines"):
+                resp = await client.get(url)
+                assert resp.status_code == 200
+                assert "In-Scope Service" in resp.text
+                assert "VISIBLE_IN_SCOPE_COMMIT" in resp.text
+                for forbidden in (
+                    "Other Org Secret",
+                    "Private Notes",
+                    "Hidden BB",
+                    "LEAKED_OTHER_OWNER_COMMIT",
+                    "LEAKED_FILTERED_GH_COMMIT",
+                    "LEAKED_FILTERED_BB_COMMIT",
+                    "other-owner-branch",
+                    "filtered-gh-branch",
+                    "filtered-bb-branch",
+                ):
+                    assert forbidden not in resp.text
+
+
+@pytest.mark.asyncio
+async def test_sync_route_surfaces_incomplete_discovery_for_fallback_and_pagination():
+    # 1) Hybrid sync where GitHub falls back to public-only (/user 403) while Bitbucket succeeds
+    def gh_403_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/users/alice":
+            return httpx.Response(200, json={"login": "alice", "type": "User"})
+        if path == "/user":
+            return httpx.Response(403, json={"message": "Resource not accessible by integration"})
+        if path == "/users/alice/repos":
+            return httpx.Response(200, json=[])
+        return httpx.Response(404)
+
+    hybrid_settings = make_settings(
+        github_token="ghp_hybrid",
+        github_owner="alice",
+        github_owner_type="auto",
+    )
+    hybrid_app = create_app(
+        settings=hybrid_settings,
+        start_poller=False,
+        bitbucket_transport=_mock_bitbucket_transport(),
+        github_transport=httpx.MockTransport(gh_403_handler),
+    )
+
+    async with hybrid_app.router.lifespan_context(hybrid_app):
+        await hybrid_app.state.db.upsert_repositories(
+            [
+                Repository(
+                    provider=ProviderType.GITHUB,
+                    owner="alice",
+                    slug="private-app",
+                    name="private-app",
+                    full_name="alice/private-app",
+                    has_pipelines=True,
+                )
+            ]
+        )
+        transport = httpx.ASGITransport(app=hybrid_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            api_resp = await client.post("/api/sync")
+            assert api_resp.status_code == 200
+            body = api_resp.json()
+            assert body["incomplete_providers"] == ["github"]
+            assert body["warnings"]
+            assert "public-only" in body["warnings"][0]
+            assert await hybrid_app.state.db.get_repository("github:alice/private-app") is not None
+
+            htmx_resp = await client.post("/api/sync", headers={"HX-Request": "true"})
+            assert htmx_resp.status_code == 204
+            hx_trigger = json.loads(htmx_resp.headers["HX-Trigger"])
+            assert hx_trigger["show-toast"]["type"] == "error"
+            assert "incomplete discovery: github" in hx_trigger["show-toast"]["message"]
+
+    # 2) Truncated pagination also surfaces incomplete discovery without pruning cached repos
+    def gh_truncated_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/orgs/octo-org/repos":
+            page = int(request.url.params.get("page") or "1")
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": page,
+                        "name": f"svc-{page}",
+                        "full_name": f"octo-org/svc-{page}",
+                        "owner": {"login": "octo-org"},
+                        "default_branch": "main",
+                        "html_url": f"https://github.com/octo-org/svc-{page}",
+                    }
+                ],
+                headers={
+                    "Link": (
+                        f'<https://api.github.com/orgs/octo-org/repos?per_page=100&page={page + 1}>'
+                        '; rel="next"'
+                    )
+                },
+            )
+        if path.endswith("/actions/workflows"):
+            return httpx.Response(200, json={"workflows": [{"id": 1, "state": "active"}]})
+        if path.endswith("/actions/runs"):
+            return httpx.Response(200, json={"workflow_runs": []})
+        return httpx.Response(404)
+
+    gh_settings = Settings(
+        _env_file=None,
+        github_token="ghp_only",
+        github_owner="octo-org",
+        github_owner_type="org",
+        database_path=":memory:",
+    )  # type: ignore[call-arg]
+    gh_app = create_app(
+        settings=gh_settings,
+        start_poller=False,
+        github_transport=httpx.MockTransport(gh_truncated_handler),
+    )
+
+    async with gh_app.router.lifespan_context(gh_app):
+        gh_prov = gh_app.state.providers[ProviderType.GITHUB]
+        orig_list = gh_prov.list_repositories
+
+        async def capped_list() -> list[Repository]:
+            return await orig_list(max_pages=2)
+
+        gh_prov.list_repositories = capped_list  # type: ignore[method-assign]
+        await gh_app.state.db.upsert_repositories(
+            [
+                Repository(
+                    provider=ProviderType.GITHUB,
+                    owner="octo-org",
+                    slug="cached-page-3",
+                    name="cached-page-3",
+                    full_name="octo-org/cached-page-3",
+                    has_pipelines=True,
+                )
+            ]
+        )
+
+        transport = httpx.ASGITransport(app=gh_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            api_resp = await client.post("/api/sync")
+            assert api_resp.status_code == 200
+            body = api_resp.json()
+            assert body["incomplete_providers"] == ["github"]
+            assert any("pagination truncated" in w for w in body["warnings"])
+            # Cached repo from page 3 must NOT be pruned when pagination was truncated
+            assert await gh_app.state.db.get_repository("github:octo-org/cached-page-3") is not None
+
+            htmx_resp = await client.post("/api/sync", headers={"HX-Request": "true"})
+            assert htmx_resp.status_code == 204
+            hx_trigger = json.loads(htmx_resp.headers["HX-Trigger"])
+            assert hx_trigger["show-toast"]["type"] == "error"
+            assert "incomplete discovery: github" in hx_trigger["show-toast"]["message"]

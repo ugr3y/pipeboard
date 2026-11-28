@@ -6,6 +6,7 @@ import asyncio
 import logging
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import aiosqlite
 
@@ -19,6 +20,9 @@ from app.models import (
     RepoDashboardItem,
     Repository,
 )
+
+if TYPE_CHECKING:
+    from app.config import Settings
 
 logger = logging.getLogger(__name__)
 
@@ -702,6 +706,8 @@ class Database:
         status: str = "all",
         branch: str = "",
         provider: str = "all",
+        *,
+        settings: Settings | None = None,
     ) -> list[RepoDashboardItem]:
         """Return repositories with Pipelines/Actions enabled along with their latest run."""
         query = """
@@ -824,6 +830,14 @@ class Database:
                     synced_at=row["p_synced_at"],
                 )
 
+            if settings is not None and not settings.is_repo_in_scope(
+                repo.provider,
+                repo.slug,
+                owner=repo.owner,
+                full_name=repo.full_name,
+            ):
+                continue
+
             if provider_q and provider_q != "all" and repo.provider.value != provider_q:
                 continue
 
@@ -856,7 +870,12 @@ class Database:
 
         return items
 
-    async def get_distinct_branches(self, provider: str = "all") -> list[str]:
+    async def get_distinct_branches(
+        self,
+        provider: str = "all",
+        *,
+        settings: Settings | None = None,
+    ) -> list[str]:
         """Return distinct branch names from latest cached pipeline runs."""
         provider_q = provider.strip().lower()
         params: tuple[object, ...] = ()
@@ -866,7 +885,12 @@ class Database:
             params = (provider_q,)
 
         query = f"""
-            SELECT DISTINCT p.ref_name
+            SELECT
+                r.provider AS r_provider,
+                r.owner AS r_owner,
+                r.slug AS r_slug,
+                r.full_name AS r_full_name,
+                p.ref_name AS ref_name
             FROM repositories r
             JOIN pipelines p
                 ON p.uuid = (
@@ -884,11 +908,25 @@ class Database:
         """
         async with self.conn.execute(query, params) as cursor:
             rows = await cursor.fetchall()
-        return [row["ref_name"] for row in rows]
+        branches: set[str] = set()
+        for row in rows:
+            if settings is not None and not settings.is_repo_in_scope(
+                _parse_provider(row["r_provider"]),
+                row["r_slug"],
+                owner=row["r_owner"],
+                full_name=row["r_full_name"],
+            ):
+                continue
+            branches.add(str(row["ref_name"]))
+        return sorted(branches)
 
-    async def get_dashboard_summary(self) -> DashboardSummary:
+    async def get_dashboard_summary(
+        self,
+        *,
+        settings: Settings | None = None,
+    ) -> DashboardSummary:
         """Compute workspace summary counts and sync metadata."""
-        items = await self.get_dashboard_items()
+        items = await self.get_dashboard_items(settings=settings)
         running = sum(1 for i in items if i.latest_pipeline and i.latest_pipeline.is_active)
         failed = sum(
             1
@@ -902,17 +940,27 @@ class Database:
         )
         state = await self.get_all_state()
         now = datetime.now(UTC)
+        enabled_names = (
+            {p.value for p in settings.enabled_providers} if settings is not None else None
+        )
         rate_limits: dict[str, str] = {}
         for key, value in state.items():
             if key.startswith("rate_limit_until:") and value:
+                provider_name = key.split(":", 1)[1]
+                if enabled_names is not None and provider_name not in enabled_names:
+                    continue
                 parsed = _parse_iso_datetime(value)
                 if parsed is not None and parsed > now:
-                    rate_limits[key.split(":", 1)[1]] = value
+                    rate_limits[provider_name] = value
 
         legacy_rate_limit = state.get("rate_limit_until")
         if legacy_rate_limit:
             parsed_legacy = _parse_iso_datetime(legacy_rate_limit)
-            if parsed_legacy is None or parsed_legacy <= now:
+            if (
+                parsed_legacy is None
+                or parsed_legacy <= now
+                or (enabled_names is not None and "bitbucket" not in enabled_names)
+            ):
                 legacy_rate_limit = None
         if not rate_limits and legacy_rate_limit:
             rate_limits["bitbucket"] = legacy_rate_limit

@@ -156,6 +156,8 @@ class BitbucketClient:
             follow_redirects=True,
             transport=transport,
         )
+        self.last_discovery_complete: bool = True
+        self.last_discovery_warning: str | None = None
 
     async def aclose(self) -> None:
         """Close the underlying httpx.AsyncClient."""
@@ -281,6 +283,8 @@ class BitbucketClient:
 
     async def list_repositories(self, max_pages: int = 50) -> list[Repository]:
         """List all repositories in the configured workspace, applying REPO_FILTER_REGEX."""
+        self.last_discovery_complete = False
+        self.last_discovery_warning = None
         repos: list[Repository] = []
         next_url: str | None = f"/repositories/{quote(self.workspace, safe='')}"
         params: dict[str, Any] | None = {"pagelen": 100}
@@ -289,10 +293,24 @@ class BitbucketClient:
         pages = 0
         while next_url and pages < max_pages:
             response = await self._request("GET", next_url, params=params)
-            payload = response.json()
+            try:
+                payload = response.json()
+            except ValueError as exc:
+                raise BitbucketAPIError(
+                    f"Malformed JSON in Bitbucket repository discovery response: {exc}",
+                    status_code=response.status_code,
+                ) from exc
+            if not isinstance(payload, dict) or not isinstance(payload.get("values"), list):
+                raise BitbucketAPIError(
+                    "Unexpected Bitbucket repository discovery response: expected JSON object "
+                    "with a 'values' list.",
+                    status_code=response.status_code,
+                )
             pages += 1
 
-            for item in payload.get("values", []):
+            for item in payload["values"]:
+                if not isinstance(item, dict):
+                    continue
                 slug = str(item.get("slug") or "")
                 if not slug or not pattern.search(slug):
                     continue
@@ -315,9 +333,19 @@ class BitbucketClient:
                     )
                 )
 
-            next_url = payload.get("next")
+            raw_next = payload.get("next")
+            next_url = raw_next if isinstance(raw_next, str) and raw_next else None
             params = None  # Pagination 'next' URL already contains query params.
 
+        if next_url is not None:
+            self.last_discovery_complete = False
+            self.last_discovery_warning = (
+                f"Repository discovery incomplete (pagination truncated at {max_pages} pages); "
+                "cached repositories were not pruned."
+            )
+        else:
+            self.last_discovery_complete = True
+            self.last_discovery_warning = None
         return repos
 
     async def list_pipelines(self, repo_slug: str, pagelen: int = 10) -> list[PipelineRun]:

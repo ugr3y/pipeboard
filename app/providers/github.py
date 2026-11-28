@@ -269,6 +269,7 @@ class GitHubProvider:
         self._authenticated_login_checked: bool = False
         self._authenticated_login_forbidden: bool = False
         self.last_discovery_complete: bool = True
+        self.last_discovery_warning: str | None = None
 
         headers = {
             "Accept": "application/vnd.github+json",
@@ -470,7 +471,19 @@ class GitHubProvider:
             return self._resolved_owner_type
 
         response = await self._request("GET", f"/users/{quote(self.owner, safe='')}")
-        payload = response.json()
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise GitHubAPIError(
+                f"Malformed JSON resolving GitHub owner '{self.owner}': {exc}",
+                status_code=response.status_code,
+            ) from exc
+        if not isinstance(payload, dict):
+            raise GitHubAPIError(
+                f"Unexpected response type resolving GitHub owner '{self.owner}': "
+                f"expected object, got {type(payload).__name__}.",
+                status_code=response.status_code,
+            )
         resolved: Literal["org", "user"] = (
             "org" if str(payload.get("type") or "").lower() == "organization" else "user"
         )
@@ -489,29 +502,45 @@ class GitHubProvider:
         try:
             response = await self._request("GET", "/user")
         except GitHubAPIError as exc:
-            # A non-rate-limit 403 (e.g. an integration token lacking /user access) means
-            # /user/repos is unavailable; fall back to /users/{owner}/repos while marking
-            # discovery incomplete so cached private repositories are not pruned.
+            # A non-rate-limit 403 (e.g. token temporarily or currently lacking /user access)
+            # falls back to /users/{owner}/repos while marking discovery incomplete so cached
+            # private repositories are preserved. Do not cache the failure permanently so
+            # subsequent discovery cycles recover automatically once access is restored.
             if exc.status_code == 403 and not isinstance(exc, ProviderRateLimitError):
                 self._authenticated_login = None
-                self._authenticated_login_checked = True
                 self._authenticated_login_forbidden = True
                 return None
             # Propagate rate limits, 401s, 5xx, and network errors without caching failure so
             # discovery aborts rather than pruning private repositories from a partial list.
             raise
 
-        payload = response.json()
-        login = payload.get("login") if isinstance(payload, dict) else None
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise GitHubAPIError(
+                f"Malformed JSON in GitHub /user response: {exc}",
+                status_code=response.status_code,
+            ) from exc
+        if not isinstance(payload, dict):
+            raise GitHubAPIError(
+                f"Unexpected GitHub /user payload type: expected object, got "
+                f"{type(payload).__name__}.",
+                status_code=response.status_code,
+            )
+
+        login = payload.get("login")
         self._authenticated_login = str(login).strip() if login else None
-        self._authenticated_login_checked = True
         self._authenticated_login_forbidden = False
+        if self._authenticated_login:
+            self._authenticated_login_checked = True
         return self._authenticated_login
 
     async def list_repositories(self, max_pages: int = 50) -> list[Repository]:
         """Discover accessible GitHub repositories, applying `REPO_FILTER_REGEX`."""
         self.last_discovery_complete = False
+        self.last_discovery_warning = None
         discovery_complete = True
+        incomplete_reasons: list[str] = []
         filter_by_owner_login: str | None = None
 
         if not self.owner:
@@ -533,58 +562,82 @@ class GitHubProvider:
                     params = {"per_page": 100}
                     if self._authenticated_login_forbidden or (self.token and not auth_login):
                         discovery_complete = False
+                        incomplete_reasons.append(
+                            "fell back to public-only repository discovery because /user "
+                            "could not be verified"
+                        )
 
         repos: list[Repository] = []
         pages = 0
 
         while next_url and pages < max_pages:
             response = await self._request("GET", next_url, params=params)
-            payload = response.json()
+            try:
+                payload = response.json()
+            except ValueError as exc:
+                raise GitHubAPIError(
+                    f"Malformed JSON in GitHub repository discovery response: {exc}",
+                    status_code=response.status_code,
+                ) from exc
+            if not isinstance(payload, list):
+                raise GitHubAPIError(
+                    "Unexpected GitHub repository discovery response: expected JSON list, "
+                    f"got {type(payload).__name__}.",
+                    status_code=response.status_code,
+                )
             pages += 1
 
-            if isinstance(payload, list):
-                for item in payload:
-                    if not isinstance(item, dict):
-                        continue
-                    slug = str(item.get("name") or "").strip()
-                    owner_obj = item.get("owner") or {}
-                    owner_login = str(owner_obj.get("login") or self.owner or "").strip()
-                    full_name = str(item.get("full_name") or "").strip()
-                    if not full_name and owner_login and slug:
-                        full_name = f"{owner_login}/{slug}"
-                    if not slug or not owner_login:
-                        continue
+            for item in payload:
+                if not isinstance(item, dict):
+                    continue
+                slug = str(item.get("name") or "").strip()
+                owner_obj = item.get("owner") or {}
+                owner_login = str(owner_obj.get("login") or self.owner or "").strip()
+                full_name = str(item.get("full_name") or "").strip()
+                if not full_name and owner_login and slug:
+                    full_name = f"{owner_login}/{slug}"
+                if not slug or not owner_login:
+                    continue
 
-                    if filter_by_owner_login and owner_login.lower() != filter_by_owner_login:
-                        continue
+                if filter_by_owner_login and owner_login.lower() != filter_by_owner_login:
+                    continue
 
-                    if not (
-                        self._repo_filter.search(slug)
-                        or (full_name and self._repo_filter.search(full_name))
-                    ):
-                        continue
+                if not (
+                    self._repo_filter.search(slug)
+                    or (full_name and self._repo_filter.search(full_name))
+                ):
+                    continue
 
-                    html_url = str(item.get("html_url") or f"https://github.com/{full_name}")
-                    repos.append(
-                        Repository(
-                            provider=ProviderType.GITHUB,
-                            repo_key=make_repo_key(ProviderType.GITHUB, slug, full_name),
-                            owner=owner_login,
-                            slug=slug,
-                            uuid=str(item.get("node_id") or item.get("id") or ""),
-                            name=slug,
-                            full_name=full_name,
-                            mainbranch=str(item.get("default_branch") or "main"),
-                            web_url=html_url,
-                        )
+                html_url = str(item.get("html_url") or f"https://github.com/{full_name}")
+                repos.append(
+                    Repository(
+                        provider=ProviderType.GITHUB,
+                        repo_key=make_repo_key(ProviderType.GITHUB, slug, full_name),
+                        owner=owner_login,
+                        slug=slug,
+                        uuid=str(item.get("node_id") or item.get("id") or ""),
+                        name=slug,
+                        full_name=full_name,
+                        mainbranch=str(item.get("default_branch") or "main"),
+                        web_url=html_url,
                     )
+                )
 
             next_url = parse_link_next(response.headers.get("Link"))
             params = None
 
         if next_url is not None:
             discovery_complete = False
+            incomplete_reasons.append(f"pagination truncated at {max_pages} pages")
+
         self.last_discovery_complete = discovery_complete
+        self.last_discovery_warning = (
+            "Repository discovery incomplete ("
+            + "; ".join(incomplete_reasons)
+            + "); cached repositories were not pruned."
+            if incomplete_reasons
+            else None
+        )
         return repos
 
     async def _list_workflows(self, repo: Repository, max_pages: int = 10) -> list[dict[str, Any]]:

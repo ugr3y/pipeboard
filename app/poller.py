@@ -44,6 +44,10 @@ def _infer_provider_from_key(repo_key: str) -> ProviderType | None:
     return None
 
 
+class _ProviderRateLimitSkippedError(ProviderRateLimitError):
+    """Internal signal that discovery was skipped due to an already-active backoff window."""
+
+
 class PipelinePoller:
     """Coordinates multi-provider repository discovery and smart tiered pipeline polling."""
 
@@ -93,6 +97,7 @@ class PipelinePoller:
         self._rate_limits_restored: bool = False
         self._last_repo_errors: dict[str, str] = {}
         self._provider_errors: dict[ProviderType, str] = {}
+        self._provider_discovery_warnings: dict[ProviderType, str] = {}
 
     def _get_semaphore(self, provider: ProviderType | None) -> asyncio.Semaphore:
         if provider is None:
@@ -221,15 +226,21 @@ class PipelinePoller:
             if ptype in self._rate_limit_until:
                 await self._clear_rate_limit(ptype)
             try:
-                _, _, refresh_errors = await self._sync_provider(ptype)
-                if refresh_errors:
-                    self._provider_errors[ptype] = "; ".join(refresh_errors)
+                _, _, refresh_errors, discovery_warning = await self._sync_provider(ptype)
+                combined_warnings = [
+                    *([discovery_warning] if discovery_warning else []),
+                    *refresh_errors,
+                ]
+                if combined_warnings:
+                    self._provider_errors[ptype] = "; ".join(combined_warnings)
                 else:
                     self._provider_errors.pop(ptype, None)
                 await self.db.set_state("last_full_sync", utc_now_iso())
                 await self._persist_sync_error()
             except asyncio.CancelledError:
                 raise
+            except _ProviderRateLimitSkippedError:
+                pass
             except ProviderRateLimitError as exc:
                 await self.record_rate_limit(exc.retry_after or 60.0, provider=ptype)
                 self._provider_errors[ptype] = str(exc)
@@ -269,23 +280,51 @@ class PipelinePoller:
         provider: ProviderType | None = None,
     ) -> list[Repository]:
         """Fetch repositories for one or all providers and prune missing entries per provider."""
+        await self._ensure_rate_limits_restored()
         if provider is not None:
             prov = self.providers.get(provider)
             if prov is None:
                 return []
             async with self._get_discovery_lock(provider):
-                repos = await prov.list_repositories()
+                now = datetime.now(UTC)
+                if self._is_rate_limited(provider, now):
+                    until = self._rate_limit_until[provider]
+                    remaining = max(1.0, (until - now).total_seconds())
+                    raise _ProviderRateLimitSkippedError(
+                        f"Discovery skipped: {provider.value} is currently rate-limited.",
+                        status_code=429,
+                        retry_after=remaining,
+                        provider=provider,
+                    )
+                if provider in self._rate_limit_until:
+                    await self._clear_rate_limit(provider)
+
+                try:
+                    repos = await prov.list_repositories()
+                except ProviderRateLimitError as exc:
+                    # Record backoff before releasing the discovery lock so queued callers
+                    # rechecking the backoff window immediately skip upstream requests.
+                    await self.record_rate_limit(exc.retry_after or 60.0, provider=provider)
+                    raise
+
                 await self.db.upsert_repositories(repos)
                 if getattr(prov, "last_discovery_complete", True):
+                    self._provider_discovery_warnings.pop(provider, None)
                     await self.db.prune_missing_repositories(
                         {r.repo_key for r in repos},
                         provider=provider,
                     )
                 else:
+                    warning = (
+                        getattr(prov, "last_discovery_warning", None)
+                        or "Repository discovery was incomplete; cached repositories were not "
+                        "pruned."
+                    )
+                    self._provider_discovery_warnings[provider] = warning
                     logger.warning(
-                        "Skipping repository pruning for %s because discovery result may be "
-                        "incomplete.",
+                        "Skipping repository pruning for %s: %s",
                         provider.value,
+                        warning,
                     )
                 self._last_discovery[provider] = datetime.now(UTC)
                 return await self.db.list_repositories(provider=provider)
@@ -349,6 +388,8 @@ class PipelinePoller:
                                     continue
                                 try:
                                     await self.discover_repositories(provider=ptype)
+                                except _ProviderRateLimitSkippedError:
+                                    continue
                                 except ProviderAPIError as exc:
                                     logger.warning(
                                         "Discovery error for %s while locating %s: %s",
@@ -356,6 +397,8 @@ class PipelinePoller:
                                         repo_key,
                                         exc,
                                     )
+                    except _ProviderRateLimitSkippedError:
+                        return False
                     except ProviderRateLimitError as exc:
                         await self.record_rate_limit(
                             exc.retry_after or 60.0,
@@ -478,9 +521,10 @@ class PipelinePoller:
         provider_type: ProviderType,
         *,
         force_probe: bool = False,
-    ) -> tuple[int, int, list[str]]:
+    ) -> tuple[int, int, list[str], str | None]:
         """Discover and refresh eligible repositories for a single provider."""
         repos = await self.discover_repositories(provider=provider_type)
+        discovery_warning = self._provider_discovery_warnings.get(provider_type)
         now = datetime.now(UTC)
         targets = [
             repo.repo_key
@@ -495,7 +539,7 @@ class PipelinePoller:
         )
         if not self._is_rate_limited(provider_type, datetime.now(UTC)):
             await self._clear_rate_limit(provider_type)
-        return len(repos), refreshed, refresh_errors
+        return len(repos), refreshed, refresh_errors, discovery_warning
 
     async def sync_all(self, *, force_probe: bool = False) -> dict[str, Any]:
         """Run a full multi-provider discovery and refresh eligible repositories."""
@@ -511,6 +555,7 @@ class PipelinePoller:
                 total_refreshed = 0
                 discovery_errors: list[tuple[ProviderType, ProviderAPIError]] = []
                 refresh_error_providers: list[tuple[ProviderType, list[str]]] = []
+                incomplete_providers: list[tuple[ProviderType, str]] = []
                 skipped_providers: list[ProviderType] = []
                 clean_providers = 0
 
@@ -522,27 +567,51 @@ class PipelinePoller:
                     int,
                     ProviderAPIError | None,
                     list[str],
+                    str | None,
                     bool,
                 ]:
                     now = datetime.now(UTC)
                     if self._is_rate_limited(ptype, now):
-                        return ptype, 0, 0, None, [], True
+                        return ptype, 0, 0, None, [], None, True
                     if ptype in self._rate_limit_until:
                         await self._clear_rate_limit(ptype)
                     try:
-                        discovered, refreshed, refresh_errors = await self._sync_provider(
+                        (
+                            discovered,
+                            refreshed,
+                            refresh_errors,
+                            discovery_warning,
+                        ) = await self._sync_provider(
                             ptype,
                             force_probe=force_probe,
                         )
-                        return ptype, discovered, refreshed, None, refresh_errors, False
+                        return (
+                            ptype,
+                            discovered,
+                            refreshed,
+                            None,
+                            refresh_errors,
+                            discovery_warning,
+                            False,
+                        )
+                    except _ProviderRateLimitSkippedError:
+                        return ptype, 0, 0, None, [], None, True
                     except ProviderRateLimitError as exc:
                         await self.record_rate_limit(exc.retry_after or 60.0, provider=ptype)
-                        return ptype, 0, 0, exc, [], False
+                        return ptype, 0, 0, exc, [], None, False
                     except ProviderAPIError as exc:
-                        return ptype, 0, 0, exc, [], False
+                        return ptype, 0, 0, exc, [], None, False
 
                 outcomes = await asyncio.gather(*(_run_one(ptype) for ptype in self.providers))
-                for ptype, discovered, refreshed, err, refresh_errors, skipped in outcomes:
+                for (
+                    ptype,
+                    discovered,
+                    refreshed,
+                    err,
+                    refresh_errors,
+                    discovery_warning,
+                    skipped,
+                ) in outcomes:
                     if skipped:
                         skipped_providers.append(ptype)
                         continue
@@ -553,9 +622,16 @@ class PipelinePoller:
 
                     total_discovered += discovered
                     total_refreshed += refreshed
+                    combined_issues: list[str] = []
+                    if discovery_warning:
+                        incomplete_providers.append((ptype, discovery_warning))
+                        combined_issues.append(discovery_warning)
                     if refresh_errors:
                         refresh_error_providers.append((ptype, refresh_errors))
-                        self._provider_errors[ptype] = "; ".join(refresh_errors)
+                        combined_issues.extend(refresh_errors)
+
+                    if combined_issues:
+                        self._provider_errors[ptype] = "; ".join(combined_issues)
                     else:
                         clean_providers += 1
                         self._provider_errors.pop(ptype, None)
@@ -611,6 +687,11 @@ class PipelinePoller:
                 }
                 if skipped_providers:
                     summary["skipped_providers"] = [pt.value for pt in skipped_providers]
+                if incomplete_providers:
+                    summary["incomplete_providers"] = [pt.value for pt, _ in incomplete_providers]
+                    summary["warnings"] = [
+                        f"{pt.value}: {msg}" for pt, msg in incomplete_providers
+                    ]
                 return summary
             finally:
                 await self.db.set_state("is_syncing", "false")
@@ -628,12 +709,18 @@ class PipelinePoller:
             or (now - last_disc).total_seconds() >= self.settings.poll_interval_idle
         ):
             try:
-                _, _, refresh_errors = await self._sync_provider(ptype)
-                if refresh_errors:
-                    self._provider_errors[ptype] = "; ".join(refresh_errors)
+                _, _, refresh_errors, discovery_warning = await self._sync_provider(ptype)
+                combined_issues = [
+                    *([discovery_warning] if discovery_warning else []),
+                    *refresh_errors,
+                ]
+                if combined_issues:
+                    self._provider_errors[ptype] = "; ".join(combined_issues)
                 else:
                     self._provider_errors.pop(ptype, None)
                 return True
+            except _ProviderRateLimitSkippedError:
+                return False
             except ProviderRateLimitError as exc:
                 await self.record_rate_limit(exc.retry_after or 60.0, provider=ptype)
                 self._provider_errors[ptype] = str(exc)

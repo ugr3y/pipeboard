@@ -132,17 +132,18 @@ async def sync_now(request: Request) -> Response:
         db: Database = request.app.state.db
         sync_warning = await db.get_state("last_sync_error")
         skipped_providers: list[str] = result.get("skipped_providers") or []
+        incomplete_providers: list[str] = result.get("incomplete_providers") or []
+        notes: list[str] = []
         if skipped_providers:
-            skipped_label = ", ".join(skipped_providers)
-            suffix = (
-                f"skipped rate-limited: {skipped_label}; with warnings"
-                if sync_warning
-                else f"skipped rate-limited: {skipped_label}"
+            notes.append(f"skipped rate-limited: {', '.join(skipped_providers)}")
+        if incomplete_providers:
+            notes.append(f"incomplete discovery: {', '.join(incomplete_providers)}")
+        if sync_warning and not incomplete_providers:
+            notes.append("with warnings")
+        if notes:
+            toast_message = (
+                f"Synced {result['refreshed']} pipeline repositories ({'; '.join(notes)})."
             )
-            toast_message = f"Synced {result['refreshed']} pipeline repositories ({suffix})."
-            toast_type = "error"
-        elif sync_warning:
-            toast_message = f"Synced {result['refreshed']} pipeline repositories (with warnings)."
             toast_type = "error"
         else:
             toast_message = f"Synced {result['refreshed']} pipeline repositories."

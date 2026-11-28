@@ -32,9 +32,15 @@ async def dashboard(
     db: Database = request.app.state.db
 
     items, summary, branches = await asyncio.gather(
-        db.get_dashboard_items(search=q, status=status, branch=branch, provider=provider),
-        db.get_dashboard_summary(),
-        db.get_distinct_branches(provider=provider),
+        db.get_dashboard_items(
+            search=q,
+            status=status,
+            branch=branch,
+            provider=provider,
+            settings=settings,
+        ),
+        db.get_dashboard_summary(settings=settings),
+        db.get_distinct_branches(provider=provider, settings=settings),
     )
 
     return templates.TemplateResponse(
@@ -69,8 +75,14 @@ async def pipelines_partial(
     db: Database = request.app.state.db
 
     items, summary = await asyncio.gather(
-        db.get_dashboard_items(search=q, status=status, branch=branch, provider=provider),
-        db.get_dashboard_summary(),
+        db.get_dashboard_items(
+            search=q,
+            status=status,
+            branch=branch,
+            provider=provider,
+            settings=settings,
+        ),
+        db.get_dashboard_summary(settings=settings),
     )
 
     return templates.TemplateResponse(
