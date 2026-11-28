@@ -478,14 +478,28 @@ class GitHubProvider:
     async def _get_authenticated_login(self) -> str | None:
         if self._authenticated_login_checked:
             return self._authenticated_login
-        self._authenticated_login_checked = True
+        if not self.token:
+            self._authenticated_login = None
+            self._authenticated_login_checked = True
+            return None
+
         try:
             response = await self._request("GET", "/user")
-            payload = response.json()
-            login = payload.get("login")
-            self._authenticated_login = str(login).strip() if login else None
-        except GitHubAPIError:
-            self._authenticated_login = None
+        except GitHubAPIError as exc:
+            # A non-rate-limit 403 (e.g. an integration token lacking /user access) means
+            # /user/repos is unavailable; fall back to /users/{owner}/repos.
+            if exc.status_code == 403 and not isinstance(exc, ProviderRateLimitError):
+                self._authenticated_login = None
+                self._authenticated_login_checked = True
+                return None
+            # Propagate rate limits, 401s, 5xx, and network errors without caching failure so
+            # discovery aborts rather than pruning private repositories from a partial list.
+            raise
+
+        payload = response.json()
+        login = payload.get("login") if isinstance(payload, dict) else None
+        self._authenticated_login = str(login).strip() if login else None
+        self._authenticated_login_checked = True
         return self._authenticated_login
 
     async def list_repositories(self, max_pages: int = 50) -> list[Repository]:

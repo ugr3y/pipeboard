@@ -6,6 +6,7 @@ import base64
 import hashlib
 import hmac
 import secrets
+from urllib.parse import urlparse
 
 from fastapi import HTTPException, Request, status
 
@@ -54,6 +55,97 @@ async def require_writable(request: Request) -> None:
             status_code=status.HTTP_403_FORBIDDEN,
             detail="PipeBoard is running in read-only mode; triggering pipelines is disabled.",
         )
+
+
+def _normalize_origin_parts(scheme: str, netloc: str) -> tuple[str, str]:
+    norm_scheme = scheme.strip().lower()
+    norm_netloc = netloc.strip().lower()
+    if norm_scheme == "http" and norm_netloc.endswith(":80"):
+        norm_netloc = norm_netloc[:-3]
+    elif norm_scheme == "https" and norm_netloc.endswith(":443"):
+        norm_netloc = norm_netloc[:-4]
+    return norm_scheme, norm_netloc
+
+
+def _expected_request_origin(request: Request) -> tuple[str, str, bool]:
+    """Return `(scheme, host, has_forwarded_proto)` for the incoming request."""
+    forwarded_host = request.headers.get("X-Forwarded-Host")
+    host = (
+        forwarded_host.split(",")[0].strip()
+        if forwarded_host
+        else (request.headers.get("Host") or request.url.netloc).strip()
+    )
+    forwarded_proto = request.headers.get("X-Forwarded-Proto")
+    if forwarded_proto:
+        scheme = forwarded_proto.split(",")[0].strip()
+        has_forwarded_proto = True
+    else:
+        scheme = request.url.scheme
+        has_forwarded_proto = False
+    norm_scheme, norm_host = _normalize_origin_parts(scheme, host)
+    return norm_scheme, norm_host, has_forwarded_proto
+
+
+async def require_same_origin(request: Request) -> None:
+    """Reject cross-origin browser requests on state-changing routes (stateless CSRF guard).
+
+    Uses Fetch Metadata (`Sec-Fetch-Site`) and `Origin`/`Referer` validation so cross-site
+    browser form submissions and fetch calls are blocked while non-browser API/CLI clients
+    (which omit browser origin headers) continue to work.
+    """
+    sec_fetch_site = (request.headers.get("Sec-Fetch-Site") or "").strip().lower()
+    if sec_fetch_site and sec_fetch_site not in {"same-origin", "none"}:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Cross-origin request rejected.",
+        )
+
+    expected_scheme, expected_host, has_forwarded_proto = _expected_request_origin(request)
+
+    origin = (request.headers.get("Origin") or "").strip()
+    if origin:
+        if origin.lower() == "null":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Cross-origin request rejected.",
+            )
+        parsed = urlparse(origin)
+        if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Cross-origin request rejected.",
+            )
+        origin_scheme, origin_host = _normalize_origin_parts(parsed.scheme, parsed.netloc)
+        # Behind a TLS-terminating reverse proxy that omits X-Forwarded-Proto, trust
+        # browser-verified `Sec-Fetch-Site: same-origin` as long as the host matches.
+        if sec_fetch_site == "same-origin" and not has_forwarded_proto:
+            if origin_host != expected_host:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Cross-origin request rejected.",
+                )
+        elif (origin_scheme, origin_host) != (expected_scheme, expected_host):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Cross-origin request rejected.",
+            )
+        return
+
+    if not sec_fetch_site:
+        referer = (request.headers.get("Referer") or "").strip()
+        if referer:
+            parsed = urlparse(referer)
+            if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Cross-origin request rejected.",
+                )
+            ref_scheme, ref_host = _normalize_origin_parts(parsed.scheme, parsed.netloc)
+            if (ref_scheme, ref_host) != (expected_scheme, expected_host):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Cross-origin request rejected.",
+                )
 
 
 def verify_webhook_signature(raw_body: bytes, signature_header: str | None, secret: str) -> bool:

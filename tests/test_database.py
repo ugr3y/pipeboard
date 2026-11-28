@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import pytest
 
-from app.database import Database
-from app.models import PipelineRun, PipelineStatus, Repository
+from app.database import AmbiguousRepositoryError, Database
+from app.models import PipelineRun, PipelineStatus, ProviderType, Repository
 
 
 @pytest.mark.asyncio
@@ -267,3 +267,94 @@ async def test_legacy_sqlite_schema_migrates_in_place(tmp_path):
         assert runs[0].build_number == 7
     finally:
         await migrated.close()
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_bare_slug_rejected_while_unambiguous_and_scoped_keys_work(db: Database):
+    repos = [
+        Repository(
+            provider=ProviderType.BITBUCKET,
+            slug="shared",
+            name="BB Shared",
+            full_name="acme/shared",
+            has_pipelines=True,
+        ),
+        Repository(
+            provider=ProviderType.GITHUB,
+            owner="octo-org",
+            slug="shared",
+            name="GH Shared",
+            full_name="octo-org/shared",
+            has_pipelines=True,
+        ),
+        Repository(
+            provider=ProviderType.GITHUB,
+            owner="org-a",
+            slug="dup-app",
+            name="Org A App",
+            full_name="org-a/dup-app",
+            has_pipelines=True,
+        ),
+        Repository(
+            provider=ProviderType.GITHUB,
+            owner="org-b",
+            slug="dup-app",
+            name="Org B App",
+            full_name="org-b/dup-app",
+            has_pipelines=True,
+        ),
+        Repository(
+            provider=ProviderType.BITBUCKET,
+            slug="solo-bb",
+            name="Solo BB",
+            full_name="acme/solo-bb",
+            has_pipelines=True,
+        ),
+    ]
+    await db.upsert_repositories(repos)
+    await db.upsert_pipelines(
+        [
+            PipelineRun(
+                uuid="{bb-1}",
+                provider=ProviderType.BITBUCKET,
+                repo_key="bitbucket:shared",
+                repo_slug="shared",
+                build_number=1,
+                status=PipelineStatus.SUCCESSFUL,
+            ),
+            PipelineRun(
+                uuid="gh:2001",
+                provider=ProviderType.GITHUB,
+                repo_key="github:octo-org/shared",
+                repo_slug="shared",
+                build_number=2,
+                status=PipelineStatus.FAILED,
+            ),
+        ]
+    )
+
+    # Cross-provider slug collision raises AmbiguousRepositoryError
+    with pytest.raises(AmbiguousRepositoryError):
+        await db.get_repository("shared")
+    with pytest.raises(AmbiguousRepositoryError):
+        await db.get_recent_pipelines("shared")
+    with pytest.raises(AmbiguousRepositoryError):
+        await db.get_pipeline("shared", "{bb-1}")
+
+    # Multi-owner GitHub slug collision raises even with provider filter
+    with pytest.raises(AmbiguousRepositoryError):
+        await db.get_repository("dup-app")
+    with pytest.raises(AmbiguousRepositoryError):
+        await db.get_repository("dup-app", provider=ProviderType.GITHUB)
+
+    # Explicit repo_key and unique full_name resolve cleanly
+    bb = await db.get_repository("bitbucket:shared")
+    gh = await db.get_repository("github:octo-org/shared")
+    org_a = await db.get_repository("org-a/dup-app")
+    assert bb is not None and bb.repo_key == "bitbucket:shared"
+    assert gh is not None and gh.repo_key == "github:octo-org/shared"
+    assert org_a is not None and org_a.repo_key == "github:org-a/dup-app"
+
+    # Unambiguous legacy Bitbucket bare slug still resolves cleanly
+    solo = await db.get_repository("solo-bb")
+    assert solo is not None and solo.repo_key == "bitbucket:solo-bb"

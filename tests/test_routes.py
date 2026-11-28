@@ -287,6 +287,7 @@ async def test_trigger_template_escapes_custom_variable_json():
     )
 
     async with app.router.lifespan_context(app):
+        app.state.poller.async_refresh_delay = 0.0
         await app.state.db.upsert_repositories(
             [Repository(slug="api-service", name="API Service", has_pipelines=True)]
         )
@@ -327,6 +328,7 @@ async def test_read_only_mode_blocks_triggers():
     )
 
     async with app.router.lifespan_context(app):
+        app.state.poller.async_refresh_delay = 0.0
         await app.state.db.upsert_repositories(
             [Repository(slug="api-service", name="API Service", has_pipelines=True)]
         )
@@ -383,6 +385,7 @@ async def test_trigger_api_and_webhook_hmac():
     )
 
     async with app.router.lifespan_context(app):
+        app.state.poller.async_refresh_delay = 0.0
         await app.state.db.upsert_repositories(
             [Repository(slug="api-service", name="API Service", has_pipelines=True)]
         )
@@ -690,3 +693,236 @@ async def test_github_webhook_ping_signature_filtering_and_refresh():
             runs = await app.state.db.get_recent_pipelines("github:octo-org/svc-api")
             assert len(runs) == 1
             assert runs[0].uuid == "gh:9001"
+
+
+@pytest.mark.asyncio
+async def test_csrf_blocks_cross_origin_and_allows_same_origin_api_and_webhooks():
+    secret = "whsec_csrf_test"
+    settings = make_settings(dashboard_password="admin-pass", webhook_secret=secret)
+    app = create_app(
+        settings=settings,
+        start_poller=False,
+        bitbucket_transport=_mock_bitbucket_transport(),
+    )
+
+    async with app.router.lifespan_context(app):
+        app.state.poller.async_refresh_delay = 0.0
+        await app.state.db.upsert_repositories(
+            [Repository(slug="api-service", name="API Service", has_pipelines=True)]
+        )
+        await app.state.db.upsert_pipelines(
+            [
+                PipelineRun(
+                    uuid="{p-1}",
+                    repo_slug="api-service",
+                    build_number=54,
+                    status=PipelineStatus.SUCCESSFUL,
+                    ref_type="branch",
+                    ref_name="main",
+                )
+            ]
+        )
+        creds = base64.b64encode(b"admin:admin-pass").decode("ascii")
+        auth = {"Authorization": f"Basic {creds}"}
+        transport = httpx.ASGITransport(app=app)
+
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # Cross-site form POST with cached Basic credentials must be rejected
+            for endpoint, payload in [
+                ("/api/repos/api-service/trigger", {"branch": "main"}),
+                ("/api/repos/api-service/rerun", {}),
+                ("/api/sync", {}),
+            ]:
+                resp = await client.post(
+                    endpoint,
+                    headers={
+                        **auth,
+                        "Origin": "https://evil.example",
+                        "Sec-Fetch-Site": "cross-site",
+                    },
+                    data=payload,
+                )
+                assert resp.status_code == 403
+
+            # Origin: null (sandboxed iframe) and cross-origin Referer fallback are rejected
+            null_origin = await client.post(
+                "/api/repos/api-service/trigger",
+                headers={**auth, "Origin": "null"},
+                data={"branch": "main"},
+            )
+            assert null_origin.status_code == 403
+
+            bad_referer = await client.post(
+                "/api/repos/api-service/rerun",
+                headers={**auth, "Referer": "https://evil.example/page"},
+            )
+            assert bad_referer.status_code == 403
+
+            # Same-origin HTMX browser form POST is permitted
+            same_origin = await client.post(
+                "/api/repos/api-service/trigger",
+                headers={
+                    **auth,
+                    "Origin": "http://test",
+                    "Sec-Fetch-Site": "same-origin",
+                    "HX-Request": "true",
+                },
+                data={"branch": "main"},
+            )
+            assert same_origin.status_code == 204
+
+            # TLS-terminating reverse proxy omitting X-Forwarded-Proto with same-origin fetch
+            proxied_same_origin = await client.post(
+                "/api/repos/api-service/trigger",
+                headers={
+                    **auth,
+                    "Origin": "https://test",
+                    "Sec-Fetch-Site": "same-origin",
+                    "HX-Request": "true",
+                },
+                data={"branch": "main"},
+            )
+            assert proxied_same_origin.status_code == 204
+
+            # Non-browser CLI/API client (no Origin/Sec-Fetch-Site/Referer) is permitted
+            api_client = await client.post(
+                "/api/repos/api-service/trigger",
+                headers=auth,
+                json={"branch": "main"},
+            )
+            assert api_client.status_code == 201
+
+            # Webhooks are unaffected by CSRF checks
+            wh_body = b'{"repository":{"slug":"api-service"}}'
+            sig = hmac.new(secret.encode(), wh_body, hashlib.sha256).hexdigest()
+            wh_resp = await client.post(
+                "/api/webhooks/bitbucket",
+                content=wh_body,
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Hub-Signature-256": f"sha256={sig}",
+                    "Origin": "https://bitbucket.org",
+                },
+            )
+            assert wh_resp.status_code == 202
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_bare_slug_rejected_on_action_routes():
+    recorded: dict[str, list[dict[str, object]]] = {}
+    settings = make_settings(
+        github_token="ghp_hybrid",
+        github_owner="octo-org",
+        github_owner_type="org",
+    )
+    app = create_app(
+        settings=settings,
+        start_poller=False,
+        bitbucket_transport=_mock_bitbucket_transport(),
+        github_transport=_mock_github_transport(recorded),
+    )
+
+    async with app.router.lifespan_context(app):
+        app.state.poller.async_refresh_delay = 0.0
+        await app.state.db.upsert_repositories(
+            [
+                Repository(
+                    provider=ProviderType.BITBUCKET,
+                    slug="svc-api",
+                    name="BB Service",
+                    full_name="acme/svc-api",
+                    has_pipelines=True,
+                ),
+                Repository(
+                    provider=ProviderType.GITHUB,
+                    owner="octo-org",
+                    slug="svc-api",
+                    name="GH Service",
+                    full_name="octo-org/svc-api",
+                    has_pipelines=True,
+                ),
+            ]
+        )
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            ambiguous_trigger = await client.post(
+                "/api/repos/svc-api/trigger",
+                json={"branch": "main", "custom_pipeline": "101"},
+            )
+            assert ambiguous_trigger.status_code == 409
+            assert recorded == {}
+
+            ambiguous_rerun = await client.post("/api/repos/svc-api/rerun")
+            assert ambiguous_rerun.status_code == 409
+
+            # Explicit provider-scoped key succeeds on the intended provider
+            explicit_gh = await client.post(
+                "/api/repos/github%3Aocto-org%2Fsvc-api/trigger",
+                json={"branch": "main", "custom_pipeline": "101"},
+            )
+            assert explicit_gh.status_code == 202
+            assert len(recorded["dispatches"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_direct_actions_enforce_github_owner_and_repo_filter():
+    upstream_calls: list[str] = []
+
+    def gh_handler(request: httpx.Request) -> httpx.Response:
+        upstream_calls.append(request.url.path)
+        if request.method == "POST" and request.url.path.endswith("/dispatches"):
+            return httpx.Response(204)
+        if request.url.path == "/orgs/octo-org/repos":
+            return httpx.Response(200, json=[])
+        return httpx.Response(404)
+
+    settings = make_settings(
+        github_token="ghp_scoped",
+        github_owner="octo-org",
+        github_owner_type="org",
+        repo_filter_regex=r"^svc-",
+    )
+    app = create_app(
+        settings=settings,
+        start_poller=False,
+        bitbucket_transport=_mock_bitbucket_transport(),
+        github_transport=httpx.MockTransport(gh_handler),
+    )
+
+    async with app.router.lifespan_context(app):
+        app.state.poller.async_refresh_delay = 0.0
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # Different GitHub owner is blocked without touching GitHub API
+            other_owner = await client.post(
+                "/api/repos/github%3Aother-org%2Fsvc-api/trigger",
+                json={"branch": "main", "custom_pipeline": "101"},
+            )
+            assert other_owner.status_code == 403
+
+            other_owner_steps = await client.get(
+                "/api/repos/other-org%2Fsvc-api/pipelines/gh%3A1/steps"
+            )
+            assert other_owner_steps.status_code == 403
+
+            # Repository failing REPO_FILTER_REGEX is blocked for both GitHub and Bitbucket
+            gh_filtered = await client.post(
+                "/api/repos/github%3Aocto-org%2Fprivate-notes/trigger",
+                json={"branch": "main", "custom_pipeline": "101"},
+            )
+            assert gh_filtered.status_code == 403
+
+            bb_filtered = await client.post(
+                "/api/repos/bitbucket%3Aprivate-notes/trigger",
+                json={"branch": "main"},
+            )
+            assert bb_filtered.status_code == 403
+            assert upstream_calls == []
+
+            # In-scope uncached repository is still allowed before discovery completes
+            in_scope = await client.post(
+                "/api/repos/github%3Aocto-org%2Fsvc-new/trigger",
+                json={"branch": "main", "custom_pipeline": "101"},
+            )
+            assert in_scope.status_code == 202
+            assert "/repos/octo-org/svc-new/actions/workflows/101/dispatches" in upstream_calls

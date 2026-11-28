@@ -579,3 +579,62 @@ async def test_rate_limit_429_retry_and_403_exhaustion():
             await prov.list_branches(repo)
         assert not isinstance(exc_info.value, ProviderRateLimitError)
         assert exc_info.value.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_authenticated_login_transient_failure_propagates_and_retries():
+    fail_mode = "rate_limit"
+    public_repos_called = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal public_repos_called
+        path = request.url.path
+        if path == "/users/alice":
+            return httpx.Response(200, json={"login": "alice", "type": "User"})
+        if path == "/user":
+            if fail_mode == "rate_limit":
+                return httpx.Response(429, headers={"Retry-After": "0"})
+            if fail_mode == "server_error":
+                return httpx.Response(500, json={"message": "Internal error"})
+            return httpx.Response(200, json={"login": "alice"})
+        if path == "/users/alice/repos":
+            public_repos_called += 1
+            return httpx.Response(200, json=[])
+        if path == "/user/repos":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": 99,
+                        "name": "private-app",
+                        "full_name": "alice/private-app",
+                        "owner": {"login": "alice"},
+                        "default_branch": "main",
+                        "html_url": "https://github.com/alice/private-app",
+                    }
+                ],
+            )
+        return httpx.Response(404)
+
+    async with GitHubProvider(
+        token="ghp_test",
+        owner="alice",
+        owner_type="auto",
+        transport=httpx.MockTransport(handler),
+        max_retries=0,
+        base_backoff=0.0,
+    ) as prov:
+        with pytest.raises(ProviderRateLimitError):
+            await prov.list_repositories()
+        assert public_repos_called == 0
+
+        fail_mode = "server_error"
+        with pytest.raises(GitHubAPIError):
+            await prov.list_repositories()
+        assert public_repos_called == 0
+
+        # Once /user recovers, login lookup succeeds and private repos are returned
+        fail_mode = "ok"
+        repos = await prov.list_repositories()
+        assert [r.repo_key for r in repos] == ["github:alice/private-app"]
+        assert public_repos_called == 0

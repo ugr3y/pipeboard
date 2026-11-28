@@ -91,11 +91,36 @@ def utc_now_iso() -> str:
     return datetime.now(UTC).isoformat()
 
 
+def _parse_iso_datetime(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return dt
+    except ValueError:
+        return None
+
+
 def _parse_provider(value: str | None) -> ProviderType:
     try:
         return ProviderType((value or ProviderType.BITBUCKET.value).lower())
     except ValueError:
         return ProviderType.BITBUCKET
+
+
+class AmbiguousRepositoryError(ValueError):
+    """Raised when a bare slug or full_name matches more than one cached repository."""
+
+    def __init__(self, identifier: str, candidates: list[str]) -> None:
+        self.identifier = identifier
+        self.candidates = candidates
+        candidate_list = ", ".join(candidates)
+        super().__init__(
+            f"Ambiguous repository identifier '{identifier}' matches multiple repositories "
+            f"({candidate_list}). Specify an explicit provider-scoped repo_key."
+        )
 
 
 class Database:
@@ -326,7 +351,7 @@ class Database:
         )
 
     async def _resolve_repo_key(self, identifier: str) -> str | None:
-        """Resolve a repo_key, full_name, or legacy bare slug to a stored repo_key."""
+        """Resolve a repo_key, or unambiguous full_name / legacy bare slug, to a stored repo_key."""
         async with self.conn.execute(
             "SELECT repo_key FROM repositories WHERE repo_key = ?",
             (identifier,),
@@ -335,17 +360,25 @@ class Database:
         if row:
             return str(row["repo_key"])
 
-        async with self.conn.execute(
-            """
-            SELECT repo_key FROM repositories
-            WHERE slug = ? OR full_name = ?
-            ORDER BY CASE WHEN provider = 'bitbucket' THEN 0 ELSE 1 END
-            LIMIT 1
-            """,
-            (identifier, identifier),
-        ) as cursor:
-            row = await cursor.fetchone()
-        return str(row["repo_key"]) if row else None
+        for column in ("full_name", "slug"):
+            async with self.conn.execute(
+                f"""
+                SELECT repo_key FROM repositories
+                WHERE {column} = ?
+                ORDER BY repo_key ASC
+                LIMIT 2
+                """,
+                (identifier,),
+            ) as cursor:
+                rows = await cursor.fetchall()
+            if len(rows) == 1:
+                return str(rows[0]["repo_key"])
+            if len(rows) > 1:
+                raise AmbiguousRepositoryError(
+                    identifier,
+                    [str(r["repo_key"]) for r in rows],
+                )
+        return None
 
     async def upsert_repositories(self, repos: list[Repository]) -> None:
         """Insert or update repository metadata while preserving pipeline probe state."""
@@ -445,18 +478,35 @@ class Database:
         *,
         provider: ProviderType | None = None,
     ) -> Repository | None:
-        """Fetch a single repository by repo_key, full_name, or legacy slug."""
+        """Fetch a single repository by repo_key, or unambiguous full_name / legacy slug."""
         if provider is not None:
             async with self.conn.execute(
-                """
-                SELECT * FROM repositories
-                WHERE provider = ? AND (repo_key = ? OR slug = ? OR full_name = ?)
-                LIMIT 1
-                """,
-                (provider.value, identifier, identifier, identifier),
+                "SELECT * FROM repositories WHERE provider = ? AND repo_key = ?",
+                (provider.value, identifier),
             ) as cursor:
                 row = await cursor.fetchone()
-            return self._row_to_repo(row) if row else None
+            if row:
+                return self._row_to_repo(row)
+
+            for column in ("full_name", "slug"):
+                async with self.conn.execute(
+                    f"""
+                    SELECT * FROM repositories
+                    WHERE provider = ? AND {column} = ?
+                    ORDER BY repo_key ASC
+                    LIMIT 2
+                    """,
+                    (provider.value, identifier),
+                ) as cursor:
+                    rows = await cursor.fetchall()
+                if len(rows) == 1:
+                    return self._row_to_repo(rows[0])
+                if len(rows) > 1:
+                    raise AmbiguousRepositoryError(
+                        identifier,
+                        [str(r["repo_key"]) for r in rows],
+                    )
+            return None
 
         async with self.conn.execute(
             "SELECT * FROM repositories WHERE repo_key = ?",
@@ -466,17 +516,20 @@ class Database:
         if row:
             return self._row_to_repo(row)
 
-        async with self.conn.execute(
-            """
-            SELECT * FROM repositories
-            WHERE slug = ? OR full_name = ?
-            ORDER BY CASE WHEN provider = 'bitbucket' THEN 0 ELSE 1 END
-            LIMIT 1
-            """,
-            (identifier, identifier),
-        ) as cursor:
-            row = await cursor.fetchone()
-        return self._row_to_repo(row) if row else None
+        for column in ("full_name", "slug"):
+            async with self.conn.execute(
+                f"SELECT * FROM repositories WHERE {column} = ? ORDER BY repo_key ASC LIMIT 2",
+                (identifier,),
+            ) as cursor:
+                rows = await cursor.fetchall()
+            if len(rows) == 1:
+                return self._row_to_repo(rows[0])
+            if len(rows) > 1:
+                raise AmbiguousRepositoryError(
+                    identifier,
+                    [str(r["repo_key"]) for r in rows],
+                )
+        return None
 
     async def list_repositories(
         self,
@@ -617,19 +670,13 @@ class Database:
             await self.conn.commit()
 
     async def get_pipeline(self, identifier: str, pipeline_uuid: str) -> PipelineRun | None:
-        """Fetch a single cached pipeline by repository key/slug and UUID."""
+        """Fetch a single cached pipeline by repository key/unambiguous slug and UUID."""
         resolved_key = await self._resolve_repo_key(identifier)
-        if resolved_key is not None:
-            async with self.conn.execute(
-                "SELECT * FROM pipelines WHERE repo_key = ? AND uuid = ?",
-                (resolved_key, pipeline_uuid),
-            ) as cursor:
-                row = await cursor.fetchone()
-            return self._row_to_pipeline(row) if row else None
-
+        if resolved_key is None:
+            return None
         async with self.conn.execute(
-            "SELECT * FROM pipelines WHERE repo_slug = ? AND uuid = ?",
-            (identifier, pipeline_uuid),
+            "SELECT * FROM pipelines WHERE repo_key = ? AND uuid = ?",
+            (resolved_key, pipeline_uuid),
         ) as cursor:
             row = await cursor.fetchone()
         return self._row_to_pipeline(row) if row else None
@@ -637,23 +684,15 @@ class Database:
     async def get_recent_pipelines(self, identifier: str, limit: int = 5) -> list[PipelineRun]:
         """Return the most recent cached pipeline runs for a repository."""
         resolved_key = await self._resolve_repo_key(identifier)
-        if resolved_key is not None:
-            query = """
-                SELECT * FROM pipelines
-                WHERE repo_key = ?
-                ORDER BY COALESCE(created_on, '') DESC, build_number DESC
-                LIMIT ?
-            """
-            params: tuple[object, ...] = (resolved_key, limit)
-        else:
-            query = """
-                SELECT * FROM pipelines
-                WHERE repo_slug = ?
-                ORDER BY COALESCE(created_on, '') DESC, build_number DESC
-                LIMIT ?
-            """
-            params = (identifier, limit)
-        async with self.conn.execute(query, params) as cursor:
+        if resolved_key is None:
+            return []
+        query = """
+            SELECT * FROM pipelines
+            WHERE repo_key = ?
+            ORDER BY COALESCE(created_on, '') DESC, build_number DESC
+            LIMIT ?
+        """
+        async with self.conn.execute(query, (resolved_key, limit)) as cursor:
             rows = await cursor.fetchall()
         return [self._row_to_pipeline(row) for row in rows]
 
@@ -862,12 +901,19 @@ class Database:
             if i.latest_pipeline and i.latest_pipeline.status == PipelineStatus.SUCCESSFUL
         )
         state = await self.get_all_state()
+        now = datetime.now(UTC)
         rate_limits: dict[str, str] = {}
         for key, value in state.items():
             if key.startswith("rate_limit_until:") and value:
-                rate_limits[key.split(":", 1)[1]] = value
+                parsed = _parse_iso_datetime(value)
+                if parsed is not None and parsed > now:
+                    rate_limits[key.split(":", 1)[1]] = value
 
         legacy_rate_limit = state.get("rate_limit_until")
+        if legacy_rate_limit:
+            parsed_legacy = _parse_iso_datetime(legacy_rate_limit)
+            if parsed_legacy is None or parsed_legacy <= now:
+                legacy_rate_limit = None
         if not rate_limits and legacy_rate_limit:
             rate_limits["bitbucket"] = legacy_rate_limit
 

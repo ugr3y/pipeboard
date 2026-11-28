@@ -18,6 +18,7 @@ from app.providers.base import ProviderAPIError
 from app.routes._helpers import resolve_repo_and_provider
 from app.security import (
     require_dashboard_auth,
+    require_same_origin,
     require_writable,
     verify_basic_credentials,
     verify_webhook_signature,
@@ -73,7 +74,7 @@ async def _parse_trigger_request(request: Request) -> TriggerPipelineRequest:
     )
 
 
-@router.post("/sync", dependencies=[Depends(require_dashboard_auth)])
+@router.post("/sync", dependencies=[Depends(require_dashboard_auth), Depends(require_same_origin)])
 async def sync_now(request: Request) -> Response:
     """Trigger an immediate repository and pipeline sync across all configured providers."""
     poller: PipelinePoller = request.app.state.poller
@@ -98,6 +99,14 @@ async def sync_now(request: Request) -> Response:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=exc.message) from exc
 
     if _is_htmx(request):
+        db: Database = request.app.state.db
+        sync_warning = await db.get_state("last_sync_error")
+        toast_message = (
+            f"Synced {result['refreshed']} pipeline repositories (with warnings)."
+            if sync_warning
+            else f"Synced {result['refreshed']} pipeline repositories."
+        )
+        toast_type = "error" if sync_warning else "success"
         return Response(
             status_code=status.HTTP_204_NO_CONTENT,
             headers={
@@ -105,8 +114,8 @@ async def sync_now(request: Request) -> Response:
                     {
                         "refresh-pipelines": True,
                         "show-toast": {
-                            "message": f"Synced {result['refreshed']} pipeline repositories.",
-                            "type": "success",
+                            "message": toast_message,
+                            "type": toast_type,
                         },
                     }
                 )
@@ -117,7 +126,11 @@ async def sync_now(request: Request) -> Response:
 
 @router.post(
     "/repos/{repo_key:path}/trigger",
-    dependencies=[Depends(require_dashboard_auth), Depends(require_writable)],
+    dependencies=[
+        Depends(require_dashboard_auth),
+        Depends(require_same_origin),
+        Depends(require_writable),
+    ],
 )
 async def trigger_pipeline(
     repo_key: str,
@@ -226,7 +239,11 @@ async def trigger_pipeline(
 
 @router.post(
     "/repos/{repo_key:path}/rerun",
-    dependencies=[Depends(require_dashboard_auth), Depends(require_writable)],
+    dependencies=[
+        Depends(require_dashboard_auth),
+        Depends(require_same_origin),
+        Depends(require_writable),
+    ],
 )
 async def rerun_pipeline(
     repo_key: str,
