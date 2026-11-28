@@ -1,0 +1,729 @@
+# PipeBoard known issues
+
+This file tracks open bugs, security flaws, usability problems and doc
+inaccuracies across PipeBoard: providers, poller, database, routes, UI and docs.
+It replaces `docs/github-actions-review-findings.md`. That file's resolved
+findings are kept under [Resolved history](#resolved-history).
+
+## How to use this file
+
+- **IDs are stable.** Never renumber them. New findings take the next free ID:
+  `PB-###` for code issues, `DOC-##` for documentation.
+- **Status values:**
+  - `Open`
+  - `In progress`
+  - `Fixed (<commit>)`
+  - `Won't fix (<reason>)`
+  - `Not reproduced`
+- **Fixing an issue:** update its row in the table, add a one-line resolution
+  note and the regression test name under its details, and move it to
+  [Resolved history](#resolved-history) in the next review.
+- **Priority:**
+  - **P1:** fix before release. Causes data or deploy duplication, DoS, an auth
+    bypass, or a stuck provider.
+  - **P2:** real bug or security weakness with a narrower trigger.
+  - **P3:** low impact, hardening, or edge case.
+  - **Nit:** cosmetic or naming.
+
+## Latest review
+
+| | |
+|---|---|
+| **Date** | 2026-11-28 |
+| **Code reviewed** | `feat/github-actions` at `b89bf19`, plus the uncommitted Phase 5 working tree (`tests/test_integration.py`, README, `.env.example`, `app/config.py`) |
+| **Tests** | `.venv/bin/pytest -q`: **128 passed** |
+| **Lint** | `.venv/bin/ruff check app tests`: 0 errors |
+| **Docker** | `docker compose build` succeeds. The image starts GitHub-only with a dummy token, and `/health`, `/` and `/static/app.css` return 200. |
+| **Method** | Three independent reviews: GitHub provider and parser; routes, security and UI; poller, database and config. Every finding was reproduced with a throwaway script or mock. The PB IDs marked ✔︎ were also confirmed by reading the code directly. |
+
+## Status at a glance
+
+### P1: fix before release
+
+| ID | Finding | Area | Status |
+|----|---------|------|--------|
+| PB-001 ✔︎ | Non-idempotent POSTs are retried, so a dispatch or rerun can run twice | GitHub provider | Open |
+| PB-002 ✔︎ | YAML alias bomb in a workflow file causes memory/CPU DoS | Workflow parser | Open |
+| PB-003 ✔︎ | Rate-limit backoff capped at 120 s, and requests sleep up to ~6 min | GitHub / Bitbucket clients | Open |
+| PB-004 ✔︎ | A failed discovery retries every 5 s and stops all run polling for that provider | Poller | Open |
+| PB-005 ✔︎ | Rerun with an unknown `pipeline_uuid` triggers the default pipeline on the main branch | Routes / Bitbucket | Open |
+| PB-006 | DNS rebinding bypasses the CSRF check on instances without `DASHBOARD_PASSWORD` | Security | Open |
+
+### P2
+
+| ID | Finding | Area | Status |
+|----|---------|------|--------|
+| PB-007 | GitHub secondary rate limits are not detected | GitHub provider | Open |
+| PB-008 | `get_trigger_metadata` swallows rate limits and per-workflow errors | GitHub provider | Open |
+| PB-009 | A webhook for an unknown repo runs a full rediscovery every time | Webhooks / Poller | Open |
+| PB-010 | Every webhook forces a probe (≥2 API calls per event) | Webhooks | Open |
+| PB-011 | Webhooks are unauthenticated when neither secret nor dashboard password is set | Webhooks / Security | Open |
+| PB-012 | No clickjacking protection (`X-Frame-Options` / `frame-ancestors`) | Security | Open |
+| PB-013 | A provider's poll loop dies if its error handler raises, and shutdown then hangs | Poller | Open |
+| PB-014 | Latest-run tie-break uses the per-workflow `run_number`, which can hide a failure | GitHub provider / Database | Open |
+| PB-015 | A `GITHUB_TOKEN` in the host environment silently enables GitHub on upgrade | Config / Security | Open |
+| PB-016 ✔︎ | Non-ASCII Basic Auth credentials or signature headers return 500 | Security | Open |
+| PB-017 ✔︎ | Empty values for a disabled provider's variables fail startup | Config | Open |
+
+### P3
+
+| ID | Finding | Area | Status |
+|----|---------|------|--------|
+| PB-018 | `GITHUB_API_BASE` not validated (`http://` and scheme-less values accepted) | Config / Security | Open |
+| PB-019 | Pagination `Link` check compares only netloc, case-sensitively | GitHub provider | Open |
+| PB-020 | Log redirect handling: renamed repos give an empty log, relative `Location` fails, blob redirects are unrestricted | GitHub provider | Open |
+| PB-021 | Job logs are fully buffered in memory, and the output exceeds `max_bytes` | GitHub provider | Open |
+| PB-022 | Unvalidated JSON/base64 raise non-`ProviderAPIError` exceptions | GitHub provider | Open |
+| PB-023 | YAML 1.1 coercion corrupts choice options and defaults (`yes` → `true`) | Workflow parser | Open |
+| PB-024 | Malformed JSON trigger body returns 500 | Routes | Open |
+| PB-025 | Bitbucket webhook: non-object payload returns 500, and the payload workspace is ignored | Webhooks | Open |
+| PB-026 | Webhook request body size is unbounded | Webhooks / Security | Open |
+| PB-027 ✔︎ | GitHub webhook accepts `sha1=` inside `X-Hub-Signature-256` | Webhooks / Security | Open |
+| PB-028 | `/docs`, `/redoc` and `/openapi.json` bypass Basic Auth | Security | Open |
+| PB-029 | A stale cached repo from a disabled provider causes a permanent 409 on bare slugs | Routes / Database | Open |
+| PB-030 | CSRF check returns 403 behind reverse proxies that rewrite `Host` | Security / Deployment | Open |
+| PB-031 | `%2F` in GitHub repo URLs returns 404 behind Apache's default config | Deployment | Open |
+| PB-032 | `upsert_pipelines` does not roll back on failure | Database | Open |
+| PB-033 | Migration check runs outside the write transaction (multi-worker race) | Database | Open |
+| PB-034 | Uncached GitHub routes can read any public repo when `GITHUB_OWNER` is empty | Routes / Scope | Open |
+| PB-035 | Empty optional inputs override workflow defaults on dispatch | GitHub provider | Open |
+| PB-036 | Expected API errors during the initial sync are logged as unexpected tracebacks | Poller | Open |
+
+### Nits
+
+| ID | Finding | Area | Status |
+|----|---------|------|--------|
+| PB-037 | `ref_type` is always `branch`, even for tag-push runs | GitHub provider | Open |
+| PB-038 | `GET .../logs-modal` changes state (refresh + DB write) | Routes | Open |
+| PB-039 | Run/job/step IDs in paths are not validated (`..` is accepted) | Providers | Open |
+| PB-040 | The dispatch toast shows the workflow ID instead of its name | Routes / UI | Open |
+| PB-041 | The `PipelineRun` validator builds `github:<slug>` without the owner when `repo_key` is omitted | Models | Open |
+| PB-042 | `list_branches` / `probe_has_pipelines` silently cap pagination (400 branches) | GitHub provider | Open |
+
+### Documentation
+
+| ID | Inaccuracy | File | Status |
+|----|-----------|------|--------|
+| DOC-01 | "Verifies `X-Hub-Signature-256` on every delivery" is false without a secret | `README.md:181` | Open |
+| DOC-02 | "All UI/API routes protected, only `/health` open" is false | `README.md:17`, `README.md:146` | Open |
+| DOC-03 | The API budget paragraph understates the cost and says webhooks reduce polling | `README.md:125` | Open |
+| DOC-04 | The poller is described as "three-tier" | `README.md:15` | Open |
+| DOC-05 | The Repository Access Token 403 is stated as fact but was never verified | `README.md:84` | Open |
+| DOC-06 | `BITBUCKET_API_BASE` is undocumented | `README.md`, `.env.example` | Open |
+| DOC-07 | "Leave a provider's variables empty to disable it" breaks startup | `.env.example:7`, `README.md:34` | Open |
+| DOC-08 | The upgrade note says no configuration changes are required | `README.md:44` | Open |
+| DOC-09 | The plan says "SHA-1-only signatures → 401" | `docs/github-actions-plan.md` (Phase 5) | Open |
+| DOC-10 | The plan says `docker compose build` was not run (now verified) | `docs/github-actions-plan.md` (Phase 5 follow-ups) | Open |
+| DOC-11 | Phase 1/2 spec claims overstate the pagination, redirect and truncation behaviour | `docs/github-actions-plan.md` (Phases 1–2) | Open |
+
+---
+
+## P1 details
+
+### PB-001. Non-idempotent POSTs are retried, so a dispatch or rerun can run twice
+
+- **Location:** `app/providers/github.py:377-428` (`_request`), reached from
+  `trigger_pipeline` (`:842`) and `rerun_pipeline` (`:863`).
+- **Problem:** `_request` retries every method after `httpx.HTTPError`
+  (including `ReadTimeout`) and after 502/503/504.
+- **Scenario:** GitHub accepts a `workflow_dispatch`, but the response times
+  out or a proxy returns 502. PipeBoard resends the POST and two runs start,
+  e.g. two production deploys. A probe counted 2 POSTs in both cases.
+- **Fix direction:** Never retry POST, or retry it only on connect errors where
+  the request was never sent. Add a test asserting a single POST on
+  `ReadTimeout` and on 502.
+
+### PB-002. YAML alias bomb in a workflow file causes memory/CPU DoS
+
+- **Location:** `app/workflow_parser.py:86` (`str(spec.get("type") …)`) and
+  `:107` (`str(raw_desc)`). Reached via `get_trigger_metadata`.
+- **Problem:** `yaml.safe_load` keeps aliases as shared references, which is
+  cheap. `str()` on a nested alias list then expands it exponentially. Parsing
+  also runs synchronously on the event loop, with no size cap.
+- **Scenario:** A ~390-byte `description: *a5` produced a 7.2M-character
+  string, and each extra anchor level multiplies it by 10. Anyone who can push
+  a branch triggers it as soon as someone opens the trigger modal for that
+  branch.
+- **Fix direction:**
+  - Only stringify scalars; treat a dict or list in `type` or `description` as
+    invalid.
+  - Cap the workflow file size before parsing.
+  - Run `parse_workflow` in a thread (`asyncio.to_thread`).
+
+### PB-003. Rate-limit backoff capped at 120 s, and requests sleep up to ~6 min
+
+- **Location:**
+  - GitHub: `app/providers/github.py:330-349` (`_compute_rate_limit_delay`).
+  - Bitbucket: `app/bitbucket_client.py:184-193`, `:232`.
+- **Problem:**
+  - Both `Retry-After` and `X-RateLimit-Reset` are clamped to 120 s. For a reset
+    an hour away, the poller records a 2-minute window and hits the limit again
+    about every 2 minutes for the whole hour.
+  - `_request` also sleeps and retries up to 3 × 120 s inside HTTP handlers, so
+    `/logs` and `/trigger` can hang about 6 minutes.
+  - Bitbucket falls back to 1/2/4/8 s when a 429 has no `Retry-After`.
+- **Fix direction:** Record the full reset window with the poller. In
+  request/response paths, fail fast with `ProviderRateLimitError` instead of
+  sleeping longer than a few seconds. Use at least a 60 s fallback when no
+  headers are present.
+
+### PB-004. A failed discovery retries every 5 s and stops all run polling for that provider
+
+- **Location:** `app/poller.py:717-743` (`_poll_provider_once`).
+  `_last_discovery` is only set on success (`:329`).
+- **Problem:** On `ProviderAPIError` the function returns before the per-repo
+  polling section, and discovery is tried again on the next 5 s tick.
+- **Scenario:** With a revoked token (401) or the repo listing returning 500,
+  12 ticks made 12 discovery calls and 0 run refreshes. That is about 720
+  calls an hour (×4 with retries), and the provider's rows freeze.
+- **Fix direction:** Record a failed-discovery timestamp and retry with
+  backoff, e.g. on the idle interval. On discovery failure, keep polling the
+  cached repositories.
+
+### PB-005. Rerun with an unknown `pipeline_uuid` triggers the default pipeline on the main branch
+
+- **Location:** `app/routes/api.py:302-315`, `app/providers/bitbucket.py:150-152`.
+- **Problem:** When an explicit `pipeline_uuid` is not found, `target_run` is
+  `None`. Bitbucket's `rerun_pipeline(repo, None)` then triggers the default
+  pipeline on `mainbranch`.
+- **Scenario:** A rerun of a `release/1.0` run that has aged out of the cache,
+  or a UUID from another repo, returned 201 and sent
+  `{"target":{"ref_name":"main"}}` upstream. GitHub returns a misleading 400.
+- **Fix direction:** Return 404 when an explicit `pipeline_uuid` is given but
+  not found. Keep the "latest run" fallback only when no ID is passed.
+
+### PB-006. DNS rebinding bypasses the CSRF check on instances without `DASHBOARD_PASSWORD`
+
+- **Location:** `app/security.py:70-87`, `:118-133`. There is no Host allowlist
+  in `app/main.py`.
+- **Problem:** The expected origin is built from the request's own `Host` /
+  `X-Forwarded-Host`, so a rebinding domain always matches itself.
+- **Scenario:** With Host `rebind.attacker.example:8000`, a matching `Origin`
+  and `Sec-Fetch-Site: same-origin`:
+  - `POST /api/repos/api-service/trigger` returned 204 and triggered the
+    pipeline.
+  - The step-log GET returned 200 with the log text.
+  An attacker page can drive a LAN-only, unauthenticated instance this way.
+- **Fix direction:**
+  - Add an `ALLOWED_HOSTS` setting enforced by `TrustedHostMiddleware`, and
+    derive the expected origin from it.
+  - Default it to `localhost`/`127.0.0.1`.
+  - Document running without `DASHBOARD_PASSWORD` as LAN-unsafe.
+
+## P2 details
+
+### PB-007. GitHub secondary rate limits are not detected
+
+- **Location:** `app/providers/github.py:320-328` (`_is_rate_limit_response`).
+- **Problem:** A 403 "You have exceeded a secondary rate limit" response with
+  `X-RateLimit-Remaining: 4321` and no `Retry-After` is raised as a plain
+  `GitHubAPIError`, so no backoff is recorded. 429/403 responses without
+  headers are retried at 1/2/4 s, but GitHub asks for at least 60 s.
+- **Fix direction:** Also treat a 403 whose body mentions "secondary rate
+  limit" as rate-limited, with a fallback of at least 60 s.
+
+### PB-008. `get_trigger_metadata` swallows rate limits and per-workflow errors
+
+- **Location:** `app/providers/github.py:773`, `:805`.
+- **Problem:** `except ProviderAPIError` also catches `ProviderRateLimitError`.
+  Every remaining workflow is still fetched, each potentially sleeping (see
+  PB-003). The modal then shows "no manually triggerable workflows" instead of
+  a rate-limit error. Per-workflow fetch and parse errors are hidden whenever
+  at least one workflow parses.
+- **Fix direction:** Re-raise `ProviderRateLimitError`, and show per-workflow
+  errors in the modal.
+
+### PB-009. A webhook for an unknown repo runs a full rediscovery every time
+
+- **Location:** `app/routes/api.py:613-615`, `app/poller.py:376-418`;
+  `discover_repositories` (`:278-330`) has no recency check.
+- **Problem:** Every webhook for a repo PipeBoard doesn't know re-lists the
+  whole owner, at ceil(N/100) pages, while holding one of the provider's 5
+  semaphore slots.
+- **Scenario:** The README recommends both an org-level webhook and a
+  fine-grained PAT limited to selected repos. With that setup, every
+  push/`workflow_run`/`workflow_job` event from an unselected repo triggers a
+  full org listing. 10 webhooks made 10 `/orgs/acme/repos` listings. This
+  needs no authentication when PB-011 applies.
+- **Fix direction:** Debounce discovery triggered by webhooks, e.g. at most
+  once per `POLL_INTERVAL_IDLE`. Remember recently-missed repo keys and skip
+  them.
+
+### PB-010. Every webhook forces a probe (≥2 API calls per event)
+
+- **Location:** `app/routes/api.py:488`, `:615` (`force_probe=True`).
+- **Problem:** 30 sequential webhooks for a known repo made 60 requests. One
+  push to a 5-job workflow emits about 19 events, so up to ~38 requests.
+  Duplicates are only collapsed while a refresh is in flight.
+- **Fix direction:** Only force a probe on `push` events that change
+  `.github/workflows/` (or `bitbucket-pipelines.yml`). Coalesce refreshes per
+  repo over a short window.
+
+### PB-011. Webhooks are unauthenticated when neither secret nor dashboard password is set
+
+- **Location:** `app/routes/api.py:447-462`, `:505-523`.
+- **Problem:** An unsigned `POST /api/webhooks/github` for `random/nonexistent`
+  returned 202 and started discovery. Combined with PB-009 and PB-010, this
+  lets anyone burn the API budget.
+- **Fix direction:** Reject webhook deliveries (e.g. 403) when no webhook
+  secret and no dashboard password is configured, or require
+  `WEBHOOK_SECRET` before the endpoints are enabled. Fix DOC-01 to match.
+
+### PB-012. No clickjacking protection
+
+- **Location:** `app/main.py`. No `X-Frame-Options` or CSP `frame-ancestors`
+  header is set anywhere.
+- **Problem:** The dashboard can be framed by another site. Clicks inside the
+  frame are same-origin htmx POSTs and pass `require_same_origin`, and the
+  GitHub "Re-run" button is a single click.
+- **Fix direction:** Add middleware setting `X-Frame-Options: DENY` and
+  `Content-Security-Policy: frame-ancestors 'none'`.
+
+### PB-013. A provider's poll loop dies if its error handler raises, and shutdown then hangs
+
+- **Location:** `app/poller.py:204-218` (`stop`, `_run_loop`), `:249-252`,
+  `:270-276`; `app/main.py:87-91`.
+- **Problem:**
+  - If `_persist_sync_error()` raises inside an `except` block (e.g. "database
+    is locked"), the exception escapes `_run_provider_loop`.
+  - `asyncio.gather` does not use `return_exceptions`, so that provider's loop
+    stops for good while the other keeps running unsupervised.
+  - `stop()` re-raises the stored exception, which skips `provider.aclose()`
+    and `db.close()`. aiosqlite's non-daemon thread then keeps the process from
+    exiting.
+- **Fix direction:**
+  - Guard the error-handler bodies.
+  - Use `return_exceptions=True` or supervise and restart each loop.
+  - Make `stop()` log rather than raise, and always close resources (use
+    `try/finally` in the lifespan).
+
+### PB-014. Latest-run tie-break uses the per-workflow `run_number`, which can hide a failure
+
+- **Location:** `app/providers/github.py:175` (`build_number=run_number`);
+  `app/database.py:723`, `:787`, `:927` (`ORDER BY created_on DESC, build_number DESC`).
+- **Problem:** `run_number` is a per-workflow counter, and GitHub timestamps
+  have one-second resolution.
+- **Scenario:** One push starts "CI" (#500, success) and "Deploy" (#12,
+  failed) in the same second. The row shows CI as green and hides the failed
+  deploy.
+- **Related:** the poller's `is_active` check only looks at `runs[:3]`, so a
+  push that starts more than 3 workflows can leave active runs unpolled at the
+  fast interval.
+- **Fix direction:** Tie-break on the GitHub run `id`, which increases
+  repo-wide, or on a status-aware rule. Check all runs from the latest batch
+  for activity.
+
+### PB-015. A `GITHUB_TOKEN` in the host environment silently enables GitHub on upgrade
+
+- **Location:** `app/config.py:48`, `:150-152`; `README.md:44`.
+- **Problem:** `GITHUB_TOKEN` is commonly exported already (gh CLI users,
+  Codespaces, Actions runners). A Bitbucket-only install run outside compose
+  then discovers every repo the token can access via `/user/repos`, with
+  trigger and re-run buttons unless `READ_ONLY_MODE` is set.
+- **Fix direction:** Pick one:
+  - Require an explicit opt-in (`GITHUB_ENABLED=true`, or a `PIPEBOARD_`
+    prefix for the token).
+  - At minimum, log a prominent startup warning when GitHub is enabled with an
+    empty `GITHUB_OWNER`.
+
+  Also fix DOC-08.
+
+### PB-016 ✔︎ Non-ASCII Basic Auth credentials or signature headers return 500
+
+- **Location:** `app/security.py:36-37` (Basic Auth) and `:167` (webhook
+  HMAC). `secrets.compare_digest` / `hmac.compare_digest` raise `TypeError` on
+  a non-ASCII `str`.
+- **Scenario:**
+  - With `DASHBOARD_PASSWORD="pässword"`, correct credentials get 500, so the
+    dashboard is unusable.
+  - Any non-ASCII username returns 500, including on the webhook Basic Auth
+    fallback.
+  - `X-Hub-Signature-256: sha256=éé` returns 500 on both webhook endpoints,
+    without authentication.
+- **Fix direction:** Compare `.encode("utf-8")` bytes, and treat decode errors
+  as auth failure.
+
+### PB-017 ✔︎ Empty values for a disabled provider's variables fail startup
+
+- **Location:** `app/config.py:37-42`, `:56-59`, `:117-123`. Docs:
+  `.env.example:7`, `README.md:34`.
+- **Problem:**
+  - A Bitbucket-only `.env` with `GITHUB_OWNER_TYPE=` and `GITHUB_API_BASE=`
+    fails validation with a literal error and "API base URL must not be
+    empty".
+  - `BITBUCKET_AUTH_TYPE=` breaks a GitHub-only setup the same way.
+  - These checks run even when the provider is disabled.
+- **Fix direction:** Treat empty strings as "use the default" for
+  enum/base-URL fields (a `mode="before"` validator), or skip validation for
+  disabled providers.
+
+## P3 details
+
+### PB-018. `GITHUB_API_BASE` not validated
+
+- **Location:** `app/config.py:117-123`. It only strips whitespace and
+  trailing slashes.
+- **Problem:**
+  - `github.example.com/api/v3` (no scheme) only fails later, as a "network
+    error".
+  - `ftp://x` is accepted.
+  - `http://` is accepted, which sends the PAT in cleartext.
+- **Fix direction:** Require `https://`, with an explicit opt-in for `http://`
+  in dev, and a host.
+
+### PB-019. Pagination `Link` check compares only netloc, case-sensitively
+
+- **Location:** `app/providers/github.py:308-315`.
+- **Problem:**
+  - With base `https://ghe.example.com/api/v3`, a `Link` to
+    `http://ghe.example.com/api/v3/...` is followed, which downgrades the
+    Bearer token to cleartext. `https://ghe.example.com/other/...` is also
+    followed.
+  - Valid links are rejected when the case or an explicit `:443` differ, e.g.
+    `GITHUB_API_BASE=https://API.github.com`, which makes discovery fail.
+- **Fix direction:** Compare the normalized scheme, host and port, and require
+  the base path prefix.
+
+### PB-020. Log redirect handling
+
+- **Location:** `app/providers/github.py:290-295`, `:938-961`.
+- **Problems:**
+  - **Renamed repos:** 301/308 responses go to the unauthenticated blob
+    client. For a renamed repo, GitHub returns 301 to the same API host,
+    which needs auth, so the result is 404 and an empty log with no error.
+  - **Relative `Location`:** `Location: /blob/1` raises "Refusing to follow
+    non-HTTP log redirect scheme".
+  - **Unrestricted blob redirects:** the blob client follows up to 20 further
+    redirects with no scheme or host restriction.
+- **Fix direction:**
+  - Resolve `Location` with `urljoin`.
+  - Strip auth only for cross-origin targets.
+  - Send only 302/307 to the blob client, and disable redirects on it (or
+    restrict them to https).
+
+### PB-021. Job logs are fully buffered in memory, and the output exceeds `max_bytes`
+
+- **Location:** `app/providers/github.py:967-974`, `app/providers/base.py:19`.
+- **Problems:**
+  - `blob_response.text`, then `strip_ansi`, then `.encode()` copies the whole
+    log several times, so a 200 MB log costs about 800 MB or more to return
+    500 KB.
+  - The prepended header makes the output exceed `max_bytes` (1037 bytes for
+    `max_bytes=1000`).
+  - The header says "last 0 KB" when `max_bytes` < 1024.
+  - The UTF-8 BOM is not stripped.
+  - OSC sequences (`\x1b]8;;url\x07`) are only partly stripped.
+- **Fix direction:** Stream with `client.stream()` into a tail buffer of
+  `max_bytes`, account for the header, and strip the BOM and OSC sequences.
+
+### PB-022. Unvalidated JSON/base64 raise non-`ProviderAPIError` exceptions
+
+- **Location:** `app/providers/github.py:666-668`, `:690-693`, `:712`, `:733`,
+  `:743`, `:885-887`.
+- **Problem:**
+  - A JSON list or HTML in a 200 response raises `AttributeError` /
+    `JSONDecodeError`.
+  - Bad base64 raises `binascii.Error`.
+  These escape the `except ProviderAPIError` handlers. Contents with
+  `encoding: "none"` (files over 1 MB) are parsed as an empty file.
+- **Fix direction:** Validate shapes as `list_repositories` already does, and
+  wrap decode errors in `GitHubAPIError`.
+
+### PB-023. YAML 1.1 coercion corrupts choice options and defaults
+
+- **Location:** `app/workflow_parser.py:26-33`, `:89-98`, `:102`.
+- **Problem:**
+  - PyYAML coerces scalars before they are stringified:
+    - `options: [yes, no]` becomes `["true","false"]`.
+    - `default: 1.10` becomes `"1.1"`.
+    - `010` becomes `"8"`.
+  - Dispatching `"true"` where the workflow lists `yes` will likely get a 422
+    from GitHub. This was not confirmed against live GitHub.
+  - `required: "false"` (quoted) is treated as required.
+  - `type: number` silently becomes `string`.
+- **Fix direction:** Load with a YAML 1.2-style resolver, or a custom
+  `SafeLoader` that keeps scalars as strings. Parse `required` strictly.
+  Support `number`.
+
+### PB-024. Malformed JSON trigger body returns 500
+
+- **Location:** `app/routes/api.py:42-44`.
+- **Problem:** `not json`, `[]`, `{"branch": ""}` and `{"branch": 5}` all
+  return 500, while the form path returns 422.
+- **Fix direction:** Catch `JSONDecodeError` / `ValidationError` and return
+  422.
+
+### PB-025. Bitbucket webhook: non-object payload returns 500, and the payload workspace is ignored
+
+- **Location:** `app/routes/api.py:472-486`. This predates the GitHub work.
+- **Problem:**
+  - With a valid signature, `[1,2]` or `{"repository":"x"}` returns 500.
+  - `{"repository":{"slug":["a"]}}` is accepted with the slug `"['a']"`.
+  - `repository.full_name = "evil-ws/api-service"` refreshes our
+    `bitbucket:api-service`.
+- **Fix direction:** Mirror the GitHub handler's type checks, and verify the
+  workspace against `BITBUCKET_WORKSPACE`.
+
+### PB-026. Webhook request body size is unbounded
+
+- **Location:** `app/routes/api.py:445`, `:502`. `await request.body()` runs
+  before any auth check.
+- **Fix direction:** Reject bodies over about 25 MB (GitHub's maximum payload)
+  based on `Content-Length`, and cap streamed reads.
+
+### PB-027 ✔︎ GitHub webhook accepts `sha1=` inside `X-Hub-Signature-256`
+
+- **Location:** `app/security.py:150-167`.
+- **Problem:** `verify_webhook_signature` accepts any algorithm prefix, so
+  `X-Hub-Signature-256: sha1=<hmac-sha1>` passes (verified, 202). The
+  integration test only sends the legacy `X-Hub-Signature` header, which the
+  GitHub handler never reads.
+- **Fix direction:** Pass the expected algorithm per header and require
+  `sha256=` for `X-Hub-Signature-256`. Add a test that a `sha1=` value in
+  that header is rejected. See DOC-09.
+
+### PB-028. `/docs`, `/redoc` and `/openapi.json` bypass Basic Auth
+
+- **Location:** `app/main.py:93`. FastAPI's defaults are left enabled.
+- **Problem:** All three return 200 even with `DASHBOARD_PASSWORD` set.
+- **Fix direction:** Disable them (`docs_url=None`, `redoc_url=None`,
+  `openapi_url=None`) or put them behind the auth dependency. See DOC-02.
+
+### PB-029. A stale cached repo from a disabled provider causes a permanent 409 on bare slugs
+
+- **Location:** `app/routes/_helpers.py:69-75`, `app/database.py:550-562`.
+- **Problem:** Ambiguity is checked across all cached repos, including those
+  from disabled or out-of-scope providers. Pruning only runs for enabled
+  providers, so the 409 never clears.
+- **Scenario:** A Bitbucket-only instance with a leftover
+  `github:octo-org/api-service` row returns 409 on bare-slug logs, steps and
+  rerun routes.
+- **Fix direction:** Only consider in-scope repos from enabled providers when
+  resolving bare slugs, and/or prune disabled providers' repos on startup.
+
+### PB-030. CSRF check returns 403 behind reverse proxies that rewrite `Host`
+
+- **Location:** `app/security.py:70-133`.
+- **Problem:**
+  - nginx's default `proxy_set_header Host $proxy_host` without
+    `X-Forwarded-Host` gets 403 on every sync, trigger and rerun.
+  - So does `X-Forwarded-Proto: http` behind a TLS-terminating CDN.
+  - The README has no reverse-proxy guidance, and no test covers
+    `X-Forwarded-*`.
+- **Fix direction:** Fold this into PB-006's `ALLOWED_HOSTS` / public-origin
+  setting. Add a README reverse-proxy section and tests.
+
+### PB-031. `%2F` in GitHub repo URLs returns 404 behind Apache's default config
+
+- **Location:** `app/templating.py:99` (`urlencode_path`).
+- **Problem:** Every GitHub action URL contains `github%3Aowner%2Frepo`.
+  Apache's default `AllowEncodedSlashes Off` returns 404 for these. The routes
+  use `{repo_key:path}`, so a raw `/` would work.
+- **Fix direction:** Leave `/` unencoded in `urlencode_path` for repo keys, or
+  document `AllowEncodedSlashes NoDecode`.
+
+### PB-032. `upsert_pipelines` does not roll back on failure
+
+- **Location:** `app/database.py:631-701`.
+- **Problem:** If discovery prunes a repo while its refresh is in flight, the
+  insert fails with `IntegrityError: FOREIGN KEY constraint failed` and leaves
+  `in_transaction=True`. Other connections get "database is locked", and the
+  partial rows are committed by the next unrelated `set_state()`.
+- **Fix direction:** Wrap the upsert in `try/except: rollback`, as
+  `upsert_repositories` does.
+
+### PB-033. Migration check runs outside the write transaction (multi-worker race)
+
+- **Location:** `app/database.py:154-165`.
+- **Problem:** The legacy-schema check runs before a deferred `BEGIN`. A
+  second process that decided "legacy" before the first one committed re-runs
+  the migration on the migrated DB. In simulation, every row became
+  `provider='bitbucket'` and the GitHub columns were set to NULL. This was not
+  reproduced in five real two-process races. The Dockerfile runs a single
+  worker.
+- **Fix direction:** Use `BEGIN IMMEDIATE` and re-check the schema inside the
+  transaction.
+
+### PB-034. Uncached GitHub routes can read any public repo when `GITHUB_OWNER` is empty
+
+- **Location:** `app/routes/_helpers.py:102-133`.
+- **Problem:** Steps, logs and trigger-vars work for any `github:<owner>/<repo>`
+  the token can read, including third-party public repos that are not in
+  `/user/repos`. They use the instance's token and API budget. The only scope
+  check is `REPO_FILTER_REGEX`.
+- **Fix direction:** When `GITHUB_OWNER` is empty, only allow repos already
+  discovered, i.e. cached.
+
+### PB-035. Empty optional inputs override workflow defaults on dispatch
+
+- **Location:** `app/providers/github.py:833-837`.
+- **Problem:** Inputs with value `""` are still sent, and GitHub only applies a
+  default when the input is omitted.
+- **Fix direction:** Omit empty values for optional inputs, unless the UI
+  always prefills defaults (check this).
+
+### PB-036. Expected API errors during the initial sync are logged as unexpected tracebacks
+
+- **Location:** `app/poller.py:249-252`. Marked `# pragma: no cover -
+  defensive`, but it is the normal path for bad credentials.
+- **Problem:** A 401 at startup logs a full traceback as "Initial PipeBoard
+  sync failed". This was observed in the Docker smoke test.
+- **Fix direction:** Add an `except ProviderAPIError` branch that logs a
+  warning, as the discovery path does.
+
+## Nit details
+
+- **PB-037:** `app/providers/github.py:179`. For tag-push runs, `head_branch`
+  holds the tag name, but `ref_type` is always `branch`.
+- **PB-038:** `app/routes/ui.py:295-297`. `GET .../logs-modal` calls
+  `poller.refresh_repo` when no runs are cached, which makes upstream calls and
+  writes to the DB.
+- **PB-039:** `app/providers/github.py:141-147`, `app/bitbucket_client.py:447`,
+  `:480`. `quote(..., safe='')` leaves `..` unchanged. For example,
+  `step_uuid=..` builds `/repos/o/r/actions/logs`. This stays inside the same
+  repo. Require GitHub run/job IDs to be numeric.
+- **PB-040:** `app/routes/api.py:248`. The dispatch toast reads "…(101);
+  refreshing shortly." Show the workflow name and branch instead.
+- **PB-041:** `app/models.py:137-141`. The `PipelineRun` validator calls
+  `make_repo_key(provider, repo_slug)` without `full_name`, so a GitHub run
+  built without `repo_key` gets `github:web`. This is latent today because
+  callers pass `repo_key`.
+- **PB-042:** `list_branches` silently caps at 4 pages (400 branches) and
+  `probe_has_pipelines` at 2 pages. Document the caps or report truncation.
+
+## Documentation details
+
+- **DOC-01** (`README.md:181`): Signatures are verified only when a secret is
+  set. Without a secret or dashboard password, webhooks are open (PB-011).
+- **DOC-02** (`README.md:17`, `:146`): `/docs`, `/redoc` and `/openapi.json`
+  are also open (PB-028).
+- **DOC-03** (`README.md:125`):
+  - Refresh cost is ≥2 requests when probing.
+  - Measured idle cost is about 1 + N requests per `POLL_INTERVAL_IDLE` for N
+    repos, about 2,000/h for 100 idle repos at defaults. About 250 idle repos
+    exceed 5,000/h, and each active repo adds about 240/h.
+  - Webhooks add requests rather than reducing polling (PB-009, PB-010).
+  - "Backs off automatically" is weakened by PB-003.
+- **DOC-04** (`README.md:15`): The poller has two tiers plus an hourly
+  re-probe, not three.
+- **DOC-05** (`README.md:84`): The plan's follow-ups mark the Repository Access
+  Token discovery 403 as unverified. Verify it or soften the wording.
+- **DOC-06:** `BITBUCKET_API_BASE` (`app/config.py:43`) is missing from the
+  README configuration table and `.env.example`. It was also missing on
+  `main`.
+- **DOC-07** (`.env.example:7`, `README.md:34`): The advice is only true when
+  a variable is unset or commented out, not set to an empty value (PB-017).
+- **DOC-08** (`README.md:44`): Warn that an existing `GITHUB_TOKEN` in the
+  environment enables GitHub (PB-015).
+- **DOC-09** (`docs/github-actions-plan.md`, Phase 5 webhooks bullet): The plan
+  says "SHA-1-only signatures → 401". A `sha1=` value is accepted in
+  `X-Hub-Signature-256` (PB-027).
+- **DOC-10** (`docs/github-actions-plan.md`, "Not covered / follow-ups"):
+  `docker compose build` now succeeds and the container starts (2026-11-28).
+- **DOC-11** (`docs/github-actions-plan.md`, Phases 1–2):
+  - Pagination validates only netloc (PB-019).
+  - Log redirects cover 301/303/308 too, and auth is stripped even on
+    same-host redirects (PB-020).
+  - Output can exceed `max_bytes` (PB-021).
+  - `make_repo_key` is not always owner-qualified (PB-041).
+  - The rate-limit spec omits secondary limits (PB-007).
+
+---
+
+## Test gaps
+
+Each of these should get a regression test when the matching issue is fixed:
+
+- **GitHub provider:**
+  - GHES path-prefix pagination.
+  - Secondary rate limit.
+  - 301 and relative-`Location` log redirects.
+  - POST not retried on timeout or 502.
+  - Base64 contents with newlines (handled correctly today, but untested).
+- **Poller:**
+  - Discovery-failure path (PB-004).
+  - An error handler that raises (PB-013).
+  - Webhook amplification (PB-009, PB-010).
+- **Database:** migration failure and rollback, and `upsert_pipelines` rollback.
+- **Security:** each of these mutations still passes the current suite:
+  - allowing `Sec-Fetch-Site: same-site`;
+  - ignoring `X-Forwarded-Host`;
+  - removing `require_dashboard_auth` from the step-log API route;
+  - removing the Bitbucket webhook's `REPO_FILTER_REGEX` check;
+  - accepting `sha1=` in `X-Hub-Signature-256`.
+
+## Verified sound (2026-11-28)
+
+These were checked and need no action. They are recorded so the next review
+can skip them or re-verify them on purpose.
+
+- **SQLite migration:**
+  - Tested on a real legacy DB built from `main`'s schema.
+  - All rows are preserved, and foreign keys with `ON DELETE CASCADE` work.
+  - `foreign_key_check` is empty and `integrity_check` returns ok.
+  - WAL mode is kept, and re-running is a no-op.
+  - A forced mid-migration failure rolls back cleanly.
+- **Escaping:** there is no `| safe` or `Markup`. The only HTML built in
+  Python (`api.py:194-196`) is escaped, and `HX-Trigger` headers are
+  JSON-encoded. `pipeboard.js` uses `textContent`/`createElement` for server
+  data. `safe_url` blocks non-http(s) links.
+- **CSRF (apart from PB-006/PB-030):** cross-site, `same-site`, `null` Origin
+  and bad Referer are all rejected.
+- **Credential and webhook checks:** Basic Auth uses constant-time comparison.
+  Webhook HMAC is computed over the raw body.
+- **Cross-repo rerun:** not possible, because the run lookup is scoped by
+  `repo_key`.
+- **URL encoding:** owner, repo, workflow, run and job segments use
+  `quote(safe='')`. The `ref` query is escaped correctly (e.g.
+  `feat/a+b#c?d%e`).
+- **Token handling:** no token appears in logs or exception messages. The main
+  client strips `Authorization` on cross-origin redirects.
+- **GitHub status/conclusion mapping:** covers every documented value.
+- **README token permissions:** both are correct.
+  - Fine-grained PAT: Actions read/write, Contents read, Metadata read.
+  - Classic PAT: `repo` without `workflow`.
+- **Background tasks:** `refresh_repo(delay_seconds)` tasks are held by
+  Starlette `BackgroundTasks`, and they exit early on stop.
+- **Plan claims:**
+  - Test counts are accurate: 128 total, 17 integration, 23 UI.
+  - Adding `| safe` to either workflow option label fails the XSS tests.
+  - Disabling signature verification fails 4 tests.
+
+---
+
+## Resolved history
+
+Carried over from the retired `docs/github-actions-review-findings.md`.
+"Fixed" means fixed for the reviewed cases and tests, not a guarantee that no
+other edge cases exist.
+
+### Phase 3 hardening (fixed in `f936d16`, `67633bf`, `860dbef`, `8d3e723`)
+
+| Finding | Priority | Resolution |
+|---------|----------|------------|
+| State-changing routes lack CSRF protection | Security | Fixed: `Sec-Fetch-Site` + Origin/Referer guard (see PB-006 for the remaining gap) |
+| Ambiguous bare slugs can select the wrong repository | P2 | Fixed: 409 on collision (see PB-029 for stale entries) |
+| A slow provider blocks the other provider's polling | P2 | Fixed: independent per-provider loops |
+| Repository refresh exceptions reported as success | P2 | Fixed: errors surfaced in `last_sync_error` |
+| Persisted rate-limit windows not restored | P2 | Fixed |
+| Concurrent discoveries can prune a newer snapshot | P2 | Fixed: per-provider discovery locks |
+| `/user` 403 makes public-only discovery prune private repos | P1 | Fixed |
+| Cached repositories bypass direct-route scope checks | Security | Fixed |
+| A fully rate-limited sync reports success | P2 | Fixed: `skipped_providers` / HTTP 429 |
+| Rate-limit and transient discovery errors can prune private repos | P1 | Fixed |
+| Malformed discovery responses can delete cached data | P1 | Fixed (`860dbef`, `8d3e723`) |
+| Discovery never recovers from a `/user` 403 | P2 | Fixed (`860dbef`, `8d3e723`) |
+| Dashboard reads bypass repository scope checks | P2, security | Fixed (`860dbef`, `8d3e723`) |
+| Incomplete discovery reports success | P2 | Fixed (`860dbef`, `8d3e723`) |
+| Queued discovery can ignore a new rate-limit backoff | P2 | Fixed (`860dbef`) |
+
+### Phase 4 UI review (fixed in `b89bf19`)
+
+| Finding | Priority | Resolution |
+|---------|----------|------------|
+| Empty-log polling swallows `ProviderAPIError` and polls indefinitely | P2 | Fixed: `_job_log_wait_state()` surfaces `log_error`. Test: `test_github_empty_log_with_job_lookup_error_stops_polling` |
+| HTMX 2 drops HTTP 400 trigger errors in the Run Workflow modal | P2 | Fixed: `htmx:beforeSwap` handler in `pipeboard.js`. Test: `test_htmx_trigger_error_targets_modal_error_slot_as_html` |
+| Non-table OOB siblings after `<tr>` rows risk foster-parenting | P2 | Not reproduced. htmx 2.0.4 parses inside `<template>`, confirmed in jsdom and in the Phase 5 headless-Chromium check |
+| 90 s log-publish grace period bypassed for just-finished jobs | P3 | Fixed: `poll_steps`. Tests: `test_recently_finished_github_job_opens_in_waiting_mode`, `test_long_finished_github_job_opens_without_polling` |
+| External links lack http(s) scheme validation | P3, security | Fixed: `safe_url` filter. Tests: `test_non_http_upstream_urls_are_not_rendered_as_links`, `test_safe_url_filter` |
+| Nits: `ref_name or ''`, initial `aria-current`, pluralization, duplicate plan block | Nit | Fixed |
