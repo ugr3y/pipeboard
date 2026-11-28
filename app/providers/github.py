@@ -39,6 +39,7 @@ logger = logging.getLogger(__name__)
 
 _LINK_ENTRY_RE = re.compile(r"<([^>]+)>([^<]*)")
 _REL_NEXT_RE = re.compile(r';\s*rel\s*=\s*"?next"?(?:\s*;|\s*,|\s*$)', re.IGNORECASE)
+_IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
 OwnerType = Literal["auto", "org", "user"]
 
@@ -362,6 +363,7 @@ class GitHubProvider:
         allow_statuses: frozenset[int] = frozenset(),
     ) -> httpx.Response:
         url = self._build_url(url_or_path)
+        is_idempotent = method.upper() in _IDEMPOTENT_METHODS
         last_exc: Exception | None = None
 
         for attempt in range(self.max_retries + 1):
@@ -376,7 +378,7 @@ class GitHubProvider:
                 )
             except httpx.HTTPError as exc:
                 last_exc = exc
-                if attempt < self.max_retries:
+                if is_idempotent and attempt < self.max_retries:
                     delay = self.base_backoff * (2**attempt)
                     logger.warning(
                         "GitHub network error on %s %s (%s); retrying in %.1fs",
@@ -399,7 +401,7 @@ class GitHubProvider:
                 )
                 if self.on_rate_limit is not None:
                     await self.on_rate_limit(delay)
-                if attempt < self.max_retries:
+                if is_idempotent and attempt < self.max_retries:
                     logger.warning(
                         "GitHub rate limit (%s) on %s %s; backing off %.1fs",
                         response.status_code,
@@ -415,7 +417,11 @@ class GitHubProvider:
                     retry_after=delay,
                 )
 
-            if response.status_code in {502, 503, 504} and attempt < self.max_retries:
+            if (
+                is_idempotent
+                and response.status_code in {502, 503, 504}
+                and attempt < self.max_retries
+            ):
                 delay = self.base_backoff * (2**attempt)
                 logger.warning(
                     "GitHub transient %s on %s %s; retrying in %.1fs",
@@ -783,7 +789,8 @@ class GitHubProvider:
             if raw_yaml is None:
                 continue
 
-            parsed = parse_github_workflow_yaml(
+            parsed = await asyncio.to_thread(
+                parse_github_workflow_yaml,
                 raw_yaml,
                 workflow_path=wf_path,
                 fallback_name=wf_name,

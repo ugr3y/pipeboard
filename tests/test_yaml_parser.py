@@ -95,3 +95,26 @@ def test_parse_empty_and_invalid_yaml():
     invalid = parse_bitbucket_pipelines_yaml("pipelines:\n  custom: [unclosed")
     assert invalid.parse_error is not None
     assert "Invalid YAML" in invalid.parse_error
+
+
+def test_parse_bitbucket_yaml_rejects_oversized_and_non_scalar_alias_bomb():
+    bomb = """
+a0: &a0 ["x", "x", "x", "x", "x"]
+a1: &a1 [*a0, *a0, *a0, *a0, *a0]
+a2: &a2 [*a1, *a1, *a1, *a1, *a1]
+pipelines:
+  custom:
+    deploy:
+      - variables:
+          - name: ENV
+            default: *a2
+"""
+    parsed = parse_bitbucket_pipelines_yaml(bomb)
+    assert parsed.parse_error is None
+    assert parsed.custom[0].variables[0].default is None
+
+    oversized = "pipelines:\n  default: []\n# " + ("A" * (600 * 1024))
+    big = parse_bitbucket_pipelines_yaml(oversized)
+    assert big.parse_error is not None
+    assert "maximum allowed size" in big.parse_error
+

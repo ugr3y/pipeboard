@@ -732,3 +732,55 @@ async def test_discovery_completeness_for_403_fallback_other_user_and_truncation
     ) as prov:
         assert await prov.list_repositories(max_pages=1) == []
         assert prov.last_discovery_complete is False
+
+
+@pytest.mark.asyncio
+async def test_github_post_is_never_retried_on_timeout_or_502():
+    repo = Repository(
+        provider=ProviderType.GITHUB,
+        owner="octo-org",
+        slug="deploy-svc",
+        name="deploy-svc",
+        full_name="octo-org/deploy-svc",
+    )
+    req = TriggerPipelineRequest(branch="main", custom_pipeline="deploy.yml")
+
+    timeout_calls = 0
+
+    def timeout_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal timeout_calls
+        timeout_calls += 1
+        raise httpx.ReadTimeout("timed out", request=request)
+
+    async with GitHubProvider(
+        token="ghp_test",
+        owner="octo-org",
+        transport=httpx.MockTransport(timeout_handler),
+        max_retries=3,
+        base_backoff=0.01,
+    ) as prov:
+        with pytest.raises(GitHubAPIError, match="Network error"):
+            await prov.trigger_pipeline(repo, req)
+
+    assert timeout_calls == 1
+
+    bad_gateway_calls = 0
+
+    def bad_gateway_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal bad_gateway_calls
+        bad_gateway_calls += 1
+        return httpx.Response(502, text="Bad Gateway")
+
+    async with GitHubProvider(
+        token="ghp_test",
+        owner="octo-org",
+        transport=httpx.MockTransport(bad_gateway_handler),
+        max_retries=3,
+        base_backoff=0.01,
+    ) as prov:
+        with pytest.raises(GitHubAPIError) as exc_info:
+            await prov.trigger_pipeline(repo, req)
+        assert exc_info.value.status_code == 502
+
+    assert bad_gateway_calls == 1
+

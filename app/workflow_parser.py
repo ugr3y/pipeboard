@@ -10,8 +10,47 @@ from pydantic import BaseModel, Field
 
 from app.models import PipelineVariableDef
 
-InputType = Literal["string", "choice", "boolean", "environment"]
-_VALID_INPUT_TYPES: frozenset[str] = frozenset({"string", "choice", "boolean", "environment"})
+InputType = Literal["string", "choice", "boolean", "environment", "number"]
+_VALID_INPUT_TYPES: frozenset[str] = frozenset(
+    {"string", "choice", "boolean", "environment", "number"}
+)
+
+MAX_WORKFLOW_YAML_BYTES = 512 * 1024  # 512 KB
+MAX_YAML_ALIAS_EXPANSIONS = 100
+
+
+class _WorkflowSafeLoader(yaml.SafeLoader):
+    """SafeLoader using YAML 1.2-style scalar preservation and bounded alias expansion.
+
+    Avoids PyYAML's YAML 1.1 implicit coercions (`yes`/`no` -> bool, `1.10` -> float,
+    `010` -> octal int) so workflow options and defaults stay exact strings, while capping
+    alias dereferences to prevent alias-bomb CPU/memory DoS.
+    """
+
+    def __init__(self, stream: Any) -> None:
+        super().__init__(stream)
+        self._alias_count = 0
+
+    def compose_node(self, parent: Any, index: Any) -> Any:
+        if self.check_event(yaml.AliasEvent):
+            self._alias_count += 1
+            if self._alias_count > MAX_YAML_ALIAS_EXPANSIONS:
+                raise yaml.YAMLError("YAML document exceeds maximum allowed alias references.")
+        return super().compose_node(parent, index)
+
+
+# Keep only null resolution so unquoted scalars stay exact strings (no YAML 1.1 coercion).
+_WorkflowSafeLoader.yaml_implicit_resolvers = {
+    first_char: [
+        (tag, regexp)
+        for tag, regexp in resolvers
+        if tag == "tag:yaml.org,2002:null"
+    ]
+    for first_char, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+}
+_WorkflowSafeLoader.yaml_implicit_resolvers = {
+    k: v for k, v in _WorkflowSafeLoader.yaml_implicit_resolvers.items() if v
+}
 
 
 class ParsedWorkflowFile(BaseModel):
@@ -24,13 +63,21 @@ class ParsedWorkflowFile(BaseModel):
 
 
 def _stringify_scalar(value: Any) -> str | None:
-    if value is None:
+    if value is None or isinstance(value, (dict, list, set, tuple)):
         return None
     if isinstance(value, bool):
         return "true" if value else "false"
-    if isinstance(value, (dict, list)):
-        return None
-    return str(value)
+    if isinstance(value, (str, int, float)):
+        return str(value)
+    return None
+
+
+def _parse_required(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() == "true"
+    return False
 
 
 def _get_on_section(root: dict[Any, Any]) -> Any:
@@ -76,14 +123,16 @@ def _extract_dispatch_inputs(dispatch_cfg: dict[str, Any] | None) -> list[Pipeli
     seen: set[str] = set()
 
     for raw_name, raw_spec in raw_inputs.items():
-        name = str(raw_name).strip() if raw_name is not None else ""
+        name_scalar = _stringify_scalar(raw_name)
+        name = name_scalar.strip() if name_scalar else ""
         if not name or name in seen:
             continue
         seen.add(name)
 
         spec = raw_spec if isinstance(raw_spec, dict) else {}
 
-        raw_type = str(spec.get("type") or "string").strip().lower()
+        raw_type_scalar = _stringify_scalar(spec.get("type"))
+        raw_type = (raw_type_scalar or "string").strip().lower()
         input_type: InputType = raw_type if raw_type in _VALID_INPUT_TYPES else "string"  # type: ignore[assignment]
 
         default_val = _stringify_scalar(spec.get("default"))
@@ -99,12 +148,12 @@ def _extract_dispatch_inputs(dispatch_cfg: dict[str, Any] | None) -> list[Pipeli
         elif input_type == "boolean":
             allowed_values = ["false", "true"]
 
-        required = bool(spec.get("required", False))
+        required = _parse_required(spec.get("required", False))
 
-        raw_desc = spec.get("description")
+        raw_desc_scalar = _stringify_scalar(spec.get("description"))
         description: str | None = None
-        if raw_desc is not None:
-            cleaned_desc = str(raw_desc).strip()
+        if raw_desc_scalar is not None:
+            cleaned_desc = raw_desc_scalar.strip()
             if cleaned_desc:
                 description = cleaned_desc
 
@@ -136,8 +185,17 @@ def parse_github_workflow_yaml(
     if not raw_yaml or not raw_yaml.strip():
         return ParsedWorkflowFile(name=default_name)
 
+    if len(raw_yaml.encode("utf-8")) > MAX_WORKFLOW_YAML_BYTES:
+        return ParsedWorkflowFile(
+            name=default_name,
+            parse_error=(
+                "Workflow YAML exceeds maximum allowed size "
+                f"({MAX_WORKFLOW_YAML_BYTES // 1024} KB)."
+            ),
+        )
+
     try:
-        data = yaml.safe_load(raw_yaml)
+        data = yaml.load(raw_yaml, Loader=_WorkflowSafeLoader)
     except yaml.YAMLError as exc:
         return ParsedWorkflowFile(
             name=default_name,

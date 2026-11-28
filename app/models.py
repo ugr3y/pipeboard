@@ -186,7 +186,7 @@ class PipelineVariableDef(BaseModel):
     name: str
     default: str | None = None
     allowed_values: list[str] = Field(default_factory=list)
-    input_type: Literal["string", "choice", "boolean", "environment"] = "string"
+    input_type: Literal["string", "choice", "boolean", "environment", "number"] = "string"
     required: bool = False
     description: str | None = None
 

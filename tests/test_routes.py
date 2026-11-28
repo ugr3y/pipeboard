@@ -1530,3 +1530,86 @@ async def test_sync_route_surfaces_incomplete_discovery_for_fallback_and_paginat
             hx_trigger = json.loads(htmx_resp.headers["HX-Trigger"])
             assert hx_trigger["show-toast"]["type"] == "error"
             assert "incomplete discovery: github" in hx_trigger["show-toast"]["message"]
+
+
+@pytest.mark.asyncio
+async def test_rerun_with_unknown_pipeline_uuid_returns_404_without_triggering_default():
+    triggered_calls: list[dict] = []
+
+    def bb_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            triggered_calls.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(
+                201,
+                json={
+                    "uuid": "{should-not-run}",
+                    "build_number": 99,
+                    "state": {"name": "PENDING"},
+                    "target": {"ref_name": "main"},
+                },
+            )
+        return httpx.Response(200, json={"values": []})
+
+    gh_calls: list[str] = []
+
+    def gh_handler(request: httpx.Request) -> httpx.Response:
+        gh_calls.append(f"{request.method} {request.url.path}")
+        return httpx.Response(201)
+
+    settings = make_settings(
+        github_token="ghp_test",
+        github_owner="octo-org",
+        github_owner_type="org",
+    )
+    app = create_app(
+        settings=settings,
+        start_poller=False,
+        bitbucket_transport=httpx.MockTransport(bb_handler),
+        github_transport=httpx.MockTransport(gh_handler),
+    )
+
+    async with app.router.lifespan_context(app):
+        await app.state.db.upsert_repositories(
+            [
+                Repository(
+                    provider=ProviderType.BITBUCKET,
+                    owner="acme-workspace",
+                    slug="api-service",
+                    name="api-service",
+                    full_name="acme-workspace/api-service",
+                    mainbranch="main",
+                    has_pipelines=True,
+                ),
+                Repository(
+                    provider=ProviderType.GITHUB,
+                    owner="octo-org",
+                    slug="web-app",
+                    name="web-app",
+                    full_name="octo-org/web-app",
+                    mainbranch="main",
+                    has_pipelines=True,
+                ),
+            ]
+        )
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            bb_resp = await client.post(
+                "/api/repos/bitbucket:api-service/rerun",
+                params={"pipeline_uuid": "{missing-uuid}"},
+            )
+            assert bb_resp.status_code == 404
+            assert triggered_calls == []
+
+            gh_resp = await client.post(
+                "/api/repos/github:octo-org/web-app/rerun",
+                params={"pipeline_uuid": "gh:999999"},
+            )
+            assert gh_resp.status_code == 404
+            assert gh_calls == []
+
+            # Omitting pipeline_uuid still allows Bitbucket fallback to default branch
+            bb_fallback = await client.post("/api/repos/bitbucket:api-service/rerun")
+            assert bb_fallback.status_code == 201
+            assert len(triggered_calls) == 1
+

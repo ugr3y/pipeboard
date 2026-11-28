@@ -79,6 +79,9 @@ on:
       retries:
         type: number
         default: 3
+      custom_unknown:
+        type: unsupported_widget
+        default: fallback
       bare_input:
 """
     parsed = parse_github_workflow_yaml(raw, workflow_path=".github/workflows/deploy.yml")
@@ -93,6 +96,7 @@ on:
         "target_env",
         "release_tag",
         "retries",
+        "custom_unknown",
         "bare_input",
     ]
 
@@ -117,10 +121,14 @@ on:
     assert release_tag.input_type == "string"
     assert release_tag.default == "v1.0.0"
 
-    # Unrecognized GitHub input types safely fall back to string
     retries = by_name["retries"]
-    assert retries.input_type == "string"
+    assert retries.input_type == "number"
     assert retries.default == "3"
+
+    # Unrecognized GitHub input types safely fall back to string
+    custom_unknown = by_name["custom_unknown"]
+    assert custom_unknown.input_type == "string"
+    assert custom_unknown.default == "fallback"
 
     bare = by_name["bare_input"]
     assert bare.input_type == "string"
@@ -163,3 +171,80 @@ def test_parse_malformed_and_empty_yaml():
     )
     assert non_mapping.parse_error is not None
     assert non_mapping.has_workflow_dispatch is False
+
+
+def test_parse_rejects_yaml_alias_bomb_and_oversized_file():
+    # Exponential alias bomb inside description and type must not expand into huge strings
+    bomb = """
+a0: &a0 ["x", "x", "x", "x", "x", "x", "x", "x", "x", "x"]
+a1: &a1 [*a0, *a0, *a0, *a0, *a0, *a0, *a0, *a0, *a0, *a0]
+a2: &a2 [*a1, *a1, *a1, *a1, *a1, *a1, *a1, *a1, *a1, *a1]
+a3: &a3 [*a2, *a2, *a2, *a2, *a2, *a2, *a2, *a2, *a2, *a2]
+a4: &a4 [*a3, *a3, *a3, *a3, *a3, *a3, *a3, *a3, *a3, *a3]
+a5: &a5 [*a4, *a4, *a4, *a4, *a4, *a4, *a4, *a4, *a4, *a4]
+on:
+  workflow_dispatch:
+    inputs:
+      boom:
+        type: *a5
+        description: *a5
+"""
+    parsed = parse_github_workflow_yaml(bomb, workflow_path=".github/workflows/bomb.yml")
+    assert parsed.has_workflow_dispatch is True
+    assert len(parsed.inputs) == 1
+    assert parsed.inputs[0].input_type == "string"
+    assert parsed.inputs[0].description is None
+
+    # Excessive alias count fails cleanly during YAML loading
+    many_aliases = "anchor: &a x\n" + "\n".join(f"k{i}: *a" for i in range(120))
+    too_many = parse_github_workflow_yaml(many_aliases, workflow_path=".github/workflows/many.yml")
+    assert too_many.parse_error is not None
+    assert "alias" in too_many.parse_error.lower()
+
+    # Oversized workflow YAML rejected before parsing
+    oversized = "name: Big\non: workflow_dispatch\n# " + ("A" * (600 * 1024))
+    big = parse_github_workflow_yaml(oversized, workflow_path=".github/workflows/big.yml")
+    assert big.parse_error is not None
+    assert "maximum allowed size" in big.parse_error
+
+
+def test_parse_preserves_yaml12_scalars_and_strict_required():
+    raw = """
+name: Scalar Safety
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        type: choice
+        options:
+          - yes
+          - no
+        default: yes
+        required: "false"
+      version:
+        type: string
+        default: 1.10
+        required: "true"
+      octal_code:
+        type: string
+        default: 010
+      retries:
+        type: number
+        default: 5
+"""
+    parsed = parse_github_workflow_yaml(raw, workflow_path=".github/workflows/scalars.yml")
+    assert parsed.parse_error is None
+    by_name = {v.name: v for v in parsed.inputs}
+
+    assert by_name["confirm"].allowed_values == ["yes", "no"]
+    assert by_name["confirm"].default == "yes"
+    assert by_name["confirm"].required is False
+
+    assert by_name["version"].default == "1.10"
+    assert by_name["version"].required is True
+
+    assert by_name["octal_code"].default == "010"
+
+    assert by_name["retries"].input_type == "number"
+    assert by_name["retries"].default == "5"
+

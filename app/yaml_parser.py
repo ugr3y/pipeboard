@@ -8,13 +8,33 @@ import yaml
 
 from app.models import CustomPipelineDef, ParsedPipelinesYaml, PipelineVariableDef
 
+MAX_PIPELINES_YAML_BYTES = 512 * 1024  # 512 KB
+MAX_YAML_ALIAS_EXPANSIONS = 100
+
+
+class _BoundedSafeLoader(yaml.SafeLoader):
+    """SafeLoader capping alias dereferences to prevent alias-bomb DoS."""
+
+    def __init__(self, stream: Any) -> None:
+        super().__init__(stream)
+        self._alias_count = 0
+
+    def compose_node(self, parent: Any, index: Any) -> Any:
+        if self.check_event(yaml.AliasEvent):
+            self._alias_count += 1
+            if self._alias_count > MAX_YAML_ALIAS_EXPANSIONS:
+                raise yaml.YAMLError("YAML document exceeds maximum allowed alias references.")
+        return super().compose_node(parent, index)
+
 
 def _stringify_scalar(value: Any) -> str | None:
-    if value is None:
+    if value is None or isinstance(value, (dict, list, set, tuple)):
         return None
     if isinstance(value, bool):
         return "true" if value else "false"
-    return str(value)
+    if isinstance(value, (str, int, float)):
+        return str(value)
+    return None
 
 
 def _extract_variables(pipeline_items: Any) -> list[PipelineVariableDef]:
@@ -43,10 +63,10 @@ def _extract_variables(pipeline_items: Any) -> list[PipelineVariableDef]:
             if not isinstance(var_item, dict):
                 continue
 
-            raw_name = var_item.get("name")
+            raw_name = _stringify_scalar(var_item.get("name"))
             if not raw_name:
                 continue
-            name = str(raw_name).strip()
+            name = raw_name.strip()
             if not name or name in seen:
                 continue
             seen.add(name)
@@ -76,8 +96,16 @@ def parse_bitbucket_pipelines_yaml(raw_yaml: str) -> ParsedPipelinesYaml:
     if not raw_yaml or not raw_yaml.strip():
         return ParsedPipelinesYaml()
 
+    if len(raw_yaml.encode("utf-8")) > MAX_PIPELINES_YAML_BYTES:
+        return ParsedPipelinesYaml(
+            parse_error=(
+                "bitbucket-pipelines.yml exceeds maximum allowed size "
+                f"({MAX_PIPELINES_YAML_BYTES // 1024} KB)."
+            )
+        )
+
     try:
-        data = yaml.safe_load(raw_yaml)
+        data = yaml.load(raw_yaml, Loader=_BoundedSafeLoader)
     except yaml.YAMLError as exc:
         return ParsedPipelinesYaml(parse_error=f"Invalid YAML: {exc}")
 
@@ -93,15 +121,21 @@ def parse_bitbucket_pipelines_yaml(raw_yaml: str) -> ParsedPipelinesYaml:
     branches: list[str] = []
     raw_branches = pipelines.get("branches")
     if isinstance(raw_branches, dict):
-        branches = [str(pattern) for pattern in raw_branches]
+        for pattern in raw_branches:
+            scalar = _stringify_scalar(pattern)
+            if scalar is not None:
+                branches.append(scalar)
 
     custom_defs: list[CustomPipelineDef] = []
     raw_custom = pipelines.get("custom")
     if isinstance(raw_custom, dict):
         for custom_name, custom_block in raw_custom.items():
+            scalar_name = _stringify_scalar(custom_name)
+            if not scalar_name:
+                continue
             custom_defs.append(
                 CustomPipelineDef(
-                    name=str(custom_name),
+                    name=scalar_name,
                     variables=_extract_variables(custom_block),
                 )
             )

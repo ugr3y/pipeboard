@@ -194,9 +194,15 @@
       }
     } else {
       control = document.createElement("input");
-      control.type = "text";
+      if (inputType === "number") {
+        control.type = "number";
+        control.step = "any";
+        control.placeholder = "Number";
+      } else {
+        control.type = "text";
+        control.placeholder = inputType === "environment" ? "Environment name" : "Value";
+      }
       control.value = defaultValue;
-      control.placeholder = inputType === "environment" ? "Environment name" : "Value";
     }
     control.id = controlId;
     control.name = "var_value";

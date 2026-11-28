@@ -29,6 +29,7 @@ from app.providers.base import (
 )
 
 logger = logging.getLogger(__name__)
+_IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
 
 class BitbucketAPIError(ProviderAPIError):
@@ -202,6 +203,7 @@ class BitbucketClient:
         headers: dict[str, str] | None = None,
     ) -> httpx.Response:
         url = self._build_url(url_or_path)
+        is_idempotent = method.upper() in _IDEMPOTENT_METHODS
         last_exc: Exception | None = None
 
         for attempt in range(self.max_retries + 1):
@@ -215,7 +217,7 @@ class BitbucketClient:
                 )
             except httpx.HTTPError as exc:
                 last_exc = exc
-                if attempt < self.max_retries:
+                if is_idempotent and attempt < self.max_retries:
                     delay = self.base_backoff * (2**attempt)
                     logger.warning(
                         "Bitbucket network error on %s %s (%s); retrying in %.1fs",
@@ -232,7 +234,7 @@ class BitbucketClient:
                 delay = self._parse_retry_after(response, self.base_backoff * (2**attempt))
                 if self.on_rate_limit is not None:
                     await self.on_rate_limit(delay)
-                if attempt < self.max_retries:
+                if is_idempotent and attempt < self.max_retries:
                     logger.warning(
                         "Bitbucket 429 rate limit on %s %s; backing off %.1fs",
                         method,
@@ -247,7 +249,11 @@ class BitbucketClient:
                     retry_after=delay,
                 )
 
-            if response.status_code in {502, 503, 504} and attempt < self.max_retries:
+            if (
+                is_idempotent
+                and response.status_code in {502, 503, 504}
+                and attempt < self.max_retries
+            ):
                 delay = self.base_backoff * (2**attempt)
                 logger.warning(
                     "Bitbucket transient %s on %s %s; retrying in %.1fs",
