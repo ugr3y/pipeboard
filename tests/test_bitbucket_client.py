@@ -257,3 +257,32 @@ def test_normalize_bitbucket_status_variants():
     assert paused[0] == PipelineStatus.PAUSED
     assert failed[0] == PipelineStatus.FAILED
     assert stopped[0] == PipelineStatus.STOPPED
+
+
+@pytest.mark.asyncio
+async def test_bitbucket_provider_implements_ci_provider_protocol():
+    from app.models import ProviderType, Repository
+    from app.providers import CIProvider
+    from app.providers.bitbucket import BitbucketProvider
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/bitbucket-pipelines.yml"):
+            return httpx.Response(
+                200,
+                text="pipelines:\n  default:\n    - step:\n        script: [echo ok]",
+            )
+        return httpx.Response(404)
+
+    async with BitbucketProvider(make_settings(), transport=httpx.MockTransport(handler)) as prov:
+        assert isinstance(prov, CIProvider)
+        assert prov.provider_type == ProviderType.BITBUCKET
+        repo = Repository(
+            provider=ProviderType.BITBUCKET,
+            slug="svc-auth",
+            name="Auth Service",
+            mainbranch="main",
+        )
+        assert await prov.probe_has_pipelines(repo) is True
+        parsed, err = await prov.get_trigger_metadata(repo, "main")
+        assert err is None
+        assert parsed.has_default is True

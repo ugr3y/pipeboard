@@ -1,0 +1,639 @@
+"""Phase 4 UI tests: unified multi-provider dashboard, trigger modal, and logs drawer."""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
+
+import httpx
+import pytest
+
+from app.config import Settings
+from app.main import create_app
+from app.models import PipelineRun, PipelineStatus, ProviderType, Repository
+from tests.conftest import make_settings
+from tests.test_routes import _mock_bitbucket_transport, _mock_github_transport
+
+GH_KEY = "github%3Aocto-org%2Fsvc-api"
+BB_KEY = "bitbucket%3Aapi-service"
+
+BB_REPO = Repository(
+    provider=ProviderType.BITBUCKET,
+    slug="api-service",
+    name="API Service",
+    owner="acme-workspace",
+    full_name="acme-workspace/api-service",
+    web_url="https://bitbucket.org/acme-workspace/api-service",
+    has_pipelines=True,
+)
+GH_REPO = Repository(
+    provider=ProviderType.GITHUB,
+    slug="svc-api",
+    name="svc-api",
+    owner="octo-org",
+    full_name="octo-org/svc-api",
+    web_url="https://github.com/octo-org/svc-api",
+    has_pipelines=True,
+)
+
+
+def _bb_run(**overrides: object) -> PipelineRun:
+    data: dict[str, object] = {
+        "uuid": "{p-1}",
+        "provider": ProviderType.BITBUCKET,
+        "repo_key": BB_REPO.repo_key,
+        "repo_slug": "api-service",
+        "build_number": 54,
+        "status": PipelineStatus.SUCCESSFUL,
+        "ref_type": "branch",
+        "ref_name": "main",
+        "commit_hash": "abc1234def",
+        "commit_message": "Bitbucket commit",
+        "created_on": "2026-11-28T09:00:00Z",
+    }
+    data.update(overrides)
+    return PipelineRun.model_validate(data)
+
+
+def _gh_run(**overrides: object) -> PipelineRun:
+    data: dict[str, object] = {
+        "uuid": "gh:9001",
+        "provider": ProviderType.GITHUB,
+        "repo_key": GH_REPO.repo_key,
+        "repo_slug": "svc-api",
+        "build_number": 42,
+        "status": PipelineStatus.FAILED,
+        "ref_name": "main",
+        "workflow_id": "101",
+        "workflow_name": "Deploy Service",
+        "run_url": "https://github.com/octo-org/svc-api/actions/runs/9001",
+        "commit_hash": "deadbeef1234",
+        "commit_message": "Ship v2",
+        "creator_name": "octocat",
+        "created_on": "2026-11-28T09:00:00Z",
+    }
+    data.update(overrides)
+    return PipelineRun.model_validate(data)
+
+
+def _hybrid_settings(**overrides: object) -> Settings:
+    return make_settings(
+        github_token="ghp_test",
+        github_owner="octo-org",
+        github_owner_type="org",
+        **overrides,
+    )
+
+
+def _github_settings(**overrides: object) -> Settings:
+    return Settings(
+        _env_file=None,
+        github_token="ghp_only_test",
+        github_owner="octo-org",
+        github_owner_type="org",
+        database_path=":memory:",
+        **overrides,
+    )  # type: ignore[arg-type]
+
+
+@asynccontextmanager
+async def _client(
+    settings: Settings,
+    *,
+    repos: list[Repository] = (),  # type: ignore[assignment]
+    runs: list[PipelineRun] = (),  # type: ignore[assignment]
+    github_transport: httpx.MockTransport | None = None,
+    bitbucket_transport: httpx.MockTransport | None = None,
+) -> AsyncIterator[tuple[httpx.AsyncClient, object]]:
+    app = create_app(
+        settings=settings,
+        start_poller=False,
+        github_transport=github_transport or _mock_github_transport(),
+        bitbucket_transport=bitbucket_transport or _mock_bitbucket_transport(),
+    )
+    async with app.router.lifespan_context(app):
+        app.state.poller.async_refresh_delay = 0.0
+        if repos:
+            await app.state.db.upsert_repositories(list(repos))
+        if runs:
+            await app.state.db.upsert_pipelines(list(runs))
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            yield client, app
+
+
+def _row_for(html: str, repo_key: str) -> str:
+    match = re.search(
+        rf'<tr[^>]*data-repo-key="{re.escape(repo_key)}".*?</tr>', html, re.DOTALL
+    )
+    assert match is not None, f"row for {repo_key} not found"
+    return match.group(0)
+
+
+# ---------------------------------------------------------------------------
+# Dashboard
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_hybrid_dashboard_shows_sources_provider_filter_and_badges():
+    async with _client(
+        _hybrid_settings(),
+        repos=[BB_REPO, GH_REPO],
+        runs=[_bb_run(), _gh_run()],
+    ) as (client, _):
+        resp = await client.get("/")
+        assert resp.status_code == 200
+        html = resp.text
+
+        # Header source pills & combined title
+        assert 'data-source-pill="bitbucket"' in html
+        assert 'data-source-pill="github"' in html
+        assert "acme-workspace" in html and "octo-org" in html
+        assert "Bitbucket Pipelines &amp; GitHub Actions Dashboard" in html
+
+        # Provider filter wired into #filter-form
+        assert 'id="filter-provider-input" name="provider" value="all"' in html
+        for val in ("all", "bitbucket", "github"):
+            assert f'data-provider-pill="{val}"' in html
+
+        # Rows: provider badges, provider-specific links, repo_key URLs
+        bb_row = _row_for(html, "bitbucket:api-service")
+        gh_row = _row_for(html, "github:octo-org/svc-api")
+        assert 'data-provider-badge="bitbucket"' in bb_row
+        assert 'data-provider-badge="github"' in gh_row
+
+        assert 'href="https://bitbucket.org/acme-workspace/api-service/pipelines"' in bb_row
+        bb_commit = "https://bitbucket.org/acme-workspace/api-service/commits/abc1234def"
+        assert f'href="{bb_commit}"' in bb_row
+        assert f'hx-get="/partials/repos/{BB_KEY}/logs-modal"' in bb_row
+
+        assert 'href="https://github.com/octo-org/svc-api/actions"' in gh_row
+        assert 'href="https://github.com/octo-org/svc-api/commit/deadbeef1234"' in gh_row
+        assert 'href="https://github.com/octo-org/svc-api/actions/runs/9001"' in gh_row
+        assert f'hx-get="/partials/repos/{GH_KEY}/logs-modal"' in gh_row
+        assert "octo-org/svc-api" in gh_row
+
+        # Workflow badge only on GitHub rows
+        assert "data-workflow-badge" in gh_row and "Deploy Service" in gh_row
+        assert "data-workflow-badge" not in bb_row
+
+        # GitHub Re-run is a native rerun of the displayed run; Bitbucket unchanged
+        assert f'hx-post="/api/repos/{GH_KEY}/rerun?pipeline_uuid=gh%3A9001"' in gh_row
+        assert "Run workflow…" in gh_row
+        assert f'hx-post="/api/repos/{BB_KEY}/rerun"' in bb_row
+        assert "Trigger…" in bb_row
+
+
+@pytest.mark.asyncio
+async def test_provider_filter_limits_rows_and_ignores_unknown_values():
+    async with _client(
+        _hybrid_settings(),
+        repos=[BB_REPO, GH_REPO],
+        runs=[_bb_run(), _gh_run()],
+    ) as (client, _):
+        gh_only = await client.get("/partials/pipelines", params={"provider": "github"})
+        assert 'data-repo-key="github:octo-org/svc-api"' in gh_only.text
+        assert 'data-repo-key="bitbucket:api-service"' not in gh_only.text
+
+        bb_only = await client.get("/partials/pipelines", params={"provider": "bitbucket"})
+        assert 'data-repo-key="bitbucket:api-service"' in bb_only.text
+        assert 'data-repo-key="github:octo-org/svc-api"' not in bb_only.text
+
+        dashboard = await client.get("/", params={"provider": "github"})
+        assert 'id="filter-provider-input" name="provider" value="github"' in dashboard.text
+        assert 'data-repo-key="bitbucket:api-service"' not in dashboard.text
+
+        bogus = await client.get("/", params={"provider": "gitlab"})
+        assert 'id="filter-provider-input" name="provider" value="all"' in bogus.text
+        assert 'data-repo-key="bitbucket:api-service"' in bogus.text
+        assert 'data-repo-key="github:octo-org/svc-api"' in bogus.text
+
+
+def _datalist_options(html: str, *, oob: bool) -> list[str]:
+    attr = r'\s+hx-swap-oob="true"' if oob else ""
+    match = re.search(rf'<datalist id="known-branches"{attr}>(.*?)</datalist>', html, re.DOTALL)
+    assert match is not None
+    return re.findall(r'<option value="([^"]*)">', match.group(1))
+
+
+@pytest.mark.asyncio
+async def test_branch_suggestions_follow_provider_filter():
+    async with _client(
+        _hybrid_settings(),
+        repos=[BB_REPO, GH_REPO],
+        runs=[_bb_run(ref_name="bb-only"), _gh_run(ref_name="gh-only")],
+    ) as (client, _):
+        dashboard = await client.get("/")
+        assert _datalist_options(dashboard.text, oob=False) == ["bb-only", "gh-only"]
+
+        gh = await client.get("/partials/pipelines", params={"provider": "github"})
+        assert _datalist_options(gh.text, oob=True) == ["gh-only"]
+
+        bb = await client.get("/partials/pipelines", params={"provider": "bitbucket"})
+        assert _datalist_options(bb.text, oob=True) == ["bb-only"]
+
+        everything = await client.get("/partials/pipelines", params={"provider": "all"})
+        assert _datalist_options(everything.text, oob=True) == ["bb-only", "gh-only"]
+
+
+@pytest.mark.asyncio
+async def test_single_provider_dashboard_hides_filter_and_badges():
+    async with _client(make_settings(), repos=[BB_REPO], runs=[_bb_run()]) as (client, _):
+        html = (await client.get("/")).text
+        assert "filter-provider-input" not in html
+        assert "data-provider-badge" not in html
+        assert 'data-source-pill="github"' not in html
+        assert "Bitbucket Pipelines Dashboard" in html
+
+    async with _client(_github_settings(), repos=[GH_REPO], runs=[_gh_run()]) as (client, _):
+        html = (await client.get("/")).text
+        assert "filter-provider-input" not in html
+        assert "data-provider-badge" not in html
+        assert 'data-source-pill="bitbucket"' not in html
+        assert "GitHub Actions Dashboard" in html
+        assert "<title>PipeBoard · octo-org</title>" in html
+
+
+@pytest.mark.asyncio
+async def test_github_without_owner_shows_all_accessible_pill():
+    settings = Settings(
+        _env_file=None, github_token="ghp_x", database_path=":memory:"
+    )  # type: ignore[call-arg]
+    async with _client(settings) as (client, _):
+        html = (await client.get("/")).text
+        assert "GitHub · all accessible" in html
+        assert ".github/workflows/*.yml" in html
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_banners_name_each_provider():
+    until = (datetime.now(UTC) + timedelta(minutes=10)).isoformat()
+    async with _client(_hybrid_settings(), repos=[BB_REPO, GH_REPO]) as (client, app):
+        await app.state.db.set_state("rate_limit_until:github", until)
+        await app.state.db.set_state("last_sync_error", "bitbucket: <b>boom</b>")
+
+        for resp in (await client.get("/"), await client.get("/partials/pipelines")):
+            html = resp.text
+            assert 'data-rate-limit-banner="github"' in html
+            assert 'data-rate-limit-banner="bitbucket"' not in html
+            assert "GitHub</span> API rate limit active" in html
+            # Sync warnings are escaped and still shown alongside rate limits
+            assert "Sync warning: bitbucket: &lt;b&gt;boom&lt;/b&gt;" in html
+
+        oob = (await client.get("/partials/pipelines")).text
+        assert re.search(r'<div id="status-banner" hx-swap-oob="true"', oob)
+        assert re.search(r'<div id="header-stats" hx-swap-oob="true"', oob)
+
+
+@pytest.mark.asyncio
+async def test_dashboard_escapes_workflow_names():
+    payload = '"><script>alert(1)</script>'
+    async with _client(
+        _github_settings(), repos=[GH_REPO], runs=[_gh_run(workflow_name=payload)]
+    ) as (client, _):
+        html = (await client.get("/")).text
+        assert "<script>alert(1)</script>" not in html
+        assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html
+
+
+@pytest.mark.asyncio
+async def test_read_only_hides_github_actions():
+    async with _client(
+        _github_settings(read_only_mode=True), repos=[GH_REPO], runs=[_gh_run()]
+    ) as (client, _):
+        html = (await client.get("/")).text
+        assert "/rerun" not in html
+        assert "trigger-modal" not in html
+
+
+# ---------------------------------------------------------------------------
+# Trigger modal
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_github_trigger_modal_requires_workflow_and_renders_typed_inputs():
+    async with _client(_github_settings(), repos=[GH_REPO]) as (client, _):
+        resp = await client.get(f"/partials/repos/{GH_KEY}/trigger-modal")
+        assert resp.status_code == 200
+        html = resp.text
+
+        assert "Run Workflow" in html
+        assert f'hx-post="/api/repos/{GH_KEY}/trigger"' in html
+        assert f'hx-get="/partials/repos/{GH_KEY}/trigger-vars"' in html
+        assert "Default / Branch Pipeline" not in html
+        assert "+ Add Variable" not in html
+        assert 'data-supports-adhoc="false"' in html
+        assert 'data-supports-secured="false"' in html
+        assert re.search(r'<select\s+id="custom-pipeline-select"[^>]*required', html, re.DOTALL)
+        # Single dispatchable workflow is preselected by ID
+        assert re.search(r'<option value="101"\s+selected>', html)
+        assert "deploy.yml" in html
+
+        match = re.search(
+            r'<script id="custom-vars-data" type="application/json">(.*?)</script>',
+            html,
+            re.DOTALL,
+        )
+        assert match is not None
+        inputs = {v["name"]: v for v in json.loads(match.group(1))["101"]}
+        assert inputs["environment"]["input_type"] == "choice"
+        assert inputs["environment"]["allowed_values"] == ["staging", "production"]
+        assert inputs["environment"]["description"] == "Target environment"
+        assert inputs["dry_run"]["input_type"] == "boolean"
+        assert inputs["dry_run"]["allowed_values"] == ["false", "true"]
+
+
+@pytest.mark.asyncio
+async def test_github_trigger_vars_without_dispatch_workflows_shows_notice():
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/repos/octo-org/svc-api/actions/workflows":
+            return httpx.Response(200, json={"workflows": []})
+        return httpx.Response(404)
+
+    async with _client(
+        _github_settings(), repos=[GH_REPO], github_transport=httpx.MockTransport(handler)
+    ) as (client, _):
+        resp = await client.get(
+            f"/partials/repos/{GH_KEY}/trigger-vars", params={"branch": "main"}
+        )
+        assert resp.status_code == 200
+        assert "data-no-dispatch-workflows" in resp.text
+        assert re.search(r'<option value="" disabled\s+selected>', resp.text)
+
+
+@pytest.mark.asyncio
+async def test_bitbucket_trigger_modal_keeps_existing_ux():
+    async with _client(make_settings(), repos=[BB_REPO]) as (client, _):
+        html = (await client.get(f"/partials/repos/{BB_KEY}/trigger-modal")).text
+        assert "Trigger Pipeline" in html
+        assert "Default / Branch Pipeline" in html
+        assert "+ Add Variable" in html
+        assert 'data-supports-adhoc="true"' in html
+        assert 'data-supports-secured="true"' in html
+        assert '<option value="deploy"' in html
+        assert f'hx-post="/api/repos/{BB_KEY}/trigger"' in html
+
+        preselected = await client.get(
+            f"/partials/repos/{BB_KEY}/trigger-modal",
+            params={"branch": "main", "custom_pipeline": "deploy"},
+        )
+        assert re.search(r'<option value="deploy"\s+selected>', preselected.text)
+
+
+# ---------------------------------------------------------------------------
+# Logs drawer
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_github_logs_modal_links_to_run_and_uses_repo_key():
+    async with _client(_github_settings(), repos=[GH_REPO], runs=[_gh_run()]) as (client, _):
+        html = (await client.get(f"/partials/repos/{GH_KEY}/logs-modal")).text
+        assert "Run History &amp; Job Logs" in html
+        assert "Open in GitHub ↗" in html
+        assert 'href="https://github.com/octo-org/svc-api/actions/runs/9001"' in html
+        assert f"/partials/repos/{GH_KEY}/pipelines/gh%3A9001/steps" in html
+        assert f"/partials/repos/{GH_KEY}/pipelines/gh%3A9001/steps/7001/log" in html
+        assert "Run #42" in html
+        assert "build-and-test" in html
+
+        steps = await client.get(f"/partials/repos/{GH_KEY}/pipelines/gh%3A9001/steps")
+        assert steps.status_code == 200
+        assert re.search(r'<a\s+id="logs-open-external"\s+hx-swap-oob="true"', steps.text)
+
+
+@pytest.mark.asyncio
+async def test_bitbucket_logs_modal_links_to_bitbucket():
+    async with _client(make_settings(), repos=[BB_REPO], runs=[_bb_run()]) as (client, _):
+        html = (await client.get(f"/partials/repos/{BB_KEY}/logs-modal")).text
+        assert "Build History &amp; Step Logs" in html
+        assert "Open in Bitbucket ↗" in html
+        assert 'href="https://bitbucket.org/acme-workspace/api-service/pipelines"' in html
+        assert "Build #54" in html
+
+
+def _github_job_transport(
+    *,
+    job_status: str,
+    completed_at: str | None,
+    log_status: int,
+    jobs_response: httpx.Response | None = None,
+) -> httpx.MockTransport:
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/repos/octo-org/svc-api/actions/runs/9001/jobs":
+            if jobs_response is not None:
+                return jobs_response
+            job: dict[str, object] = {
+                "id": 7001,
+                "name": "build-and-test",
+                "status": job_status,
+                "conclusion": "success" if job_status == "completed" else None,
+                "started_at": "2026-11-28T09:00:05Z",
+                "completed_at": completed_at,
+            }
+            return httpx.Response(200, json={"jobs": [job]})
+        if path == "/repos/octo-org/svc-api/actions/jobs/7001/logs":
+            if log_status == 302:
+                return httpx.Response(
+                    302,
+                    headers={"Location": "https://pipelines.actions.githubusercontent.com/x"},
+                )
+            return httpx.Response(log_status)
+        if request.url.host == "pipelines.actions.githubusercontent.com":
+            return httpx.Response(200, text="Job succeeded!\n")
+        return httpx.Response(404)
+
+    return httpx.MockTransport(handler)
+
+
+LOG_URL = f"/partials/repos/{GH_KEY}/pipelines/gh%3A9001/steps/7001/log"
+
+
+@pytest.mark.asyncio
+async def test_github_running_job_shows_waiting_notice_and_polls():
+    transport = _github_job_transport(job_status="in_progress", completed_at=None, log_status=404)
+    async with _client(_github_settings(), repos=[GH_REPO], github_transport=transport) as (
+        client,
+        _,
+    ):
+        html = (await client.get(LOG_URL, params={"active": "true", "step_name": "build"})).text
+        assert "data-awaiting-log" in html
+        assert "Waiting for job to finish" in html
+        assert "GitHub publishes job logs once the job finishes" in html
+        assert 'hx-trigger="every 5s"' in html
+        assert "Live tail" not in html
+
+
+@pytest.mark.asyncio
+async def test_github_finished_job_stops_polling():
+    # Log available: render it and stop polling even though the tab was opened as active.
+    transport = _github_job_transport(
+        job_status="completed", completed_at="2026-11-28T09:00:45Z", log_status=302
+    )
+    async with _client(_github_settings(), repos=[GH_REPO], github_transport=transport) as (
+        client,
+        _,
+    ):
+        html = (await client.get(LOG_URL, params={"active": "true"})).text
+        assert "Job succeeded!" in html
+        assert "hx-trigger" not in html
+        assert "data-awaiting-log" not in html
+
+    # Job finished long ago with no log (expired/skipped): stop polling.
+    transport = _github_job_transport(
+        job_status="completed", completed_at="2026-11-28T09:00:45Z", log_status=410
+    )
+    async with _client(_github_settings(), repos=[GH_REPO], github_transport=transport) as (
+        client,
+        _,
+    ):
+        html = (await client.get(LOG_URL, params={"active": "true"})).text
+        assert "hx-trigger" not in html
+        assert "No log output available for this job." in html
+
+    # Job just finished: GitHub may still be publishing the log, keep waiting briefly.
+    just_now = (datetime.now(UTC) - timedelta(seconds=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    transport = _github_job_transport(
+        job_status="completed", completed_at=just_now, log_status=404
+    )
+    async with _client(_github_settings(), repos=[GH_REPO], github_transport=transport) as (
+        client,
+        _,
+    ):
+        html = (await client.get(LOG_URL, params={"active": "true"})).text
+        assert "data-awaiting-log" in html
+        assert 'hx-trigger="every 5s"' in html
+
+
+@pytest.mark.asyncio
+async def test_bitbucket_active_step_keeps_live_tail():
+    async with _client(make_settings(), repos=[BB_REPO]) as (client, _):
+        html = (
+            await client.get(
+                f"/partials/repos/{BB_KEY}/pipelines/%7Bp-1%7D/steps/%7Bstep-1%7D/log",
+                params={"active": "true"},
+            )
+        ).text
+        assert "Live tail (4s)" in html
+        assert 'hx-trigger="every 4s"' in html
+        assert "All checks passed!" in html
+
+
+@pytest.mark.parametrize(
+    ("jobs_response", "expected_error"),
+    [
+        (httpx.Response(404, json={"message": "Not Found"}), "Not Found"),
+        (
+            httpx.Response(429, headers={"Retry-After": "60"}, json={"message": "slow down"}),
+            "rate limit",
+        ),
+    ],
+    ids=["missing-run", "rate-limited"],
+)
+@pytest.mark.asyncio
+async def test_github_empty_log_with_job_lookup_error_stops_polling(
+    jobs_response: httpx.Response, expected_error: str
+):
+    transport = _github_job_transport(
+        job_status="in_progress",
+        completed_at=None,
+        log_status=404,
+        jobs_response=jobs_response,
+    )
+    async with _client(_github_settings(), repos=[GH_REPO], github_transport=transport) as (
+        client,
+        app,
+    ):
+        app.state.providers[ProviderType.GITHUB].max_retries = 0
+        html = (await client.get(LOG_URL, params={"active": "true"})).text
+        assert "Failed to fetch log:" in html
+        assert expected_error.lower() in html.lower()
+        assert "hx-trigger" not in html
+        assert "data-awaiting-log" not in html
+        assert "still running" not in html
+
+
+@pytest.mark.asyncio
+async def test_recently_finished_github_job_opens_in_waiting_mode():
+    just_now = (datetime.now(UTC) - timedelta(seconds=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    transport = _github_job_transport(
+        job_status="completed", completed_at=just_now, log_status=404
+    )
+    async with _client(_github_settings(), repos=[GH_REPO], runs=[_gh_run()],
+                       github_transport=transport) as (client, _):
+        # The drawer opens the just-finished job's log viewer in polling mode...
+        modal = (await client.get(f"/partials/repos/{GH_KEY}/logs-modal")).text
+        assert "steps/7001/log?step_name=build-and-test&amp;active=true" in modal
+        steps = (await client.get(f"/partials/repos/{GH_KEY}/pipelines/gh%3A9001/steps")).text
+        assert "steps/7001/log?step_name=build-and-test&amp;active=true" in steps
+
+        # ...and the viewer explains it is waiting for the log to be published.
+        html = (await client.get(LOG_URL, params={"active": "true"})).text
+        assert "This job has finished." in html
+        assert "Waiting for GitHub to publish the job log." in html
+        assert 'hx-trigger="every 5s"' in html
+
+
+@pytest.mark.asyncio
+async def test_long_finished_github_job_opens_without_polling():
+    async with _client(_github_settings(), repos=[GH_REPO], runs=[_gh_run()]) as (client, _):
+        modal = (await client.get(f"/partials/repos/{GH_KEY}/logs-modal")).text
+        assert "steps/7001/log?step_name=build-and-test&amp;active=false" in modal
+
+
+@pytest.mark.asyncio
+async def test_non_http_upstream_urls_are_not_rendered_as_links():
+    evil_repo = GH_REPO.model_copy(
+        update={"web_url": "javascript:alert(1)", "pipelines_url": "data:text/html,x"}
+    )
+    async with _client(
+        _github_settings(),
+        repos=[evil_repo],
+        runs=[_gh_run(run_url="javascript:alert(2)")],
+    ) as (client, _):
+        rows = (await client.get("/partials/pipelines")).text
+        logs = (await client.get(f"/partials/repos/{GH_KEY}/logs-modal")).text
+        for html in (rows, logs):
+            assert "javascript:" not in html
+            assert "data:text/html" not in html
+        assert 'id="logs-open-external"' in logs  # hidden placeholder keeps OOB target
+
+
+def test_safe_url_filter():
+    from app.templating import safe_url
+
+    assert safe_url("https://github.com/o/r") == "https://github.com/o/r"
+    assert safe_url("  http://ghes.local/o/r ") == "http://ghes.local/o/r"
+    for bad in (None, "", "javascript:alert(1)", "JaVaScRiPt:x", "data:text/html,x",
+                "//evil.example/x", "/relative", "https://", "java\tscript:x"):
+        assert safe_url(bad) == "", bad
+
+
+@pytest.mark.asyncio
+async def test_htmx_trigger_error_targets_modal_error_slot_as_html():
+    """Contract relied on by pipeboard.js's htmx:beforeSwap handler."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/dispatches"):
+            return httpx.Response(422, json={"message": "Unexpected inputs provided"})
+        return _mock_github_transport().handle_request(request)
+
+    async with _client(
+        _github_settings(), repos=[GH_REPO], github_transport=httpx.MockTransport(handler)
+    ) as (client, _):
+        modal = (await client.get(f"/partials/repos/{GH_KEY}/trigger-modal")).text
+        assert 'hx-target="#trigger-form-error"' in modal
+        resp = await client.post(
+            f"/api/repos/{GH_KEY}/trigger",
+            headers={"HX-Request": "true"},
+            data={"branch": "main", "custom_pipeline": "101"},
+        )
+        assert resp.status_code == 400
+        assert resp.headers["content-type"].startswith("text/html")
+        assert "Unexpected inputs provided" in resp.text

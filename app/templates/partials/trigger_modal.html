@@ -1,3 +1,5 @@
+{% set is_gh = repo.provider == "github" %}
+{% set repo_path = repo.repo_key | urlencode_path %}
 <dialog
   class="pb-dialog m-auto w-full max-w-xl p-4"
   aria-labelledby="trigger-modal-title"
@@ -7,9 +9,12 @@
     <div class="flex items-center justify-between border-b border-slate-800 px-5 py-4">
       <div>
         <h2 id="trigger-modal-title" class="text-base font-semibold text-white">
-          Trigger Pipeline
+          {% if is_gh %}Run Workflow{% else %}Trigger Pipeline{% endif %}
         </h2>
-        <p class="mt-0.5 font-mono text-xs text-sky-300">{{ repo.full_name or repo.slug }}</p>
+        <p class="mt-0.5 font-mono text-xs text-sky-300">
+          {{ repo.full_name or repo.slug }}
+          {% if provider_display_name %}<span class="ml-1 font-sans text-slate-500">· {{ provider_display_name }}</span>{% endif %}
+        </p>
       </div>
       <button
         type="button"
@@ -25,7 +30,7 @@
 
     <!-- Trigger Form -->
     <form
-      hx-post="/api/repos/{{ repo.slug }}/trigger"
+      hx-post="/api/repos/{{ repo_path }}/trigger"
       hx-target="#trigger-form-error"
       hx-swap="innerHTML"
       hx-indicator="#trigger-submit-spinner"
@@ -48,7 +53,7 @@
           id="trigger-branch-select"
           name="branch"
           required
-          hx-get="/partials/repos/{{ repo.slug }}/trigger-vars"
+          hx-get="/partials/repos/{{ repo_path }}/trigger-vars"
           hx-target="#trigger-vars-section"
           hx-swap="outerHTML"
           hx-include="[name='custom_pipeline']"
@@ -77,7 +82,7 @@
           class="inline-flex items-center gap-2 rounded-lg bg-sky-600 px-4 py-2 text-sm font-semibold text-white shadow-sm transition hover:bg-sky-500 focus:outline-none focus:ring-2 focus:ring-sky-500/50"
         >
           <span id="trigger-submit-spinner" class="htmx-indicator h-3.5 w-3.5 animate-spin rounded-full border-2 border-white/30 border-t-white"></span>
-          <span>Run Pipeline</span>
+          <span>{% if is_gh %}Run Workflow{% else %}Run Pipeline{% endif %}</span>
         </button>
       </div>
     </form>

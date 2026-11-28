@@ -4,19 +4,22 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from html import escape
 from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse, PlainTextResponse
 
-from app.bitbucket_client import BitbucketAPIError, BitbucketClient
 from app.config import Settings
 from app.database import Database
-from app.models import TriggerPipelineRequest, TriggerVariableInput
+from app.models import ProviderType, TriggerPipelineRequest, TriggerVariableInput, make_repo_key
 from app.poller import PipelinePoller
+from app.providers.base import ProviderAPIError, ProviderRateLimitError
+from app.routes._helpers import resolve_repo_and_provider
 from app.security import (
     require_dashboard_auth,
+    require_same_origin,
     require_writable,
     verify_basic_credentials,
     verify_webhook_signature,
@@ -25,6 +28,8 @@ from app.security import (
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api", tags=["api"])
+
+_GITHUB_REFRESH_EVENTS = frozenset({"workflow_run", "workflow_job", "push"})
 
 
 def _is_htmx(request: Request) -> bool:
@@ -70,13 +75,42 @@ async def _parse_trigger_request(request: Request) -> TriggerPipelineRequest:
     )
 
 
-@router.post("/sync", dependencies=[Depends(require_dashboard_auth)])
+@router.post("/sync", dependencies=[Depends(require_dashboard_auth), Depends(require_same_origin)])
 async def sync_now(request: Request) -> Response:
-    """Trigger an immediate workspace repository and pipeline sync."""
+    """Trigger an immediate repository and pipeline sync across all configured providers."""
     poller: PipelinePoller = request.app.state.poller
     try:
         result = await poller.sync_all()
-    except BitbucketAPIError as exc:
+    except ProviderRateLimitError as exc:
+        if _is_htmx(request):
+            toast_msg = (
+                exc.message
+                if exc.message.lower().startswith("sync ")
+                else f"Sync error: {exc.message}"
+            )
+            return Response(
+                status_code=status.HTTP_200_OK,
+                headers={
+                    "HX-Trigger": json.dumps(
+                        {
+                            "refresh-pipelines": True,
+                            "show-toast": {
+                                "message": toast_msg,
+                                "type": "error",
+                            },
+                        }
+                    )
+                },
+            )
+        headers: dict[str, str] = {}
+        if exc.retry_after is not None:
+            headers["Retry-After"] = str(max(1, math.ceil(exc.retry_after)))
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=exc.message,
+            headers=headers or None,
+        ) from exc
+    except ProviderAPIError as exc:
         if _is_htmx(request):
             return Response(
                 status_code=status.HTTP_200_OK,
@@ -95,6 +129,25 @@ async def sync_now(request: Request) -> Response:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=exc.message) from exc
 
     if _is_htmx(request):
+        db: Database = request.app.state.db
+        sync_warning = await db.get_state("last_sync_error")
+        skipped_providers: list[str] = result.get("skipped_providers") or []
+        incomplete_providers: list[str] = result.get("incomplete_providers") or []
+        notes: list[str] = []
+        if skipped_providers:
+            notes.append(f"skipped rate-limited: {', '.join(skipped_providers)}")
+        if incomplete_providers:
+            notes.append(f"incomplete discovery: {', '.join(incomplete_providers)}")
+        if sync_warning and not incomplete_providers:
+            notes.append("with warnings")
+        if notes:
+            toast_message = (
+                f"Synced {result['refreshed']} pipeline repositories ({'; '.join(notes)})."
+            )
+            toast_type = "error"
+        else:
+            toast_message = f"Synced {result['refreshed']} pipeline repositories."
+            toast_type = "success"
         return Response(
             status_code=status.HTTP_204_NO_CONTENT,
             headers={
@@ -102,8 +155,8 @@ async def sync_now(request: Request) -> Response:
                     {
                         "refresh-pipelines": True,
                         "show-toast": {
-                            "message": f"Synced {result['refreshed']} pipeline repositories.",
-                            "type": "success",
+                            "message": toast_message,
+                            "type": toast_type,
                         },
                     }
                 )
@@ -113,29 +166,28 @@ async def sync_now(request: Request) -> Response:
 
 
 @router.post(
-    "/repos/{repo_slug}/trigger",
-    dependencies=[Depends(require_dashboard_auth), Depends(require_writable)],
+    "/repos/{repo_key:path}/trigger",
+    dependencies=[
+        Depends(require_dashboard_auth),
+        Depends(require_same_origin),
+        Depends(require_writable),
+    ],
 )
 async def trigger_pipeline(
-    repo_slug: str,
+    repo_key: str,
     request: Request,
     background_tasks: BackgroundTasks,
 ) -> Response:
-    """Trigger a default/branch or custom pipeline on Bitbucket Cloud."""
-    client: BitbucketClient = request.app.state.bitbucket_client
+    """Trigger a pipeline (Bitbucket) or workflow_dispatch workflow (GitHub)."""
     db: Database = request.app.state.db
     poller: PipelinePoller = request.app.state.poller
 
+    repo, provider, exists_in_db = await resolve_repo_and_provider(request, repo_key)
     trigger_req = await _parse_trigger_request(request)
 
     try:
-        run = await client.trigger_pipeline(
-            repo_slug=repo_slug,
-            branch=trigger_req.branch,
-            custom_pipeline=trigger_req.custom_pipeline,
-            variables=trigger_req.variables,
-        )
-    except BitbucketAPIError as exc:
+        run = await provider.trigger_pipeline(repo, trigger_req)
+    except ProviderAPIError as exc:
         if _is_htmx(request):
             return Response(
                 content=(
@@ -148,19 +200,52 @@ async def trigger_pipeline(
             )
         raise HTTPException(status_code=exc.status_code or 502, detail=exc.message) from exc
 
-    repo = await db.get_repository(repo_slug)
-    if repo is not None:
-        await db.upsert_pipelines([run])
-        await db.update_repo_poll_state(repo_slug, is_active_run=True)
+    if run is not None:
+        if exists_in_db:
+            await db.upsert_pipelines([run])
+            await db.update_repo_poll_state(repo.repo_key, is_active_run=True)
 
-    background_tasks.add_task(poller.refresh_repo, repo_slug)
+        background_tasks.add_task(poller.refresh_repo, repo.repo_key)
+
+        if _is_htmx(request):
+            label = (
+                f"custom:{trigger_req.custom_pipeline}"
+                if trigger_req.custom_pipeline
+                else trigger_req.branch
+            )
+            return Response(
+                status_code=status.HTTP_204_NO_CONTENT,
+                headers={
+                    "HX-Trigger": json.dumps(
+                        {
+                            "refresh-pipelines": True,
+                            "close-modal": True,
+                            "show-toast": {
+                                "message": (
+                                    f"Triggered #{run.build_number} on {repo.slug} ({label})"
+                                ),
+                                "type": "success",
+                            },
+                        }
+                    )
+                },
+            )
+
+        return JSONResponse(run.model_dump(), status_code=status.HTTP_201_CREATED)
+
+    # Asynchronous dispatch (e.g., GitHub Actions 204 No Content).
+    if exists_in_db:
+        await db.update_repo_poll_state(repo.repo_key, is_active_run=True)
+
+    background_tasks.add_task(
+        poller.refresh_repo,
+        repo.repo_key,
+        delay_seconds=poller.async_refresh_delay,
+    )
 
     if _is_htmx(request):
-        label = (
-            f"custom:{trigger_req.custom_pipeline}"
-            if trigger_req.custom_pipeline
-            else trigger_req.branch
-        )
+        display_repo = repo.full_name or repo.slug
+        label = trigger_req.custom_pipeline or trigger_req.branch
         return Response(
             status_code=status.HTTP_204_NO_CONTENT,
             headers={
@@ -169,7 +254,10 @@ async def trigger_pipeline(
                         "refresh-pipelines": True,
                         "close-modal": True,
                         "show-toast": {
-                            "message": f"Triggered #{run.build_number} on {repo_slug} ({label})",
+                            "message": (
+                                f"Workflow dispatch queued on {display_repo} ({label}); "
+                                "refreshing shortly."
+                            ),
                             "type": "success",
                         },
                     }
@@ -177,48 +265,55 @@ async def trigger_pipeline(
             },
         )
 
-    return JSONResponse(run.model_dump(), status_code=status.HTTP_201_CREATED)
+    return JSONResponse(
+        {
+            "status": "queued",
+            "provider": repo.provider.value,
+            "repo_key": repo.repo_key,
+            "branch": trigger_req.branch,
+            "workflow": trigger_req.custom_pipeline,
+            "message": "Workflow dispatch queued; run details will appear shortly.",
+        },
+        status_code=status.HTTP_202_ACCEPTED,
+    )
 
 
 @router.post(
-    "/repos/{repo_slug}/rerun",
-    dependencies=[Depends(require_dashboard_auth), Depends(require_writable)],
+    "/repos/{repo_key:path}/rerun",
+    dependencies=[
+        Depends(require_dashboard_auth),
+        Depends(require_same_origin),
+        Depends(require_writable),
+    ],
 )
 async def rerun_pipeline(
-    repo_slug: str,
+    repo_key: str,
     request: Request,
     background_tasks: BackgroundTasks,
     pipeline_uuid: str | None = None,
 ) -> Response:
     """Re-run a previous pipeline execution (latest cached run if pipeline_uuid is omitted)."""
     db: Database = request.app.state.db
-    client: BitbucketClient = request.app.state.bitbucket_client
     poller: PipelinePoller = request.app.state.poller
+
+    repo, provider, exists_in_db = await resolve_repo_and_provider(request, repo_key)
 
     target_run = None
     if pipeline_uuid:
-        target_run = await db.get_pipeline(repo_slug, pipeline_uuid)
+        target_run = await db.get_pipeline(repo.repo_key, pipeline_uuid)
     else:
-        recent = await db.get_recent_pipelines(repo_slug, limit=1)
+        recent = await db.get_recent_pipelines(repo.repo_key, limit=1)
         target_run = recent[0] if recent else None
 
-    if target_run is None:
-        repo = await db.get_repository(repo_slug)
-        if repo is None:
-            raise HTTPException(status_code=404, detail=f"Repository '{repo_slug}' not found.")
-        branch = repo.mainbranch or "main"
-        custom_pipeline = None
-    else:
-        branch = target_run.ref_name or "main"
-        custom_pipeline = target_run.selector_pattern if target_run.is_custom else None
+    if target_run is None and not exists_in_db:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Repository '{repo_key}' not found.",
+        )
 
     try:
-        run = await client.trigger_pipeline(
-            repo_slug=repo_slug,
-            branch=branch,
-            custom_pipeline=custom_pipeline,
-        )
-    except BitbucketAPIError as exc:
+        run = await provider.rerun_pipeline(repo, target_run)
+    except ProviderAPIError as exc:
         if _is_htmx(request):
             return Response(
                 status_code=status.HTTP_200_OK,
@@ -235,11 +330,43 @@ async def rerun_pipeline(
             )
         raise HTTPException(status_code=exc.status_code or 502, detail=exc.message) from exc
 
-    await db.upsert_pipelines([run])
-    await db.update_repo_poll_state(repo_slug, is_active_run=True)
-    background_tasks.add_task(poller.refresh_repo, repo_slug)
+    if run is not None:
+        if exists_in_db:
+            await db.upsert_pipelines([run])
+            await db.update_repo_poll_state(repo.repo_key, is_active_run=True)
+        background_tasks.add_task(poller.refresh_repo, repo.repo_key)
+
+        if _is_htmx(request):
+            branch = run.ref_name or repo.mainbranch or "main"
+            return Response(
+                status_code=status.HTTP_204_NO_CONTENT,
+                headers={
+                    "HX-Trigger": json.dumps(
+                        {
+                            "refresh-pipelines": True,
+                            "show-toast": {
+                                "message": (
+                                    f"Re-ran {repo.slug} ({branch}) as build #{run.build_number}"
+                                ),
+                                "type": "success",
+                            },
+                        }
+                    )
+                },
+            )
+        return JSONResponse(run.model_dump(), status_code=status.HTTP_201_CREATED)
+
+    # Asynchronous native re-run (e.g., GitHub Actions).
+    if exists_in_db:
+        await db.update_repo_poll_state(repo.repo_key, is_active_run=True)
+    background_tasks.add_task(
+        poller.refresh_repo,
+        repo.repo_key,
+        delay_seconds=poller.async_refresh_delay,
+    )
 
     if _is_htmx(request):
+        display_repo = repo.full_name or repo.slug
         return Response(
             status_code=status.HTTP_204_NO_CONTENT,
             headers={
@@ -248,7 +375,7 @@ async def rerun_pipeline(
                         "refresh-pipelines": True,
                         "show-toast": {
                             "message": (
-                                f"Re-ran {repo_slug} ({branch}) as build #{run.build_number}"
+                                f"Workflow re-run queued for {display_repo}; refreshing shortly."
                             ),
                             "type": "success",
                         },
@@ -256,40 +383,54 @@ async def rerun_pipeline(
                 )
             },
         )
-    return JSONResponse(run.model_dump(), status_code=status.HTTP_201_CREATED)
+
+    return JSONResponse(
+        {
+            "status": "queued",
+            "provider": repo.provider.value,
+            "repo_key": repo.repo_key,
+            "run_uuid": target_run.uuid if target_run else None,
+            "message": "Workflow re-run queued; status will update shortly.",
+        },
+        status_code=status.HTTP_202_ACCEPTED,
+    )
 
 
 @router.get(
-    "/repos/{repo_slug}/pipelines/{pipeline_uuid}/steps",
-    dependencies=[Depends(require_dashboard_auth)],
-)
-async def list_steps(repo_slug: str, pipeline_uuid: str, request: Request) -> list[dict[str, Any]]:
-    """Return JSON steps for a pipeline execution."""
-    client: BitbucketClient = request.app.state.bitbucket_client
-    try:
-        steps = await client.list_pipeline_steps(repo_slug, pipeline_uuid)
-    except BitbucketAPIError as exc:
-        raise HTTPException(status_code=exc.status_code or 502, detail=exc.message) from exc
-    return [step.model_dump() for step in steps]
-
-
-@router.get(
-    "/repos/{repo_slug}/pipelines/{pipeline_uuid}/steps/{step_uuid}/log",
+    "/repos/{repo_key:path}/pipelines/{pipeline_uuid}/steps/{step_uuid}/log",
     dependencies=[Depends(require_dashboard_auth)],
 )
 async def get_step_log(
-    repo_slug: str,
+    repo_key: str,
     pipeline_uuid: str,
     step_uuid: str,
     request: Request,
 ) -> PlainTextResponse:
-    """Return plain-text terminal log output for a pipeline step."""
-    client: BitbucketClient = request.app.state.bitbucket_client
+    """Return plain-text terminal log output for a pipeline step or GitHub job."""
+    repo, provider, _ = await resolve_repo_and_provider(request, repo_key)
     try:
-        log_text = await client.get_step_log(repo_slug, pipeline_uuid, step_uuid)
-    except BitbucketAPIError as exc:
+        log_text = await provider.get_step_log(repo, pipeline_uuid, step_uuid)
+    except ProviderAPIError as exc:
         raise HTTPException(status_code=exc.status_code or 502, detail=exc.message) from exc
     return PlainTextResponse(log_text)
+
+
+@router.get(
+    "/repos/{repo_key:path}/pipelines/{pipeline_uuid}/steps",
+    dependencies=[Depends(require_dashboard_auth)],
+)
+async def list_steps(
+    repo_key: str,
+    pipeline_uuid: str,
+    request: Request,
+) -> list[dict[str, Any]]:
+    """Return JSON steps (or GitHub jobs) for a pipeline execution."""
+    repo, provider, _ = await resolve_repo_and_provider(request, repo_key)
+    try:
+        steps = await provider.list_steps(repo, pipeline_uuid)
+    except ProviderAPIError as exc:
+        raise HTTPException(status_code=exc.status_code or 502, detail=exc.message) from exc
+    return [step.model_dump() for step in steps]
 
 
 @router.post("/webhooks/bitbucket", status_code=status.HTTP_202_ACCEPTED)
@@ -320,6 +461,9 @@ async def bitbucket_webhook(
             headers={"WWW-Authenticate": 'Basic realm="PipeBoard"'},
         )
 
+    if not settings.bitbucket_enabled:
+        return {"status": "ignored", "reason": "Bitbucket provider is not enabled."}
+
     try:
         payload = json.loads(raw_body.decode("utf-8")) if raw_body else {}
     except ValueError as exc:
@@ -339,7 +483,143 @@ async def bitbucket_webhook(
         return {"status": "ignored", "repo": repo_slug, "reason": "Excluded by REPO_FILTER_REGEX."}
 
     event_key = request.headers.get("X-Event-Key", "unknown")
+    repo_key = make_repo_key(ProviderType.BITBUCKET, str(repo_slug))
     logger.info("Received Bitbucket webhook (%s) for repository %s", event_key, repo_slug)
-    background_tasks.add_task(poller.refresh_repo, str(repo_slug), force_probe=True)
+    background_tasks.add_task(poller.refresh_repo, repo_key, force_probe=True)
 
     return {"status": "accepted", "event": event_key, "repo": repo_slug}
+
+
+@router.post("/webhooks/github")
+async def github_webhook(
+    request: Request,
+    background_tasks: BackgroundTasks,
+) -> JSONResponse:
+    """Receive GitHub Actions/push webhook events and refresh the affected repository."""
+    settings: Settings = request.app.state.settings
+    poller: PipelinePoller = request.app.state.poller
+
+    raw_body = await request.body()
+    secret = settings.effective_github_webhook_secret
+
+    if secret:
+        sig = request.headers.get("X-Hub-Signature-256")
+        if not verify_webhook_signature(raw_body, sig, secret):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid or missing GitHub webhook signature.",
+            )
+    elif settings.auth_enabled and not verify_basic_credentials(
+        request.headers.get("Authorization"),
+        settings,
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=(
+                "Authentication required (configure GITHUB_WEBHOOK_SECRET / "
+                "WEBHOOK_SECRET or send Basic Auth)."
+            ),
+            headers={"WWW-Authenticate": 'Basic realm="PipeBoard"'},
+        )
+
+    try:
+        payload = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid JSON webhook payload.") from exc
+
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Webhook payload must be a JSON object.")
+
+    event_name = request.headers.get("X-GitHub-Event", "").strip().lower()
+    if event_name == "ping":
+        return JSONResponse(
+            {"status": "ok", "event": "ping", "zen": payload.get("zen")},
+            status_code=status.HTTP_200_OK,
+        )
+
+    if not settings.github_enabled:
+        return JSONResponse(
+            {
+                "status": "ignored",
+                "event": event_name or "unknown",
+                "reason": "GitHub provider is not enabled.",
+            },
+            status_code=status.HTTP_202_ACCEPTED,
+        )
+
+    if event_name not in _GITHUB_REFRESH_EVENTS:
+        return JSONResponse(
+            {
+                "status": "ignored",
+                "event": event_name or "unknown",
+                "reason": "Unsupported GitHub event.",
+            },
+            status_code=status.HTTP_202_ACCEPTED,
+        )
+
+    repo_obj = payload.get("repository") or {}
+    if not isinstance(repo_obj, dict):
+        repo_obj = {}
+
+    full_name = str(repo_obj.get("full_name") or "").strip()
+    repo_name = str(repo_obj.get("name") or "").strip()
+    if not full_name:
+        owner_obj = repo_obj.get("owner") or {}
+        owner_login = (
+            str(owner_obj.get("login") or "").strip() if isinstance(owner_obj, dict) else ""
+        )
+        if owner_login and repo_name:
+            full_name = f"{owner_login}/{repo_name}"
+
+    if not full_name or "/" not in full_name:
+        return JSONResponse(
+            {
+                "status": "ignored",
+                "event": event_name,
+                "reason": "No repository full_name found in payload.",
+            },
+            status_code=status.HTTP_202_ACCEPTED,
+        )
+
+    owner_name, derived_slug = full_name.split("/", 1)
+    if not repo_name:
+        repo_name = derived_slug
+
+    if settings.github_owner and owner_name.lower() != settings.github_owner.lower():
+        return JSONResponse(
+            {
+                "status": "ignored",
+                "event": event_name,
+                "repo": full_name,
+                "reason": "Excluded by GITHUB_OWNER.",
+            },
+            status_code=status.HTTP_202_ACCEPTED,
+        )
+
+    if not (
+        settings.compiled_repo_filter.search(repo_name)
+        or settings.compiled_repo_filter.search(full_name)
+    ):
+        return JSONResponse(
+            {
+                "status": "ignored",
+                "event": event_name,
+                "repo": full_name,
+                "reason": "Excluded by REPO_FILTER_REGEX.",
+            },
+            status_code=status.HTTP_202_ACCEPTED,
+        )
+
+    repo_key = make_repo_key(ProviderType.GITHUB, repo_name, full_name)
+    logger.info("Received GitHub webhook (%s) for repository %s", event_name, full_name)
+    background_tasks.add_task(poller.refresh_repo, repo_key, force_probe=True)
+
+    return JSONResponse(
+        {
+            "status": "accepted",
+            "event": event_name,
+            "repo": full_name,
+            "repo_key": repo_key,
+        },
+        status_code=status.HTTP_202_ACCEPTED,
+    )

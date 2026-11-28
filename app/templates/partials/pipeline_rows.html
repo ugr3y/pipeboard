@@ -1,20 +1,32 @@
+{% from "partials/_macros.html" import provider_badge, workflow_badge %}
 {% if items %}
   {% for item in items %}
     {% set repo = item.repo %}
     {% set p = item.latest_pipeline %}
-    <tr class="transition hover:bg-slate-800/40">
+    {% set is_gh = repo.provider == "github" %}
+    {% set caps = (provider_capabilities or {}).get(repo.provider) %}
+    {% set repo_path = repo.repo_key | urlencode_path %}
+    {% set repo_link = (repo.pipelines_url | safe_url) or (repo.web_url | safe_url) %}
+    <tr class="transition hover:bg-slate-800/40" data-repo-key="{{ repo.repo_key }}" data-provider="{{ repo.provider }}">
       <!-- Repository -->
       <td class="whitespace-nowrap px-4 py-3.5">
         <div class="flex flex-col">
-          <a
-            href="{{ repo.web_url }}/pipelines"
-            target="_blank"
-            rel="noopener noreferrer"
-            class="font-medium text-slate-100 hover:text-sky-400 hover:underline"
-          >
-            {{ repo.name }}
-          </a>
-          <span class="font-mono text-xs text-slate-500">{{ repo.slug }}</span>
+          <div class="flex items-center gap-2">
+            {% if multi_provider %}{{ provider_badge(repo.provider, size="xs") }}{% endif %}
+            {% if repo_link %}
+            <a
+              href="{{ repo_link }}"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="font-medium text-slate-100 hover:text-sky-400 hover:underline"
+            >
+              {{ repo.name }}
+            </a>
+            {% else %}
+            <span class="font-medium text-slate-100">{{ repo.name }}</span>
+            {% endif %}
+          </div>
+          <span class="font-mono text-xs text-slate-500">{% if is_gh and repo.full_name %}{{ repo.full_name }}{% else %}{{ repo.slug }}{% endif %}</span>
         </div>
       </td>
 
@@ -28,7 +40,17 @@
             {% endif %}
             {{ p.status | status_label }}
           </span>
+          {% set run_link = p.run_url | safe_url %}
+          {% if run_link %}
+          <a
+            href="{{ run_link }}"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="font-mono text-xs text-slate-400 hover:text-sky-300 hover:underline"
+          >#{{ p.build_number }}</a>
+          {% else %}
           <span class="font-mono text-xs text-slate-400">#{{ p.build_number }}</span>
+          {% endif %}
         </div>
         {% else %}
         <span class="inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium bg-slate-800 text-slate-400">
@@ -41,6 +63,9 @@
       <td class="whitespace-nowrap px-4 py-3.5">
         {% if p %}
         <div class="flex flex-wrap items-center gap-1.5">
+          {% if p.workflow_name %}
+          {{ workflow_badge(p.workflow_name) }}
+          {% endif %}
           {% if p.ref_name %}
           <span class="inline-flex items-center gap-1 rounded-md border border-slate-700/80 bg-slate-900 px-2 py-0.5 font-mono text-xs text-slate-200">
             {{ p.ref_name }}
@@ -62,14 +87,19 @@
         {% if p and (p.short_commit or p.commit_subject) %}
         <div class="flex items-center gap-2">
           {% if p.short_commit %}
+          {% set commit_link = repo.commit_url(p.commit_hash) | safe_url %}
+          {% if commit_link %}
           <a
-            href="{{ repo.web_url }}/commits/{{ p.commit_hash }}"
+            href="{{ commit_link }}"
             target="_blank"
             rel="noopener noreferrer"
             class="shrink-0 rounded bg-slate-800 px-1.5 py-0.5 font-mono text-xs text-sky-300 hover:bg-slate-700"
           >
             {{ p.short_commit }}
           </a>
+          {% else %}
+          <span class="shrink-0 rounded bg-slate-800 px-1.5 py-0.5 font-mono text-xs text-sky-300">{{ p.short_commit }}</span>
+          {% endif %}
           {% endif %}
           <span class="truncate text-xs text-slate-300" title="{{ p.commit_subject }}">
             {{ p.commit_subject or "—" }}
@@ -84,7 +114,7 @@
       <td class="whitespace-nowrap px-4 py-3.5">
         {% if p %}
         <div class="flex flex-col text-xs">
-          <span class="text-slate-200">{{ p.creator_name or "Bitbucket" }}</span>
+          <span class="text-slate-200">{{ p.creator_name or (repo.provider | provider_label) }}</span>
           <span class="text-slate-400">
             {{ p.duration_seconds | format_duration }} · {{ p.created_on | relative_time }}
           </span>
@@ -99,7 +129,7 @@
         <div class="inline-flex items-center justify-end gap-1.5">
           <button
             type="button"
-            hx-get="/partials/repos/{{ repo.slug }}/logs-modal"
+            hx-get="/partials/repos/{{ repo_path }}/logs-modal"
             hx-target="#modal-root"
             hx-swap="innerHTML"
             class="rounded-md border border-slate-700/80 bg-slate-900 px-2.5 py-1 text-xs font-medium text-slate-200 transition hover:border-slate-600 hover:bg-slate-800 hover:text-white"
@@ -108,10 +138,22 @@
           </button>
 
           {% if not read_only %}
-            {% if p and p.is_custom %}
+            {% if caps and caps.supports_native_rerun %}
+              {% if p %}
+              <button
+                type="button"
+                hx-post="/api/repos/{{ repo_path }}/rerun?pipeline_uuid={{ p.uuid | urlencode_path }}"
+                hx-swap="none"
+                title="Re-run {{ p.workflow_name or 'workflow' }} #{{ p.build_number }}"
+                class="rounded-md border border-slate-700/80 bg-slate-900 px-2.5 py-1 text-xs font-medium text-slate-200 transition hover:border-slate-600 hover:bg-slate-800 hover:text-white"
+              >
+                Re-run
+              </button>
+              {% endif %}
+            {% elif p and p.is_custom %}
             <button
               type="button"
-              hx-get="/partials/repos/{{ repo.slug }}/trigger-modal?branch={{ p.ref_name | urlencode_path }}&amp;custom_pipeline={{ p.selector_pattern | urlencode_path }}"
+              hx-get="/partials/repos/{{ repo_path }}/trigger-modal?branch={{ (p.ref_name or '') | urlencode_path }}&amp;custom_pipeline={{ p.selector_pattern | urlencode_path }}"
               hx-target="#modal-root"
               hx-swap="innerHTML"
               title="Open trigger modal pre-populated with custom pipeline"
@@ -122,7 +164,7 @@
             {% else %}
             <button
               type="button"
-              hx-post="/api/repos/{{ repo.slug }}/rerun"
+              hx-post="/api/repos/{{ repo_path }}/rerun"
               hx-swap="none"
               class="rounded-md border border-slate-700/80 bg-slate-900 px-2.5 py-1 text-xs font-medium text-slate-200 transition hover:border-slate-600 hover:bg-slate-800 hover:text-white"
             >
@@ -132,12 +174,12 @@
 
             <button
               type="button"
-              hx-get="/partials/repos/{{ repo.slug }}/trigger-modal"
+              hx-get="/partials/repos/{{ repo_path }}/trigger-modal"
               hx-target="#modal-root"
               hx-swap="innerHTML"
               class="rounded-md border border-sky-500/40 bg-sky-500/15 px-2.5 py-1 text-xs font-medium text-sky-200 transition hover:bg-sky-500/25 hover:text-white"
             >
-              Trigger…
+              {% if is_gh %}Run workflow…{% else %}Trigger…{% endif %}
             </button>
           {% endif %}
         </div>
@@ -150,10 +192,16 @@
       <div class="mx-auto max-w-md">
         <p class="text-sm font-medium text-slate-300">No matching pipeline repositories found.</p>
         <p class="mt-1 text-xs text-slate-500">
-          {% if filter_q or filter_branch or filter_status != 'all' %}
-          Try clearing your search or status filters.
+          {% if filter_q or filter_branch or (filter_status and filter_status != 'all') or (filter_provider and filter_provider != 'all') %}
+          Try clearing your search, status, or provider filters.
           {% else %}
-          Repositories with a <code class="font-mono text-slate-400">bitbucket-pipelines.yml</code> file will appear here after the initial sync completes.
+          {% set has_bb = "bitbucket" in (enabled_providers or ["bitbucket"]) %}
+          {% set has_gh = "github" in (enabled_providers or []) %}
+          Repositories with
+          {% if has_bb %}a <code class="font-mono text-slate-400">bitbucket-pipelines.yml</code> file{% endif %}
+          {% if has_bb and has_gh %} or {% endif %}
+          {% if has_gh %}active <code class="font-mono text-slate-400">.github/workflows/*.yml</code> workflows{% endif %}
+          will appear here after the initial sync completes.
           {% endif %}
         </p>
       </div>
@@ -163,34 +211,15 @@
 
 {% if include_oob %}
 <!-- Out-of-Band updates keep header stats, timestamp, and error banner fresh on every poll -->
-<div id="header-stats" hx-swap-oob="true" class="flex items-center gap-2">
-  <div class="rounded-lg border border-slate-800 bg-slate-900/70 px-3 py-1.5 text-center">
-    <div class="text-[11px] font-medium uppercase tracking-wider text-slate-400">Repos</div>
-    <div class="text-base font-semibold text-white">{{ summary.total_repos }}</div>
-  </div>
-  <div class="rounded-lg border border-sky-500/20 bg-sky-500/10 px-3 py-1.5 text-center">
-    <div class="text-[11px] font-medium uppercase tracking-wider text-sky-300/80">Running</div>
-    <div class="text-base font-semibold text-sky-300">{{ summary.running }}</div>
-  </div>
-  <div class="rounded-lg border border-rose-500/20 bg-rose-500/10 px-3 py-1.5 text-center">
-    <div class="text-[11px] font-medium uppercase tracking-wider text-rose-300/80">Failed</div>
-    <div class="text-base font-semibold text-rose-300">{{ summary.failed }}</div>
-  </div>
-</div>
+{% with oob = true %}{% include "partials/header_stats.html" %}{% endwith %}
 
 <span id="last-synced" hx-swap-oob="true" class="font-medium text-slate-300">
   {{ summary.last_sync | relative_time }}
 </span>
 
-<div id="status-banner" hx-swap-oob="true" class="mt-4 empty:hidden">
-  {% if summary.rate_limit_until %}
-  <div class="rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-2.5 text-sm text-amber-200">
-    Bitbucket API rate limit active; polling paused until {{ summary.rate_limit_until }}.
-  </div>
-  {% elif summary.last_error %}
-  <div class="rounded-lg border border-rose-500/30 bg-rose-500/10 px-4 py-2.5 text-sm text-rose-200">
-    Sync warning: {{ summary.last_error }}
-  </div>
-  {% endif %}
-</div>
+{% with oob = true %}{% include "partials/status_banner.html" %}{% endwith %}
+
+{% if branches is defined %}
+{% with oob = true %}{% include "partials/branch_datalist.html" %}{% endwith %}
+{% endif %}
 {% endif %}

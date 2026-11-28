@@ -1,21 +1,25 @@
-"""Smart background poller with active/idle tiers and rate-limit protection."""
+"""Smart background poller with multi-provider isolation, active/idle tiers, and backoff."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import logging
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
-from app.bitbucket_client import (
-    BitbucketAPIError,
-    BitbucketClient,
-    BitbucketNotFoundError,
-    BitbucketRateLimitError,
-)
+from app.bitbucket_client import BitbucketClient
 from app.config import Settings
 from app.database import Database, utc_now_iso
-from app.models import Repository
+from app.models import ProviderType, Repository
+from app.providers.base import (
+    CIProvider,
+    ProviderAPIError,
+    ProviderNotFoundError,
+    ProviderRateLimitError,
+)
+from app.providers.bitbucket import BitbucketProvider
 
 logger = logging.getLogger(__name__)
 
@@ -32,39 +36,163 @@ def _parse_iso(ts: str | None) -> datetime | None:
         return None
 
 
+def _infer_provider_from_key(repo_key: str) -> ProviderType | None:
+    if repo_key.startswith(f"{ProviderType.GITHUB.value}:"):
+        return ProviderType.GITHUB
+    if repo_key.startswith(f"{ProviderType.BITBUCKET.value}:"):
+        return ProviderType.BITBUCKET
+    return None
+
+
+class _ProviderRateLimitSkippedError(ProviderRateLimitError):
+    """Internal signal that discovery was skipped due to an already-active backoff window."""
+
+
 class PipelinePoller:
-    """Coordinates repository discovery and smart tiered pipeline polling."""
+    """Coordinates multi-provider repository discovery and smart tiered pipeline polling."""
 
     def __init__(
         self,
         settings: Settings,
         db: Database,
-        client: BitbucketClient,
+        providers: Mapping[ProviderType, CIProvider] | CIProvider | BitbucketClient,
         *,
         max_concurrency: int = 5,
         recheck_disabled_seconds: int = 3600,
+        async_refresh_delay: float = 3.0,
     ) -> None:
         self.settings = settings
         self.db = db
-        self.client = client
         self.recheck_disabled_seconds = recheck_disabled_seconds
+        self.async_refresh_delay = async_refresh_delay
 
-        self._semaphore = asyncio.Semaphore(max_concurrency)
+        if isinstance(providers, BitbucketClient):
+            bb_provider = BitbucketProvider(settings, client=providers)
+            self.providers: dict[ProviderType, CIProvider] = {
+                ProviderType.BITBUCKET: bb_provider,
+            }
+            self.client: BitbucketClient | None = providers
+        elif isinstance(providers, CIProvider):
+            self.providers = {providers.provider_type: providers}
+            self.client = providers.client if isinstance(providers, BitbucketProvider) else None
+        else:
+            self.providers = dict(providers)
+            bb = self.providers.get(ProviderType.BITBUCKET)
+            self.client = bb.client if isinstance(bb, BitbucketProvider) else None
+
+        self._max_concurrency = max_concurrency
+        self._semaphores: dict[ProviderType, asyncio.Semaphore] = {
+            ptype: asyncio.Semaphore(max_concurrency) for ptype in self.providers
+        }
+        self._discovery_locks: dict[ProviderType, asyncio.Lock] = {
+            ptype: asyncio.Lock() for ptype in self.providers
+        }
+        self._fallback_semaphore = asyncio.Semaphore(max_concurrency)
         self._stop_event = asyncio.Event()
         self._sync_lock = asyncio.Lock()
         self._in_flight_repos: set[str] = set()
         self._task: asyncio.Task[None] | None = None
-        self._last_discovery: datetime | None = None
-        self._rate_limit_until: datetime | None = None
+        self._last_discovery: dict[ProviderType, datetime] = {}
+        self._rate_limit_until: dict[ProviderType, datetime] = {}
+        self._rate_limits_restored: bool = False
+        self._last_repo_errors: dict[str, str] = {}
+        self._provider_errors: dict[ProviderType, str] = {}
+        self._provider_discovery_warnings: dict[ProviderType, str] = {}
 
-    async def record_rate_limit(self, delay_seconds: float) -> None:
-        """Record an active rate-limit backoff window in memory and SQLite."""
+    def _get_semaphore(self, provider: ProviderType | None) -> asyncio.Semaphore:
+        if provider is None:
+            return self._fallback_semaphore
+        return self._semaphores.setdefault(
+            provider,
+            asyncio.Semaphore(self._max_concurrency),
+        )
+
+    def _get_discovery_lock(self, provider: ProviderType) -> asyncio.Lock:
+        return self._discovery_locks.setdefault(provider, asyncio.Lock())
+
+    async def restore_rate_limits(self) -> None:
+        """Restore valid per-provider backoff windows from SQLite and clear expired ones."""
+        state = await self.db.get_all_state()
+        now = datetime.now(UTC)
+
+        for ptype in self.providers:
+            key = f"rate_limit_until:{ptype.value}"
+            raw = state.get(key)
+            if not raw and ptype == ProviderType.BITBUCKET:
+                raw = state.get("rate_limit_until")
+            if not raw:
+                continue
+
+            until = _parse_iso(raw)
+            if until is not None and until > now:
+                self._rate_limit_until[ptype] = until
+                if not state.get(key):
+                    await self.db.set_state(key, until.isoformat())
+            else:
+                self._rate_limit_until.pop(ptype, None)
+                if state.get(key) is not None:
+                    await self.db.set_state(key, None)
+
+        legacy_raw = state.get("rate_limit_until")
+        if legacy_raw:
+            legacy_until = _parse_iso(legacy_raw)
+            if legacy_until is None or legacy_until <= now:
+                await self.db.set_state("rate_limit_until", None)
+
+        self._rate_limits_restored = True
+
+    async def _ensure_rate_limits_restored(self) -> None:
+        if not self._rate_limits_restored:
+            await self.restore_rate_limits()
+
+    async def _persist_sync_error(self) -> None:
+        """Persist combined per-provider sync errors, or clear when healthy and not rate-limited."""
+        if self._provider_errors:
+            error_text = "; ".join(
+                f"{ptype.value}: {msg}" for ptype, msg in self._provider_errors.items()
+            )
+            await self.db.set_state("last_sync_error", error_text)
+            return
+
+        now = datetime.now(UTC)
+        if not any(self._is_rate_limited(pt, now) for pt in self.providers):
+            await self.db.set_state("last_sync_error", None)
+
+    def make_rate_limit_callback(
+        self,
+        provider: ProviderType,
+    ) -> Callable[[float], Awaitable[None]]:
+        """Build an async rate-limit callback bound to a specific CI provider."""
+
+        async def _callback(delay_seconds: float) -> None:
+            await self.record_rate_limit(delay_seconds, provider=provider)
+
+        return _callback
+
+    async def record_rate_limit(
+        self,
+        delay_seconds: float,
+        provider: ProviderType | None = None,
+    ) -> None:
+        """Record an active per-provider rate-limit backoff window in memory and SQLite."""
+        resolved_provider = provider
+        if resolved_provider is None:
+            if len(self.providers) == 1:
+                resolved_provider = next(iter(self.providers))
+            else:
+                resolved_provider = ProviderType.BITBUCKET
+
         until = datetime.now(UTC) + timedelta(seconds=max(delay_seconds, 1.0))
-        self._rate_limit_until = until
-        await self.db.set_state("rate_limit_until", until.isoformat())
+        self._rate_limit_until[resolved_provider] = until
+        await self.db.set_state(f"rate_limit_until:{resolved_provider.value}", until.isoformat())
 
-    def _is_rate_limited(self, now: datetime) -> bool:
-        return self._rate_limit_until is not None and now < self._rate_limit_until
+    async def _clear_rate_limit(self, provider: ProviderType) -> None:
+        self._rate_limit_until.pop(provider, None)
+        await self.db.set_state(f"rate_limit_until:{provider.value}", None)
+
+    def _is_rate_limited(self, provider: ProviderType, now: datetime) -> bool:
+        until = self._rate_limit_until.get(provider)
+        return until is not None and now < until
 
     def start(self) -> None:
         """Start the background polling loop task."""
@@ -83,12 +211,45 @@ class PipelinePoller:
             self._task = None
 
     async def _run_loop(self) -> None:
-        """Initial workspace sync followed by periodic active/idle polling."""
-        try:
-            await self.sync_all()
-        except Exception as exc:  # pragma: no cover - defensive top-level guard
-            logger.exception("Initial PipeBoard sync failed: %s", exc)
-            await self.db.set_state("last_sync_error", str(exc))
+        """Restore persisted backoff windows and run independent per-provider polling loops."""
+        await self._ensure_rate_limits_restored()
+        if not self.providers:
+            return
+        await asyncio.gather(
+            *(self._run_provider_loop(ptype) for ptype in self.providers),
+        )
+
+    async def _run_provider_loop(self, ptype: ProviderType) -> None:
+        """Run initial sync followed by periodic active/idle polling for a single provider."""
+        now = datetime.now(UTC)
+        if not self._is_rate_limited(ptype, now):
+            if ptype in self._rate_limit_until:
+                await self._clear_rate_limit(ptype)
+            try:
+                _, _, refresh_errors, discovery_warning = await self._sync_provider(ptype)
+                combined_warnings = [
+                    *([discovery_warning] if discovery_warning else []),
+                    *refresh_errors,
+                ]
+                if combined_warnings:
+                    self._provider_errors[ptype] = "; ".join(combined_warnings)
+                else:
+                    self._provider_errors.pop(ptype, None)
+                await self.db.set_state("last_full_sync", utc_now_iso())
+                await self._persist_sync_error()
+            except asyncio.CancelledError:
+                raise
+            except _ProviderRateLimitSkippedError:
+                pass
+            except ProviderRateLimitError as exc:
+                await self.record_rate_limit(exc.retry_after or 60.0, provider=ptype)
+                self._provider_errors[ptype] = str(exc)
+                await self._persist_sync_error()
+                logger.warning("Initial sync rate limited for %s: %s", ptype.value, exc)
+            except Exception as exc:  # pragma: no cover - defensive top-level guard
+                logger.exception("Initial PipeBoard sync failed for %s: %s", ptype.value, exc)
+                self._provider_errors[ptype] = str(exc)
+                await self._persist_sync_error()
 
         tick_seconds = min(5, self.settings.poll_interval_active)
         while not self._stop_event.is_set():
@@ -99,19 +260,77 @@ class PipelinePoller:
                 pass
 
             try:
-                await self.poll_once()
+                polled = await self._poll_provider_once(ptype, datetime.now(UTC))
+                if polled:
+                    await self.db.set_state("last_full_sync", utc_now_iso())
+                    if not any(
+                        self._is_rate_limited(pt, datetime.now(UTC)) for pt in self.providers
+                    ):
+                        await self.db.set_state("rate_limit_until", None)
+                await self._persist_sync_error()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # pragma: no cover - defensive loop guard
-                logger.exception("Background poll tick failed: %s", exc)
-                await self.db.set_state("last_sync_error", str(exc))
+                logger.exception("Background poll tick failed for %s: %s", ptype.value, exc)
+                self._provider_errors[ptype] = str(exc)
+                await self._persist_sync_error()
 
-    async def discover_repositories(self) -> list[Repository]:
-        """Fetch workspace repositories from Bitbucket and synchronize the local cache."""
-        repos = await self.client.list_repositories()
-        await self.db.upsert_repositories(repos)
-        await self.db.prune_missing_repositories({r.slug for r in repos})
-        self._last_discovery = datetime.now(UTC)
+    async def discover_repositories(
+        self,
+        provider: ProviderType | None = None,
+    ) -> list[Repository]:
+        """Fetch repositories for one or all providers and prune missing entries per provider."""
+        await self._ensure_rate_limits_restored()
+        if provider is not None:
+            prov = self.providers.get(provider)
+            if prov is None:
+                return []
+            async with self._get_discovery_lock(provider):
+                now = datetime.now(UTC)
+                if self._is_rate_limited(provider, now):
+                    until = self._rate_limit_until[provider]
+                    remaining = max(1.0, (until - now).total_seconds())
+                    raise _ProviderRateLimitSkippedError(
+                        f"Discovery skipped: {provider.value} is currently rate-limited.",
+                        status_code=429,
+                        retry_after=remaining,
+                        provider=provider,
+                    )
+                if provider in self._rate_limit_until:
+                    await self._clear_rate_limit(provider)
+
+                try:
+                    repos = await prov.list_repositories()
+                except ProviderRateLimitError as exc:
+                    # Record backoff before releasing the discovery lock so queued callers
+                    # rechecking the backoff window immediately skip upstream requests.
+                    await self.record_rate_limit(exc.retry_after or 60.0, provider=provider)
+                    raise
+
+                await self.db.upsert_repositories(repos)
+                if getattr(prov, "last_discovery_complete", True):
+                    self._provider_discovery_warnings.pop(provider, None)
+                    await self.db.prune_missing_repositories(
+                        {r.repo_key for r in repos},
+                        provider=provider,
+                    )
+                else:
+                    warning = (
+                        getattr(prov, "last_discovery_warning", None)
+                        or "Repository discovery was incomplete; cached repositories were not "
+                        "pruned."
+                    )
+                    self._provider_discovery_warnings[provider] = warning
+                    logger.warning(
+                        "Skipping repository pruning for %s: %s",
+                        provider.value,
+                        warning,
+                    )
+                self._last_discovery[provider] = datetime.now(UTC)
+                return await self.db.list_repositories(provider=provider)
+
+        for ptype in self.providers:
+            await self.discover_repositories(provider=ptype)
         return await self.db.list_repositories()
 
     def _should_probe_pipelines(self, repo: Repository, now: datetime) -> bool:
@@ -124,114 +343,414 @@ class PipelinePoller:
             return (now - checked).total_seconds() >= self.recheck_disabled_seconds
         return False
 
-    async def refresh_repo(self, repo_slug: str, *, force_probe: bool = False) -> bool:
-        """Refresh pipeline history for a single repository with concurrency limits."""
-        if repo_slug in self._in_flight_repos:
+    async def refresh_repo(
+        self,
+        repo_key: str,
+        *,
+        force_probe: bool = False,
+        delay_seconds: float = 0.0,
+    ) -> bool:
+        """Refresh pipeline history with optional delay and per-provider concurrency limits."""
+        await self._ensure_rate_limits_restored()
+
+        if delay_seconds > 0:
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=delay_seconds)
+                return False
+            except TimeoutError:
+                pass
+
+        repo = await self.db.get_repository(repo_key)
+        flight_key = repo.repo_key if repo is not None else repo_key
+
+        if flight_key in self._in_flight_repos:
             return False
 
-        self._in_flight_repos.add(repo_slug)
+        self._last_repo_errors.pop(repo_key, None)
+        self._last_repo_errors.pop(flight_key, None)
+        target_provider_hint = (
+            repo.provider if repo is not None else _infer_provider_from_key(repo_key)
+        )
+
+        self._in_flight_repos.add(flight_key)
         try:
-            async with self._semaphore:
-                repo = await self.db.get_repository(repo_slug)
+            async with self._get_semaphore(target_provider_hint):
                 if repo is None:
-                    await self.discover_repositories()
-                    repo = await self.db.get_repository(repo_slug)
-                    if repo is None:
-                        logger.debug("Repository %s not found or excluded by regex.", repo_slug)
+                    inferred = _infer_provider_from_key(repo_key)
+                    try:
+                        if inferred is not None and inferred in self.providers:
+                            if self._is_rate_limited(inferred, datetime.now(UTC)):
+                                return False
+                            await self.discover_repositories(provider=inferred)
+                        else:
+                            for ptype in self.providers:
+                                if self._is_rate_limited(ptype, datetime.now(UTC)):
+                                    continue
+                                try:
+                                    await self.discover_repositories(provider=ptype)
+                                except _ProviderRateLimitSkippedError:
+                                    continue
+                                except ProviderAPIError as exc:
+                                    logger.warning(
+                                        "Discovery error for %s while locating %s: %s",
+                                        ptype.value,
+                                        repo_key,
+                                        exc,
+                                    )
+                    except _ProviderRateLimitSkippedError:
+                        return False
+                    except ProviderRateLimitError as exc:
+                        await self.record_rate_limit(
+                            exc.retry_after or 60.0,
+                            provider=inferred or exc.provider,
+                        )
+                        self._last_repo_errors[flight_key] = str(exc)
+                        await self.db.set_state("last_sync_error", str(exc))
+                        return False
+                    except ProviderAPIError as exc:
+                        logger.warning("API error locating %s: %s", repo_key, exc)
+                        self._last_repo_errors[flight_key] = str(exc)
                         return False
 
-                now = datetime.now(UTC)
-                if force_probe or self._should_probe_pipelines(repo, now):
-                    yaml_content = await self.client.get_pipelines_yaml(
-                        repo.slug,
-                        ref=repo.mainbranch or "HEAD",
-                    )
-                    if yaml_content is None:
-                        await self.db.update_repo_pipeline_status(repo.slug, False, now.isoformat())
-                        await self.db.update_repo_poll_state(repo.slug, False, now.isoformat())
+                    repo = await self.db.get_repository(repo_key)
+                    if repo is None:
+                        logger.debug("Repository %s not found or excluded by regex.", repo_key)
                         return False
-                    await self.db.update_repo_pipeline_status(repo.slug, True, now.isoformat())
+
+                provider = self.providers.get(repo.provider)
+                if provider is None:
+                    logger.warning(
+                        "No provider configured for %s (%s).",
+                        repo.repo_key,
+                        repo.provider.value,
+                    )
+                    return False
+
+                if not self.settings.is_repo_in_scope(
+                    repo.provider, repo.slug, owner=repo.owner, full_name=repo.full_name
+                ):
+                    logger.warning("Skipping out-of-scope repository %s.", repo.repo_key)
+                    return False
+
+                now = datetime.now(UTC)
+                if self._is_rate_limited(repo.provider, now):
+                    return False
+
+                if force_probe or self._should_probe_pipelines(repo, now):
+                    has_pipelines = await provider.probe_has_pipelines(repo)
+                    if not has_pipelines:
+                        await self.db.update_repo_pipeline_status(
+                            repo.repo_key,
+                            False,
+                            now.isoformat(),
+                        )
+                        await self.db.update_repo_poll_state(
+                            repo.repo_key,
+                            False,
+                            now.isoformat(),
+                        )
+                        return False
+                    await self.db.update_repo_pipeline_status(
+                        repo.repo_key,
+                        True,
+                        now.isoformat(),
+                    )
                 elif repo.has_pipelines is False:
                     return False
 
                 try:
-                    runs = await self.client.list_pipelines(repo.slug, pagelen=10)
-                except BitbucketNotFoundError:
-                    await self.db.update_repo_pipeline_status(repo.slug, False, now.isoformat())
-                    await self.db.update_repo_poll_state(repo.slug, False, now.isoformat())
+                    runs = await provider.list_pipelines(repo, limit=10)
+                except ProviderNotFoundError:
+                    await self.db.update_repo_pipeline_status(
+                        repo.repo_key,
+                        False,
+                        now.isoformat(),
+                    )
+                    await self.db.update_repo_poll_state(
+                        repo.repo_key,
+                        False,
+                        now.isoformat(),
+                    )
                     return False
 
                 await self.db.upsert_pipelines(runs)
                 is_active = any(run.is_active for run in runs[:3])
-                await self.db.update_repo_poll_state(repo.slug, is_active, utc_now_iso())
+                await self.db.update_repo_poll_state(repo.repo_key, is_active, utc_now_iso())
                 return True
-        except BitbucketRateLimitError as exc:
-            await self.record_rate_limit(exc.retry_after or 60.0)
+        except ProviderRateLimitError as exc:
+            target_provider = repo.provider if repo is not None else exc.provider
+            await self.record_rate_limit(exc.retry_after or 60.0, provider=target_provider)
+            self._last_repo_errors[flight_key] = str(exc)
             await self.db.set_state("last_sync_error", str(exc))
-            logger.warning("Rate limited while refreshing %s: %s", repo_slug, exc)
+            logger.warning("Rate limited while refreshing %s: %s", repo_key, exc)
             return False
-        except BitbucketAPIError as exc:
-            logger.warning("Bitbucket API error refreshing %s: %s", repo_slug, exc)
+        except ProviderAPIError as exc:
+            logger.warning("Provider API error refreshing %s: %s", repo_key, exc)
+            self._last_repo_errors[flight_key] = str(exc)
             return False
         finally:
-            self._in_flight_repos.discard(repo_slug)
+            self._in_flight_repos.discard(flight_key)
 
-    async def sync_all(self, *, force_probe: bool = False) -> dict[str, int]:
-        """Run a full workspace discovery and refresh eligible repositories."""
+    async def _refresh_targets(
+        self,
+        target_keys: list[str],
+        *,
+        force_probe: bool = False,
+    ) -> tuple[int, list[str]]:
+        """Refresh repositories concurrently while capturing unexpected and API failures."""
+        if not target_keys:
+            return 0, []
+
+        results = await asyncio.gather(
+            *(self.refresh_repo(key, force_probe=force_probe) for key in target_keys),
+            return_exceptions=True,
+        )
+        refreshed = 0
+        errors: list[str] = []
+        for key, result in zip(target_keys, results, strict=True):
+            if isinstance(result, asyncio.CancelledError):
+                raise result
+            if isinstance(result, BaseException):
+                logger.exception("Unexpected error refreshing %s: %s", key, result)
+                self._last_repo_errors.pop(key, None)
+                errors.append(f"{key}: {result}")
+                continue
+            if result is True:
+                refreshed += 1
+            repo_err = self._last_repo_errors.pop(key, None)
+            if repo_err:
+                errors.append(f"{key}: {repo_err}")
+        return refreshed, errors
+
+    async def _sync_provider(
+        self,
+        provider_type: ProviderType,
+        *,
+        force_probe: bool = False,
+    ) -> tuple[int, int, list[str], str | None]:
+        """Discover and refresh eligible repositories for a single provider."""
+        repos = await self.discover_repositories(provider=provider_type)
+        discovery_warning = self._provider_discovery_warnings.get(provider_type)
+        now = datetime.now(UTC)
+        targets = [
+            repo.repo_key
+            for repo in repos
+            if self.settings.is_repo_in_scope(
+                repo.provider, repo.slug, owner=repo.owner, full_name=repo.full_name
+            )
+            and (
+                force_probe
+                or repo.has_pipelines is True
+                or self._should_probe_pipelines(repo, now)
+            )
+        ]
+        refreshed, refresh_errors = await self._refresh_targets(
+            targets,
+            force_probe=force_probe,
+        )
+        if not self._is_rate_limited(provider_type, datetime.now(UTC)):
+            await self._clear_rate_limit(provider_type)
+        return len(repos), refreshed, refresh_errors, discovery_warning
+
+    async def sync_all(self, *, force_probe: bool = False) -> dict[str, Any]:
+        """Run a full multi-provider discovery and refresh eligible repositories."""
+        await self._ensure_rate_limits_restored()
+
         if self._sync_lock.locked():
             return {"discovered": 0, "refreshed": 0}
 
         async with self._sync_lock:
             await self.db.set_state("is_syncing", "true")
             try:
-                repos = await self.discover_repositories()
+                total_discovered = 0
+                total_refreshed = 0
+                discovery_errors: list[tuple[ProviderType, ProviderAPIError]] = []
+                refresh_error_providers: list[tuple[ProviderType, list[str]]] = []
+                incomplete_providers: list[tuple[ProviderType, str]] = []
+                skipped_providers: list[ProviderType] = []
+                clean_providers = 0
+
+                async def _run_one(
+                    ptype: ProviderType,
+                ) -> tuple[
+                    ProviderType,
+                    int,
+                    int,
+                    ProviderAPIError | None,
+                    list[str],
+                    str | None,
+                    bool,
+                ]:
+                    now = datetime.now(UTC)
+                    if self._is_rate_limited(ptype, now):
+                        return ptype, 0, 0, None, [], None, True
+                    if ptype in self._rate_limit_until:
+                        await self._clear_rate_limit(ptype)
+                    try:
+                        (
+                            discovered,
+                            refreshed,
+                            refresh_errors,
+                            discovery_warning,
+                        ) = await self._sync_provider(
+                            ptype,
+                            force_probe=force_probe,
+                        )
+                        return (
+                            ptype,
+                            discovered,
+                            refreshed,
+                            None,
+                            refresh_errors,
+                            discovery_warning,
+                            False,
+                        )
+                    except _ProviderRateLimitSkippedError:
+                        return ptype, 0, 0, None, [], None, True
+                    except ProviderRateLimitError as exc:
+                        await self.record_rate_limit(exc.retry_after or 60.0, provider=ptype)
+                        return ptype, 0, 0, exc, [], None, False
+                    except ProviderAPIError as exc:
+                        return ptype, 0, 0, exc, [], None, False
+
+                outcomes = await asyncio.gather(*(_run_one(ptype) for ptype in self.providers))
+                for (
+                    ptype,
+                    discovered,
+                    refreshed,
+                    err,
+                    refresh_errors,
+                    discovery_warning,
+                    skipped,
+                ) in outcomes:
+                    if skipped:
+                        skipped_providers.append(ptype)
+                        continue
+                    if err is not None:
+                        discovery_errors.append((ptype, err))
+                        self._provider_errors[ptype] = str(err)
+                        continue
+
+                    total_discovered += discovered
+                    total_refreshed += refreshed
+                    combined_issues: list[str] = []
+                    if discovery_warning:
+                        incomplete_providers.append((ptype, discovery_warning))
+                        combined_issues.append(discovery_warning)
+                    if refresh_errors:
+                        refresh_error_providers.append((ptype, refresh_errors))
+                        combined_issues.extend(refresh_errors)
+
+                    if combined_issues:
+                        self._provider_errors[ptype] = "; ".join(combined_issues)
+                    else:
+                        clean_providers += 1
+                        self._provider_errors.pop(ptype, None)
+
+                attempted = len(self.providers) - len(skipped_providers)
+                await self._persist_sync_error()
+
+                if attempted == 0 and skipped_providers:
+                    now = datetime.now(UTC)
+                    remaining = [
+                        max(1.0, (self._rate_limit_until[pt] - now).total_seconds())
+                        for pt in skipped_providers
+                        if pt in self._rate_limit_until and self._rate_limit_until[pt] > now
+                    ]
+                    retry_after = min(remaining) if remaining else 60.0
+                    skipped_names = ", ".join(pt.value for pt in skipped_providers)
+                    raise ProviderRateLimitError(
+                        f"Sync skipped: all providers are currently rate-limited "
+                        f"({skipped_names}).",
+                        status_code=429,
+                        retry_after=retry_after,
+                        provider=skipped_providers[0] if len(skipped_providers) == 1 else None,
+                    )
+
+                if attempted > 0 and len(discovery_errors) == attempted:
+                    raise discovery_errors[0][1]
+
+                if (
+                    attempted > 0
+                    and clean_providers == 0
+                    and total_refreshed == 0
+                    and (discovery_errors or refresh_error_providers)
+                ):
+                    if discovery_errors:
+                        raise discovery_errors[0][1]
+                    first_ptype, first_errs = refresh_error_providers[0]
+                    raise ProviderAPIError(
+                        "; ".join(first_errs),
+                        provider=first_ptype,
+                    )
+
+                if attempted > 0:
+                    await self.db.set_state("last_full_sync", utc_now_iso())
+
                 now = datetime.now(UTC)
-                targets = [
-                    repo
-                    for repo in repos
-                    if force_probe
-                    or repo.has_pipelines is True
-                    or self._should_probe_pipelines(repo, now)
-                ]
-                results = await asyncio.gather(
-                    *(self.refresh_repo(repo.slug, force_probe=force_probe) for repo in targets),
-                    return_exceptions=True,
-                )
-                refreshed = sum(1 for r in results if r is True)
-                await self.db.set_state("last_full_sync", utc_now_iso())
-                if not self._is_rate_limited(datetime.now(UTC)):
+                any_limited = any(self._is_rate_limited(pt, now) for pt in self.providers)
+                if not any_limited:
                     await self.db.set_state("rate_limit_until", None)
-                await self.db.set_state("last_sync_error", None)
-                return {"discovered": len(repos), "refreshed": refreshed}
-            except BitbucketRateLimitError as exc:
-                await self.record_rate_limit(exc.retry_after or 60.0)
-                await self.db.set_state("last_sync_error", str(exc))
-                raise
-            except BitbucketAPIError as exc:
-                await self.db.set_state("last_sync_error", str(exc))
-                raise
+
+                summary: dict[str, Any] = {
+                    "discovered": total_discovered,
+                    "refreshed": total_refreshed,
+                }
+                if skipped_providers:
+                    summary["skipped_providers"] = [pt.value for pt in skipped_providers]
+                if incomplete_providers:
+                    summary["incomplete_providers"] = [pt.value for pt, _ in incomplete_providers]
+                    summary["warnings"] = [
+                        f"{pt.value}: {msg}" for pt, msg in incomplete_providers
+                    ]
+                return summary
             finally:
                 await self.db.set_state("is_syncing", "false")
 
-    async def poll_once(self) -> None:
-        """Execute one smart polling tick respecting active/idle intervals and rate limits."""
-        now = datetime.now(UTC)
-        if self._is_rate_limited(now):
-            return
+    async def _poll_provider_once(self, ptype: ProviderType, now: datetime) -> bool:
+        """Execute one smart polling tick for a single provider."""
+        if self._is_rate_limited(ptype, now):
+            return False
+        if ptype in self._rate_limit_until:
+            await self._clear_rate_limit(ptype)
 
+        last_disc = self._last_discovery.get(ptype)
         if (
-            self._last_discovery is None
-            or (now - self._last_discovery).total_seconds() >= self.settings.poll_interval_idle
+            last_disc is None
+            or (now - last_disc).total_seconds() >= self.settings.poll_interval_idle
         ):
-            await self.sync_all()
-            return
+            try:
+                _, _, refresh_errors, discovery_warning = await self._sync_provider(ptype)
+                combined_issues = [
+                    *([discovery_warning] if discovery_warning else []),
+                    *refresh_errors,
+                ]
+                if combined_issues:
+                    self._provider_errors[ptype] = "; ".join(combined_issues)
+                else:
+                    self._provider_errors.pop(ptype, None)
+                return True
+            except _ProviderRateLimitSkippedError:
+                return False
+            except ProviderRateLimitError as exc:
+                await self.record_rate_limit(exc.retry_after or 60.0, provider=ptype)
+                self._provider_errors[ptype] = str(exc)
+                logger.warning("Rate limited during discovery for %s: %s", ptype.value, exc)
+                return False
+            except ProviderAPIError as exc:
+                self._provider_errors[ptype] = str(exc)
+                logger.warning("API error during discovery for %s: %s", ptype.value, exc)
+                return False
 
-        repos = await self.db.list_repositories()
-        due_slugs: list[str] = []
-
+        repos = await self.db.list_repositories(provider=ptype)
+        due_keys: list[str] = []
         for repo in repos:
+            if not self.settings.is_repo_in_scope(
+                repo.provider, repo.slug, owner=repo.owner, full_name=repo.full_name
+            ):
+                continue
             if repo.has_pipelines is None or self._should_probe_pipelines(repo, now):
-                due_slugs.append(repo.slug)
+                due_keys.append(repo.repo_key)
                 continue
             if repo.has_pipelines is False:
                 continue
@@ -243,11 +762,44 @@ class PipelinePoller:
                 else self.settings.poll_interval_idle
             )
             if last_polled is None or (now - last_polled).total_seconds() >= interval:
-                due_slugs.append(repo.slug)
+                due_keys.append(repo.repo_key)
 
-        if due_slugs:
-            await asyncio.gather(
-                *(self.refresh_repo(slug) for slug in due_slugs),
-                return_exceptions=True,
-            )
+        if not due_keys:
+            return False
+
+        _, refresh_errors = await self._refresh_targets(due_keys)
+        discovery_warning = self._provider_discovery_warnings.get(ptype)
+        issues = [*([discovery_warning] if discovery_warning else []), *refresh_errors]
+        if issues:
+            self._provider_errors[ptype] = "; ".join(issues)
+        else:
+            self._provider_errors.pop(ptype, None)
+        return True
+
+    async def poll_once(self) -> None:
+        """Execute one smart polling tick concurrently across all configured providers."""
+        await self._ensure_rate_limits_restored()
+        now = datetime.now(UTC)
+        provider_list = list(self.providers)
+        results = await asyncio.gather(
+            *(self._poll_provider_once(ptype, now) for ptype in provider_list),
+            return_exceptions=True,
+        )
+
+        polled_any = False
+        for ptype, result in zip(provider_list, results, strict=True):
+            if isinstance(result, asyncio.CancelledError):
+                raise result
+            if isinstance(result, BaseException):
+                logger.exception("Unexpected error polling %s: %s", ptype.value, result)
+                self._provider_errors[ptype] = str(result)
+                continue
+            if result is True:
+                polled_any = True
+
+        await self._persist_sync_error()
+
+        if polled_any:
             await self.db.set_state("last_full_sync", utc_now_iso())
+            if not any(self._is_rate_limited(pt, datetime.now(UTC)) for pt in self.providers):
+                await self.db.set_state("rate_limit_until", None)

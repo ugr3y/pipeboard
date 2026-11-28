@@ -1,6 +1,11 @@
 {% extends "base.html" %}
+{% set has_bitbucket = "bitbucket" in enabled_providers %}
+{% set has_github = "github" in enabled_providers %}
+{% set provider_titles = [] %}
+{% if has_bitbucket %}{% set _ = provider_titles.append("Bitbucket Pipelines") %}{% endif %}
+{% if has_github %}{% set _ = provider_titles.append("GitHub Actions") %}{% endif %}
 
-{% block title %}PipeBoard · {{ workspace }}{% endblock %}
+{% block title %}PipeBoard · {% if has_bitbucket and has_github %}{{ workspace }} + {{ github_owner or "GitHub" }}{% elif has_github %}{{ github_owner or "GitHub Actions" }}{% else %}{{ workspace }}{% endif %}{% endblock %}
 
 {% block content %}
 <div class="mx-auto flex min-h-screen max-w-7xl flex-col px-4 py-6 sm:px-6 lg:px-8">
@@ -15,9 +20,26 @@
       <div>
         <div class="flex items-center gap-2.5">
           <h1 class="text-xl font-semibold tracking-tight text-white">PipeBoard</h1>
-          <span class="rounded-md border border-slate-700/80 bg-slate-900 px-2 py-0.5 font-mono text-xs text-sky-300">
+          {% if has_bitbucket %}
+          <span
+            class="inline-flex items-center gap-1.5 rounded-md border border-slate-700/80 bg-slate-900 px-2 py-0.5 font-mono text-xs text-sky-300"
+            title="Bitbucket workspace"
+            data-source-pill="bitbucket"
+          >
+            {% if multi_provider %}<span class="h-1.5 w-1.5 rounded-full bg-blue-400" aria-hidden="true"></span>{% endif %}
             {{ workspace }}
           </span>
+          {% endif %}
+          {% if has_github %}
+          <span
+            class="inline-flex items-center gap-1.5 rounded-md border border-slate-700/80 bg-slate-900 px-2 py-0.5 font-mono text-xs text-violet-300"
+            title="{% if github_owner %}GitHub owner{% else %}All repositories accessible to the GitHub token{% endif %}"
+            data-source-pill="github"
+          >
+            {% if multi_provider %}<span class="h-1.5 w-1.5 rounded-full bg-violet-400" aria-hidden="true"></span>{% endif %}
+            {% if github_owner %}{{ github_owner }}{% else %}GitHub · all accessible{% endif %}
+          </span>
+          {% endif %}
           {% if read_only %}
           <span class="rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-xs font-medium text-amber-300">
             Read-Only
@@ -25,7 +47,7 @@
           {% endif %}
         </div>
         <p class="mt-0.5 text-xs text-slate-400">
-          Bitbucket Cloud Pipelines Dashboard · Last synced
+          {{ provider_titles | join(" & ") }} Dashboard · Last synced
           <span id="last-synced" class="font-medium text-slate-300">{{ summary.last_sync | relative_time }}</span>
         </p>
       </div>
@@ -33,20 +55,7 @@
 
     <div class="flex flex-wrap items-center gap-3">
       <!-- Summary Counters -->
-      <div id="header-stats" class="flex items-center gap-2">
-        <div class="rounded-lg border border-slate-800 bg-slate-900/70 px-3 py-1.5 text-center">
-          <div class="text-[11px] font-medium uppercase tracking-wider text-slate-400">Repos</div>
-          <div class="text-base font-semibold text-white">{{ summary.total_repos }}</div>
-        </div>
-        <div class="rounded-lg border border-sky-500/20 bg-sky-500/10 px-3 py-1.5 text-center">
-          <div class="text-[11px] font-medium uppercase tracking-wider text-sky-300/80">Running</div>
-          <div class="text-base font-semibold text-sky-300">{{ summary.running }}</div>
-        </div>
-        <div class="rounded-lg border border-rose-500/20 bg-rose-500/10 px-3 py-1.5 text-center">
-          <div class="text-[11px] font-medium uppercase tracking-wider text-rose-300/80">Failed</div>
-          <div class="text-base font-semibold text-rose-300">{{ summary.failed }}</div>
-        </div>
-      </div>
+      {% with oob = false %}{% include "partials/header_stats.html" %}{% endwith %}
 
       <!-- Manual Sync Button -->
       <button
@@ -65,17 +74,7 @@
   </header>
 
   <!-- Rate Limit / Error Status Banner -->
-  <div id="status-banner" class="mt-4 empty:hidden">
-    {% if summary.rate_limit_until %}
-    <div class="rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-2.5 text-sm text-amber-200">
-      Bitbucket API rate limit active; polling paused until {{ summary.rate_limit_until }}.
-    </div>
-    {% elif summary.last_error %}
-    <div class="rounded-lg border border-rose-500/30 bg-rose-500/10 px-4 py-2.5 text-sm text-rose-200">
-      Sync warning: {{ summary.last_error }}
-    </div>
-    {% endif %}
-  </div>
+  {% with oob = false %}{% include "partials/status_banner.html" %}{% endwith %}
 
   <!-- Filter & Search Bar -->
   <form
@@ -111,6 +110,7 @@
         <button
           type="button"
           data-status-pill="{{ val }}"
+          aria-pressed="{{ 'true' if filter_status == val else 'false' }}"
           onclick="PipeBoard.setStatusFilter('{{ val }}')"
           class="rounded-md px-3 py-1 text-xs font-medium transition {% if filter_status == val %}bg-sky-500/20 text-sky-200 ring-1 ring-sky-500/40{% else %}text-slate-400 hover:text-slate-200{% endif %}"
         >
@@ -118,6 +118,26 @@
         </button>
         {% endfor %}
       </div>
+
+      <!-- Provider Filter (only when multiple providers are configured) -->
+      {% if multi_provider %}
+      <input type="hidden" id="filter-provider-input" name="provider" value="{{ filter_provider }}" />
+      <div class="inline-flex rounded-lg border border-slate-800 bg-slate-950 p-1" role="group" aria-label="Filter by provider">
+        {% set provider_options = [("all", "All")] %}
+        {% for prov in enabled_providers %}{% set _ = provider_options.append((prov, prov | provider_label)) %}{% endfor %}
+        {% for val, label in provider_options %}
+        <button
+          type="button"
+          data-provider-pill="{{ val }}"
+          aria-pressed="{{ 'true' if filter_provider == val else 'false' }}"
+          onclick="PipeBoard.setProviderFilter('{{ val }}')"
+          class="rounded-md px-3 py-1 text-xs font-medium transition {% if filter_provider == val %}bg-sky-500/20 text-sky-200 ring-1 ring-sky-500/40{% else %}text-slate-400 hover:text-slate-200{% endif %}"
+        >
+          {{ label }}
+        </button>
+        {% endfor %}
+      </div>
+      {% endif %}
     </div>
 
     <!-- Branch Filter -->
@@ -136,11 +156,7 @@
         hx-include="#filter-form"
         class="w-40 rounded-lg border border-slate-700/80 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-slate-100 placeholder-slate-500 focus:border-sky-500 focus:outline-none"
       />
-      <datalist id="known-branches">
-        {% for br in branches %}
-        <option value="{{ br }}"></option>
-        {% endfor %}
-      </datalist>
+      {% with oob = false %}{% include "partials/branch_datalist.html" %}{% endwith %}
     </div>
   </form>
 
@@ -176,7 +192,7 @@
   </main>
 
   <footer class="mt-8 flex items-center justify-between border-t border-slate-800/60 pt-4 text-xs text-slate-500">
-    <span>PipeBoard · Open-source Bitbucket Cloud Pipelines Dashboard</span>
+    <span>PipeBoard · Open-source {{ provider_titles | join(" & ") }} Dashboard</span>
     <span class="flex items-center gap-1.5">
       <span class="h-1.5 w-1.5 rounded-full bg-emerald-400"></span>
       Auto-refresh every 10s

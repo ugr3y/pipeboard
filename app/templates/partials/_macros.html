@@ -1,0 +1,44 @@
+{#- Shared UI macros for provider-aware rendering. -#}
+
+{% macro provider_badge(provider, size="sm") -%}
+{%- set is_gh = provider == "github" -%}
+<span
+  class="inline-flex shrink-0 items-center gap-1 rounded-md border font-medium {% if size == 'xs' %}px-1.5 py-px text-[10px]{% else %}px-1.5 py-0.5 text-[11px]{% endif %} {% if is_gh %}border-violet-500/30 bg-violet-500/10 text-violet-300{% else %}border-blue-500/30 bg-blue-500/10 text-blue-300{% endif %}"
+  title="{{ provider | provider_label }}"
+  data-provider-badge="{{ provider }}"
+>
+  <span class="h-1.5 w-1.5 rounded-full {% if is_gh %}bg-violet-400{% else %}bg-blue-400{% endif %}"></span>
+  {{ provider | provider_label }}
+</span>
+{%- endmacro %}
+
+{% macro workflow_badge(name) -%}
+<span
+  class="inline-flex max-w-[14rem] items-center gap-1 truncate rounded-md border border-violet-500/30 bg-violet-500/10 px-2 py-0.5 text-xs text-violet-200"
+  title="Workflow: {{ name }}"
+  data-workflow-badge
+>
+  <svg class="h-3 w-3 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+    <path stroke-linecap="round" stroke-linejoin="round" d="M3.75 6.75h16.5M3.75 12h16.5m-16.5 5.25H12" />
+  </svg>
+  <span class="truncate">{{ name }}</span>
+</span>
+{%- endmacro %}
+
+{% macro external_run_link(repo, run=none, oob=false) -%}
+{%- set href = ((run.run_url if run else "") | safe_url) or (repo.pipelines_url | safe_url) or (repo.web_url | safe_url) -%}
+{%- if href %}
+<a
+  id="logs-open-external"
+  {% if oob %}hx-swap-oob="true"{% endif %}
+  href="{{ href }}"
+  target="_blank"
+  rel="noopener noreferrer"
+  class="rounded-lg border border-slate-700 bg-slate-800/70 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-slate-800 hover:text-white"
+>
+  Open in {{ repo.provider | provider_label }} ↗
+</a>
+{%- else %}
+<span id="logs-open-external" {% if oob %}hx-swap-oob="true"{% endif %} class="hidden"></span>
+{%- endif %}
+{%- endmacro %}

@@ -1,0 +1,5 @@
+<datalist id="known-branches"{% if oob %} hx-swap-oob="true"{% endif %}>
+  {% for br in branches %}
+  <option value="{{ br }}"></option>
+  {% endfor %}
+</datalist>

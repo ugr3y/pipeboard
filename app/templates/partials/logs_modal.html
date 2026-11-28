@@ -1,3 +1,6 @@
+{% from "partials/_macros.html" import external_run_link, workflow_badge %}
+{% set is_gh = repo.provider == "github" %}
+{% set repo_key = repo.repo_key %}
 <dialog
   class="pb-dialog m-auto w-full max-w-5xl p-4"
   aria-labelledby="logs-modal-title"
@@ -7,19 +10,12 @@
     <div class="flex items-center justify-between border-b border-slate-800 px-5 py-4">
       <div>
         <h2 id="logs-modal-title" class="text-base font-semibold text-white">
-          Build History &amp; Step Logs
+          {% if is_gh %}Run History &amp; Job Logs{% else %}Build History &amp; Step Logs{% endif %}
         </h2>
         <p class="mt-0.5 font-mono text-xs text-sky-300">{{ repo.full_name or repo.slug }}</p>
       </div>
       <div class="flex items-center gap-2">
-        <a
-          href="{{ repo.web_url }}/pipelines"
-          target="_blank"
-          rel="noopener noreferrer"
-          class="rounded-lg border border-slate-700 bg-slate-800/70 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-slate-800 hover:text-white"
-        >
-          Open in Bitbucket ↗
-        </a>
+        {{ external_run_link(repo, selected_run) }}
         <button
           type="button"
           onclick="PipeBoard.closeActiveDialog()"
@@ -44,7 +40,10 @@
           {% for run in runs %}
           <button
             type="button"
-            hx-get="/partials/repos/{{ repo.slug }}/pipelines/{{ run.uuid | urlencode_path }}/steps"
+            hx-get="/partials/repos/{{ repo_key | urlencode_path }}/pipelines/{{ run.uuid | urlencode_path }}/steps"
+            data-run-button
+            aria-current="{{ 'true' if selected_run and run.uuid == selected_run.uuid else 'false' }}"
+            onclick="PipeBoard.markSelectedRun(this)"
             hx-target="#logs-steps-panel"
             hx-swap="innerHTML"
             class="w-full rounded-lg border px-3 py-2 text-left transition {% if selected_run and run.uuid == selected_run.uuid %}border-sky-500/40 bg-sky-500/10{% else %}border-slate-800 bg-slate-950/60 hover:border-slate-700 hover:bg-slate-800/60{% endif %}"
@@ -55,6 +54,9 @@
                 {{ run.status | status_label }}
               </span>
             </div>
+            {% if run.workflow_name %}
+            <div class="mt-1 truncate text-[11px] text-violet-300" title="{{ run.workflow_name }}">{{ run.workflow_name }}</div>
+            {% endif %}
             <div class="mt-1 truncate font-mono text-[11px] text-slate-300">
               {{ run.ref_name or "—" }}{% if run.is_custom %} · {{ run.selector_pattern }}{% endif %}
             </div>
@@ -68,14 +70,13 @@
 
       <!-- Steps & Log Viewer Panel -->
       <div id="logs-steps-panel" class="flex min-h-0 flex-col lg:col-span-9">
-        {% set repo_slug = repo.slug %}
         {% set pipeline_uuid = selected_run.uuid if selected_run else '' %}
         {% include "partials/logs_steps.html" %}
       </div>
     </div>
     {% else %}
     <div class="p-10 text-center text-sm text-slate-400">
-      No recent pipeline runs found for <span class="font-mono text-slate-200">{{ repo.slug }}</span>.
+      No recent {% if is_gh %}workflow{% else %}pipeline{% endif %} runs found for <span class="font-mono text-slate-200">{{ repo.full_name or repo.slug }}</span>.
     </div>
     {% endif %}
   </div>

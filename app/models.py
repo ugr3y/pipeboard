@@ -3,12 +3,41 @@
 from __future__ import annotations
 
 from enum import StrEnum
+from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
+
+
+class ProviderType(StrEnum):
+    """Supported CI/CD provider identifiers."""
+
+    BITBUCKET = "bitbucket"
+    GITHUB = "github"
+
+
+class ProviderCapabilities(BaseModel):
+    """Feature flags describing provider-specific behavior for UI and routes."""
+
+    supports_live_logs: bool = True
+    supports_secured_vars: bool = True
+    supports_adhoc_vars: bool = True
+    supports_native_rerun: bool = False
+    supports_default_pipeline: bool = True
+
+
+def make_repo_key(
+    provider: ProviderType,
+    slug: str,
+    full_name: str = "",
+) -> str:
+    """Build a globally unique, provider-scoped repository key."""
+    if provider == ProviderType.GITHUB and full_name:
+        return f"{provider.value}:{full_name}"
+    return f"{provider.value}:{slug}"
 
 
 class PipelineStatus(StrEnum):
-    """Canonical pipeline and step statuses normalized from Bitbucket API states."""
+    """Canonical pipeline and step statuses normalized across CI providers."""
 
     SUCCESSFUL = "SUCCESSFUL"
     FAILED = "FAILED"
@@ -38,25 +67,51 @@ FAILED_STATUSES: frozenset[PipelineStatus] = frozenset(
 
 
 class Repository(BaseModel):
-    """Cached metadata for a Bitbucket repository."""
+    """Cached metadata for a repository from any configured CI provider."""
 
+    provider: ProviderType = ProviderType.BITBUCKET
+    repo_key: str = ""
+    owner: str = ""
     slug: str
     uuid: str = ""
     name: str
     full_name: str = ""
     mainbranch: str = "main"
     web_url: str = ""
+    pipelines_url: str = ""
     has_pipelines: bool | None = None
     pipelines_checked_at: str | None = None
     last_polled_at: str | None = None
     is_active_run: bool = False
     updated_at: str | None = None
 
+    @model_validator(mode="after")
+    def _populate_derived_fields(self) -> Repository:
+        if not self.owner and "/" in self.full_name:
+            self.owner = self.full_name.split("/", 1)[0]
+        if not self.repo_key:
+            self.repo_key = make_repo_key(self.provider, self.slug, self.full_name)
+        if not self.pipelines_url and self.web_url:
+            base = self.web_url.rstrip("/")
+            suffix = "/actions" if self.provider == ProviderType.GITHUB else "/pipelines"
+            self.pipelines_url = f"{base}{suffix}"
+        return self
+
+    def commit_url(self, commit_hash: str | None) -> str:
+        """Build the provider-specific web URL for a commit hash."""
+        if not self.web_url or not commit_hash:
+            return ""
+        base = self.web_url.rstrip("/")
+        segment = "commit" if self.provider == ProviderType.GITHUB else "commits"
+        return f"{base}/{segment}/{commit_hash}"
+
 
 class PipelineRun(BaseModel):
-    """Cached metadata for a single Bitbucket pipeline execution."""
+    """Cached metadata for a single pipeline or workflow execution."""
 
     uuid: str
+    provider: ProviderType = ProviderType.BITBUCKET
+    repo_key: str = ""
     repo_slug: str
     build_number: int
     status: PipelineStatus = PipelineStatus.UNKNOWN
@@ -67,6 +122,9 @@ class PipelineRun(BaseModel):
     ref_name: str | None = None
     selector_type: str | None = None
     selector_pattern: str | None = None
+    workflow_id: str | None = None
+    workflow_name: str | None = None
+    run_url: str | None = None
     commit_hash: str | None = None
     commit_message: str | None = None
     creator_name: str | None = None
@@ -75,6 +133,12 @@ class PipelineRun(BaseModel):
     duration_seconds: int | None = None
     target_json: str | None = None
     synced_at: str | None = None
+
+    @model_validator(mode="after")
+    def _populate_repo_key(self) -> PipelineRun:
+        if not self.repo_key:
+            self.repo_key = make_repo_key(self.provider, self.repo_slug)
+        return self
 
     @property
     def short_commit(self) -> str:
@@ -100,7 +164,7 @@ class PipelineRun(BaseModel):
 
 
 class PipelineStep(BaseModel):
-    """A single step inside a Bitbucket pipeline run."""
+    """A single step (Bitbucket) or job (GitHub Actions) inside a pipeline run."""
 
     uuid: str
     name: str
@@ -117,22 +181,33 @@ class PipelineStep(BaseModel):
 
 
 class PipelineVariableDef(BaseModel):
-    """A variable declared inside a custom pipeline in bitbucket-pipelines.yml."""
+    """A variable or input declared for a triggerable pipeline/workflow."""
 
     name: str
     default: str | None = None
     allowed_values: list[str] = Field(default_factory=list)
+    input_type: Literal["string", "choice", "boolean", "environment"] = "string"
+    required: bool = False
+    description: str | None = None
 
 
 class CustomPipelineDef(BaseModel):
-    """A custom pipeline definition extracted from bitbucket-pipelines.yml."""
+    """A triggerable custom pipeline (Bitbucket) or workflow_dispatch workflow (GitHub)."""
 
     name: str
+    id: str = ""
+    path: str | None = None
     variables: list[PipelineVariableDef] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _default_id(self) -> CustomPipelineDef:
+        if not self.id:
+            self.id = self.name
+        return self
 
 
 class ParsedPipelinesYaml(BaseModel):
-    """Structured result of parsing a repository's bitbucket-pipelines.yml."""
+    """Structured result of parsing a repository's triggerable pipeline/workflow configs."""
 
     has_default: bool = False
     branches: list[str] = Field(default_factory=list)
@@ -156,12 +231,13 @@ class DashboardSummary(BaseModel):
     successful: int = 0
     last_sync: str | None = None
     rate_limit_until: str | None = None
+    rate_limits: dict[str, str] = Field(default_factory=dict)
     last_error: str | None = None
     is_syncing: bool = False
 
 
 class TriggerVariableInput(BaseModel):
-    """A variable submitted when triggering a pipeline."""
+    """A variable or workflow input submitted when triggering a pipeline."""
 
     key: str
     value: str = ""
@@ -169,7 +245,7 @@ class TriggerVariableInput(BaseModel):
 
 
 class TriggerPipelineRequest(BaseModel):
-    """API payload for triggering a pipeline on a repository."""
+    """API payload for triggering a pipeline or workflow on a repository."""
 
     branch: str = Field(..., min_length=1)
     custom_pipeline: str | None = None

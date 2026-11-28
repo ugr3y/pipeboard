@@ -57,7 +57,14 @@
     }, 4200);
   }
 
-  function buildVariableRow({ key = "", value = "", allowedValues = [], lockedKey = false, index = 0 }) {
+  function buildVariableRow({
+    key = "",
+    value = "",
+    allowedValues = [],
+    lockedKey = false,
+    index = 0,
+    supportsSecured = true,
+  }) {
     const row = document.createElement("div");
     row.className = "pb-var-row grid grid-cols-12 items-center gap-2 rounded-lg border border-slate-800 bg-slate-900/60 p-2";
 
@@ -123,7 +130,90 @@
       reindexVariableCheckboxes();
     });
 
-    row.append(keyInput, valueControl, securedWrap, removeBtn);
+    if (supportsSecured) {
+      row.append(keyInput, valueControl, securedWrap, removeBtn);
+    } else {
+      valueControl.classList.replace("col-span-5", "col-span-7");
+      row.append(keyInput, valueControl, removeBtn);
+    }
+    return row;
+  }
+
+  /**
+   * Build a fixed, typed input row for providers whose triggers only accept declared
+   * inputs (GitHub Actions workflow_dispatch). Keys are not editable, there is no
+   * Secret toggle, and choice/boolean inputs render as selects.
+   */
+  function buildInputRow(def, index) {
+    const name = String(def.name || "");
+    const inputType = def.input_type || "string";
+    const required = Boolean(def.required);
+    const allowedValues = Array.isArray(def.allowed_values) ? def.allowed_values.map(String) : [];
+    const defaultValue = def.default == null ? "" : String(def.default);
+    const controlId = `trigger-input-${index}`;
+
+    const row = document.createElement("div");
+    row.className = "pb-var-row pb-input-row rounded-lg border border-slate-800 bg-slate-900/60 p-2.5";
+    row.dataset.inputType = inputType;
+
+    const header = document.createElement("div");
+    header.className = "flex items-center justify-between gap-2";
+
+    const label = document.createElement("label");
+    label.htmlFor = controlId;
+    label.className = "font-mono text-xs text-slate-200";
+    label.textContent = name;
+    if (required) {
+      const star = document.createElement("span");
+      star.className = "ml-0.5 text-rose-400";
+      star.setAttribute("aria-hidden", "true");
+      star.textContent = "*";
+      label.appendChild(star);
+    }
+
+    const typeTag = document.createElement("span");
+    typeTag.className = "rounded bg-slate-800 px-1.5 py-px text-[10px] uppercase tracking-wider text-slate-400";
+    typeTag.textContent = required ? `${inputType} · required` : inputType;
+    header.append(label, typeTag);
+
+    const keyInput = document.createElement("input");
+    keyInput.type = "hidden";
+    keyInput.name = "var_key";
+    keyInput.value = name;
+
+    let control;
+    if (allowedValues.length > 0) {
+      // Like GitHub's own "Run workflow" form, fall back to the first option when no default.
+      control = document.createElement("select");
+      for (const optVal of allowedValues) {
+        const opt = document.createElement("option");
+        opt.value = optVal;
+        opt.textContent = optVal;
+        if (optVal === defaultValue) opt.selected = true;
+        control.appendChild(opt);
+      }
+    } else {
+      control = document.createElement("input");
+      control.type = "text";
+      control.value = defaultValue;
+      control.placeholder = inputType === "environment" ? "Environment name" : "Value";
+    }
+    control.id = controlId;
+    control.name = "var_value";
+    control.required = required;
+    control.className =
+      "mt-1.5 w-full rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 placeholder-slate-500 focus:border-sky-500 focus:outline-none";
+
+    row.append(header, keyInput, control);
+
+    if (def.description) {
+      const help = document.createElement("p");
+      help.id = `${controlId}-help`;
+      help.className = "mt-1 text-[11px] text-slate-500";
+      help.textContent = String(def.description);
+      control.setAttribute("aria-describedby", help.id);
+      row.appendChild(help);
+    }
     return row;
   }
 
@@ -152,11 +242,17 @@
       map = {};
     }
 
+    const supportsAdhoc = section.dataset.supportsAdhoc !== "false";
+    const supportsSecured = section.dataset.supportsSecured !== "false";
     const selectedName = select.value;
     const defs = selectedName && Array.isArray(map[selectedName]) ? map[selectedName] : [];
 
     list.innerHTML = "";
     defs.forEach((def, idx) => {
+      if (!supportsAdhoc) {
+        list.appendChild(buildInputRow(def, idx));
+        return;
+      }
       list.appendChild(
         buildVariableRow({
           key: def.name || "",
@@ -164,16 +260,25 @@
           allowedValues: def.allowed_values || [],
           lockedKey: false,
           index: idx,
+          supportsSecured,
         }),
       );
     });
+
+    const emptyNote = section.querySelector("#trigger-variables-empty");
+    if (emptyNote) {
+      emptyNote.classList.toggle("hidden", supportsAdhoc || !selectedName || defs.length > 0);
+    }
   }
 
   function addCustomVariableRow() {
     const list = document.getElementById("trigger-variables-list");
     if (!list) return;
+    const section = document.getElementById("trigger-vars-section");
+    if (section && section.dataset.supportsAdhoc === "false") return;
+    const supportsSecured = !section || section.dataset.supportsSecured !== "false";
     const idx = list.querySelectorAll(".pb-var-row").length;
-    list.appendChild(buildVariableRow({ index: idx }));
+    list.appendChild(buildVariableRow({ index: idx, supportsSecured }));
   }
 
   function autoScrollLogViewer() {
@@ -199,22 +304,48 @@
     }
   }
 
-  function setStatusFilter(value) {
-    const input = document.getElementById("filter-status-input");
+  const SELECTED_RUN_CLASSES = ["border-sky-500/40", "bg-sky-500/10"];
+  const UNSELECTED_RUN_CLASSES = [
+    "border-slate-800",
+    "bg-slate-950/60",
+    "hover:border-slate-700",
+    "hover:bg-slate-800/60",
+  ];
+
+  function markSelectedRun(button) {
+    document.querySelectorAll("[data-run-button]").forEach((btn) => {
+      const selected = btn === button;
+      SELECTED_RUN_CLASSES.forEach((cls) => btn.classList.toggle(cls, selected));
+      UNSELECTED_RUN_CLASSES.forEach((cls) => btn.classList.toggle(cls, !selected));
+      btn.setAttribute("aria-current", selected ? "true" : "false");
+    });
+  }
+
+  function setPillFilter(inputId, pillAttr, value) {
+    const input = document.getElementById(inputId);
     if (!input) return;
     input.value = value;
-    document.querySelectorAll("[data-status-pill]").forEach((btn) => {
-      const active = btn.dataset.statusPill === value;
+    document.querySelectorAll(`[${pillAttr}]`).forEach((btn) => {
+      const active = btn.getAttribute(pillAttr) === value;
       btn.classList.toggle("bg-sky-500/20", active);
       btn.classList.toggle("text-sky-200", active);
       btn.classList.toggle("ring-1", active);
       btn.classList.toggle("ring-sky-500/40", active);
       btn.classList.toggle("text-slate-400", !active);
       btn.classList.toggle("hover:text-slate-200", !active);
+      btn.setAttribute("aria-pressed", active ? "true" : "false");
     });
     if (window.htmx) {
       window.htmx.trigger(document.body, "refresh-pipelines");
     }
+  }
+
+  function setStatusFilter(value) {
+    setPillFilter("filter-status-input", "data-status-pill", value);
+  }
+
+  function setProviderFilter(value) {
+    setPillFilter("filter-provider-input", "data-provider-pill", value);
   }
 
   window.PipeBoard = {
@@ -222,7 +353,9 @@
     renderSelectedPipelineVariables,
     addCustomVariableRow,
     copyStepLog,
+    markSelectedRun,
     setStatusFilter,
+    setProviderFilter,
     showToast,
   };
 
@@ -236,6 +369,44 @@
     } else if (targetId === "step-log-container") {
       autoScrollLogViewer();
     }
+  });
+
+  // htmx 2 does not swap 4xx/5xx responses by default. Trigger failures return an
+  // escaped HTML fragment meant for the modal's error slot, so let those swap in.
+  document.body.addEventListener("htmx:beforeSwap", (event) => {
+    const detail = event.detail || {};
+    const xhr = detail.xhr;
+    if (!xhr || xhr.status < 400) return;
+    const contentType = xhr.getResponseHeader("Content-Type") || "";
+    if (detail.target?.id === "trigger-form-error" && contentType.includes("text/html")) {
+      detail.shouldSwap = true;
+      detail.isError = false;
+    }
+  });
+
+  function errorMessageFromResponse(xhr) {
+    const fallback = `Request failed (HTTP ${xhr.status}).`;
+    const contentType = xhr.getResponseHeader("Content-Type") || "";
+    if (!contentType.includes("application/json")) return fallback;
+    try {
+      const body = JSON.parse(xhr.responseText || "{}");
+      if (typeof body.detail === "string" && body.detail) return body.detail;
+      if (Array.isArray(body.detail) && body.detail[0]?.msg) return String(body.detail[0].msg);
+    } catch {
+      /* fall through */
+    }
+    return fallback;
+  }
+
+  // Surface errors from user-initiated requests (sync, re-run, trigger, opening modals)
+  // instead of failing silently. Background polling is skipped to avoid toast spam.
+  document.body.addEventListener("htmx:responseError", (event) => {
+    const detail = event.detail || {};
+    const xhr = detail.xhr;
+    if (!xhr) return;
+    const trigger = detail.elt?.getAttribute?.("hx-trigger") || "";
+    if (trigger.includes("every")) return;
+    showToast(errorMessageFromResponse(xhr), "error");
   });
 
   document.body.addEventListener("close-modal", () => {

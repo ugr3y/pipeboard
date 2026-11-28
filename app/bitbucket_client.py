@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import re
 from collections.abc import Awaitable, Callable
 from typing import Any
 from urllib.parse import quote, urlparse
@@ -17,16 +16,22 @@ from app.models import (
     PipelineRun,
     PipelineStatus,
     PipelineStep,
+    ProviderType,
     Repository,
     TriggerVariableInput,
+    make_repo_key,
+)
+from app.providers.base import (
+    ProviderAPIError,
+    ProviderNotFoundError,
+    ProviderRateLimitError,
+    strip_ansi,
 )
 
 logger = logging.getLogger(__name__)
 
-ANSI_ESCAPE_RE = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
 
-
-class BitbucketAPIError(Exception):
+class BitbucketAPIError(ProviderAPIError):
     """Base error raised when Bitbucket Cloud API returns an unexpected response."""
 
     def __init__(
@@ -35,23 +40,20 @@ class BitbucketAPIError(Exception):
         status_code: int | None = None,
         retry_after: float | None = None,
     ) -> None:
-        super().__init__(message)
-        self.message = message
-        self.status_code = status_code
-        self.retry_after = retry_after
+        super().__init__(
+            message,
+            status_code=status_code,
+            retry_after=retry_after,
+            provider=ProviderType.BITBUCKET,
+        )
 
 
-class BitbucketRateLimitError(BitbucketAPIError):
+class BitbucketRateLimitError(BitbucketAPIError, ProviderRateLimitError):
     """Raised when Bitbucket Cloud responds with HTTP 429 after retries are exhausted."""
 
 
-class BitbucketNotFoundError(BitbucketAPIError):
+class BitbucketNotFoundError(BitbucketAPIError, ProviderNotFoundError):
     """Raised when a requested Bitbucket resource returns HTTP 404."""
-
-
-def strip_ansi(text: str) -> str:
-    """Remove ANSI escape sequences from terminal log output."""
-    return ANSI_ESCAPE_RE.sub("", text)
 
 
 def normalize_bitbucket_status(
@@ -102,6 +104,8 @@ def parse_pipeline_payload(repo_slug: str, payload: dict[str, Any]) -> PipelineR
 
     return PipelineRun(
         uuid=str(payload.get("uuid") or ""),
+        provider=ProviderType.BITBUCKET,
+        repo_key=make_repo_key(ProviderType.BITBUCKET, repo_slug),
         repo_slug=repo_slug,
         build_number=int(payload.get("build_number") or 0),
         status=status,
@@ -152,6 +156,8 @@ class BitbucketClient:
             follow_redirects=True,
             transport=transport,
         )
+        self.last_discovery_complete: bool = True
+        self.last_discovery_warning: str | None = None
 
     async def aclose(self) -> None:
         """Close the underlying httpx.AsyncClient."""
@@ -277,6 +283,8 @@ class BitbucketClient:
 
     async def list_repositories(self, max_pages: int = 50) -> list[Repository]:
         """List all repositories in the configured workspace, applying REPO_FILTER_REGEX."""
+        self.last_discovery_complete = False
+        self.last_discovery_warning = None
         repos: list[Repository] = []
         next_url: str | None = f"/repositories/{quote(self.workspace, safe='')}"
         params: dict[str, Any] | None = {"pagelen": 100}
@@ -285,12 +293,28 @@ class BitbucketClient:
         pages = 0
         while next_url and pages < max_pages:
             response = await self._request("GET", next_url, params=params)
-            payload = response.json()
+            try:
+                payload = response.json()
+            except ValueError as exc:
+                raise BitbucketAPIError(
+                    f"Malformed JSON in Bitbucket repository discovery response: {exc}",
+                    status_code=response.status_code,
+                ) from exc
+            if not isinstance(payload, dict) or not isinstance(payload.get("values"), list):
+                raise BitbucketAPIError(
+                    "Unexpected Bitbucket repository discovery response: expected JSON object "
+                    "with a 'values' list.",
+                    status_code=response.status_code,
+                )
             pages += 1
 
-            for item in payload.get("values", []):
-                slug = str(item.get("slug") or "")
-                if not slug or not pattern.search(slug):
+            for item in payload["values"]:
+                if not isinstance(item, dict) or not isinstance(item.get("slug"), str):
+                    raise BitbucketAPIError("Invalid repository in Bitbucket discovery response.")
+                slug = item["slug"].strip()
+                if not slug:
+                    raise BitbucketAPIError("Missing repository slug in Bitbucket discovery.")
+                if not pattern.search(slug):
                     continue
                 mainbranch_obj = item.get("mainbranch") or {}
                 links = item.get("links") or {}
@@ -299,6 +323,9 @@ class BitbucketClient:
                 )
                 repos.append(
                     Repository(
+                        provider=ProviderType.BITBUCKET,
+                        repo_key=make_repo_key(ProviderType.BITBUCKET, slug),
+                        owner=self.workspace,
                         slug=slug,
                         uuid=str(item.get("uuid") or ""),
                         name=str(item.get("name") or slug),
@@ -308,9 +335,19 @@ class BitbucketClient:
                     )
                 )
 
-            next_url = payload.get("next")
+            raw_next = payload.get("next")
+            next_url = raw_next if isinstance(raw_next, str) and raw_next else None
             params = None  # Pagination 'next' URL already contains query params.
 
+        if next_url is not None:
+            self.last_discovery_complete = False
+            self.last_discovery_warning = (
+                f"Repository discovery incomplete (pagination truncated at {max_pages} pages); "
+                "cached repositories were not pruned."
+            )
+        else:
+            self.last_discovery_complete = True
+            self.last_discovery_warning = None
         return repos
 
     async def list_pipelines(self, repo_slug: str, pagelen: int = 10) -> list[PipelineRun]:

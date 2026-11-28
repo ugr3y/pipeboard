@@ -2,6 +2,7 @@
 @source "../templates";
 @source "../templating.py";
 @source "../routes";
+@source "./pipeboard.js";
 
 :root {
   color-scheme: dark;
