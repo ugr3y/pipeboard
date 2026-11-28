@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
+import math
 import re
 import time
 from collections.abc import Awaitable, Callable
-from datetime import datetime
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Any, Literal
 from urllib.parse import quote, urlparse
 
@@ -40,6 +42,11 @@ logger = logging.getLogger(__name__)
 _LINK_ENTRY_RE = re.compile(r"<([^>]+)>([^<]*)")
 _REL_NEXT_RE = re.compile(r';\s*rel\s*=\s*"?next"?(?:\s*;|\s*,|\s*$)', re.IGNORECASE)
 _IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+_SECONDARY_RATE_LIMIT_MARKERS = ("secondary rate limit", "abuse detection")
+
+MIN_RATE_LIMIT_FALLBACK_SECONDS = 60.0
+MAX_RATE_LIMIT_WINDOW_SECONDS = 86_400.0
+MAX_INLINE_RETRY_SLEEP_SECONDS = 5.0
 
 OwnerType = Literal["auto", "org", "user"]
 
@@ -219,6 +226,7 @@ class GitHubProvider:
         blob_transport: httpx.AsyncBaseTransport | None = None,
         max_retries: int = 3,
         base_backoff: float = 1.0,
+        max_inline_retry_sleep: float = MAX_INLINE_RETRY_SLEEP_SECONDS,
         on_rate_limit: Callable[[float], Awaitable[None]] | None = None,
     ) -> None:
         self.settings = settings
@@ -263,6 +271,7 @@ class GitHubProvider:
 
         self.max_retries = max_retries
         self.base_backoff = base_backoff
+        self.max_inline_retry_sleep = max_inline_retry_sleep
         self.on_rate_limit = on_rate_limit
 
         self._resolved_owner_type: Literal["org", "user"] | None = None
@@ -326,30 +335,54 @@ class GitHubProvider:
                 return True
             if response.headers.get("Retry-After") is not None:
                 return True
+            detail = ""
+            try:
+                err_json = response.json()
+                if isinstance(err_json, dict) and isinstance(err_json.get("message"), str):
+                    detail = err_json["message"]
+            except ValueError:
+                pass
+            if not detail:
+                detail = response.text[:512]
+            lowered = detail.lower()
+            if any(marker in lowered for marker in _SECONDARY_RATE_LIMIT_MARKERS):
+                return True
         return False
 
     @staticmethod
     def _compute_rate_limit_delay(response: httpx.Response, fallback: float) -> float:
         retry_after = response.headers.get("Retry-After")
         if retry_after:
+            stripped = retry_after.strip()
             try:
-                parsed = float(retry_after)
-                if parsed >= 0:
-                    return min(parsed, 120.0)
+                parsed = float(stripped)
+                if math.isfinite(parsed) and parsed >= 0:
+                    return min(parsed, MAX_RATE_LIMIT_WINDOW_SECONDS)
             except ValueError:
-                pass
+                try:
+                    parsed_dt = parsedate_to_datetime(stripped)
+                    if parsed_dt.tzinfo is None:
+                        parsed_dt = parsed_dt.replace(tzinfo=UTC)
+                    delta = (parsed_dt - datetime.now(UTC)).total_seconds()
+                    if math.isfinite(delta):
+                        return min(max(delta, 0.0), MAX_RATE_LIMIT_WINDOW_SECONDS)
+                except (TypeError, ValueError, OverflowError):
+                    pass
 
-        reset_raw = response.headers.get("X-RateLimit-Reset")
-        if reset_raw:
-            try:
-                reset_ts = float(reset_raw)
-                delta = reset_ts - time.time()
-                if delta > 0:
-                    return min(delta, 120.0)
-            except ValueError:
-                pass
+        remaining = response.headers.get("X-RateLimit-Remaining")
+        if remaining in {None, "0"}:
+            reset_raw = response.headers.get("X-RateLimit-Reset")
+            if reset_raw:
+                try:
+                    reset_ts = float(reset_raw)
+                    if math.isfinite(reset_ts):
+                        delta = reset_ts - time.time()
+                        if delta > 0:
+                            return min(delta, MAX_RATE_LIMIT_WINDOW_SECONDS)
+                except ValueError:
+                    pass
 
-        return fallback
+        return max(fallback, MIN_RATE_LIMIT_FALLBACK_SECONDS)
 
     async def _request(
         self,
@@ -397,11 +430,15 @@ class GitHubProvider:
             if self._is_rate_limit_response(response):
                 delay = self._compute_rate_limit_delay(
                     response,
-                    self.base_backoff * (2**attempt),
+                    max(self.base_backoff * (2**attempt), MIN_RATE_LIMIT_FALLBACK_SECONDS),
                 )
                 if self.on_rate_limit is not None:
                     await self.on_rate_limit(delay)
-                if is_idempotent and attempt < self.max_retries:
+                if (
+                    is_idempotent
+                    and attempt < self.max_retries
+                    and delay <= self.max_inline_retry_sleep
+                ):
                     logger.warning(
                         "GitHub rate limit (%s) on %s %s; backing off %.1fs",
                         response.status_code,
@@ -755,10 +792,7 @@ class GitHubProvider:
         branch: str,
     ) -> tuple[ParsedPipelinesYaml, str | None]:
         """Load active `workflow_dispatch`-enabled workflows and their inputs for a branch."""
-        try:
-            workflows = await self._list_workflows(repo)
-        except ProviderAPIError as exc:
-            return ParsedPipelinesYaml(has_default=False), exc.message
+        workflows = await self._list_workflows(repo)
 
         active_workflows = [
             wf
@@ -767,7 +801,7 @@ class GitHubProvider:
         ]
 
         custom_defs: list[CustomPipelineDef] = []
-        parse_errors: list[str] = []
+        workflow_errors: list[str] = []
 
         for wf in active_workflows:
             wf_path = str(wf.get("path") or "")
@@ -776,6 +810,8 @@ class GitHubProvider:
 
             try:
                 raw_yaml = await self._fetch_file_text(repo, wf_path, ref=branch)
+            except ProviderRateLimitError:
+                raise
             except ProviderAPIError as exc:
                 logger.warning(
                     "Failed to fetch workflow file %s@%s for %s: %s",
@@ -784,6 +820,7 @@ class GitHubProvider:
                     repo.repo_key,
                     exc.message,
                 )
+                workflow_errors.append(f"{wf_path}: {exc.message}")
                 continue
 
             if raw_yaml is None:
@@ -796,7 +833,7 @@ class GitHubProvider:
                 fallback_name=wf_name,
             )
             if parsed.parse_error:
-                parse_errors.append(f"{wf_path}: {parsed.parse_error}")
+                workflow_errors.append(f"{wf_path}: {parsed.parse_error}")
                 continue
 
             if parsed.has_workflow_dispatch:
@@ -809,7 +846,7 @@ class GitHubProvider:
                     )
                 )
 
-        error_msg = "; ".join(parse_errors) if parse_errors and not custom_defs else None
+        error_msg = "; ".join(workflow_errors) if workflow_errors else None
         return (
             ParsedPipelinesYaml(
                 has_default=False,

@@ -7,7 +7,11 @@ from collections.abc import Awaitable, Callable
 
 import httpx
 
-from app.bitbucket_client import BitbucketAPIError, BitbucketClient
+from app.bitbucket_client import (
+    MAX_INLINE_RETRY_SLEEP_SECONDS,
+    BitbucketAPIError,
+    BitbucketClient,
+)
 from app.config import Settings
 from app.models import (
     ParsedPipelinesYaml,
@@ -18,6 +22,7 @@ from app.models import (
     Repository,
     TriggerPipelineRequest,
 )
+from app.providers.base import ProviderRateLimitError
 from app.yaml_parser import parse_bitbucket_pipelines_yaml
 
 
@@ -42,6 +47,7 @@ class BitbucketProvider:
         transport: httpx.AsyncBaseTransport | None = None,
         max_retries: int = 3,
         base_backoff: float = 1.0,
+        max_inline_retry_sleep: float = MAX_INLINE_RETRY_SLEEP_SECONDS,
         on_rate_limit: Callable[[float], Awaitable[None]] | None = None,
     ) -> None:
         self.settings = settings
@@ -50,6 +56,7 @@ class BitbucketProvider:
             transport=transport,
             max_retries=max_retries,
             base_backoff=base_backoff,
+            max_inline_retry_sleep=max_inline_retry_sleep,
             on_rate_limit=on_rate_limit,
         )
 
@@ -114,6 +121,8 @@ class BitbucketProvider:
         """Fetch and parse bitbucket-pipelines.yml for the selected branch."""
         try:
             raw_yaml = await self.client.get_pipelines_yaml(repo.slug, ref=branch)
+        except ProviderRateLimitError:
+            raise
         except BitbucketAPIError as exc:
             return ParsedPipelinesYaml(), exc.message
 

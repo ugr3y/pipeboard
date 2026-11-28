@@ -24,6 +24,7 @@ from app.routes.api import router as api_router
 from app.routes.ui import router as ui_router
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+logger = logging.getLogger(__name__)
 
 
 def _configure_logging(level: str) -> None:
@@ -85,10 +86,19 @@ def create_app(
         try:
             yield
         finally:
-            await poller.stop()
-            for provider in providers.values():
-                await provider.aclose()
-            await db.close()
+            try:
+                await poller.stop()
+            except Exception:
+                logger.exception("Error stopping background poller during shutdown")
+            for ptype, provider in providers.items():
+                try:
+                    await provider.aclose()
+                except Exception:
+                    logger.exception("Error closing %s provider during shutdown", ptype.value)
+            try:
+                await db.close()
+            except Exception:
+                logger.exception("Error closing database during shutdown")
 
     app = FastAPI(
         title="PipeBoard",
