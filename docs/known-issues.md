@@ -12,7 +12,9 @@ findings are kept under [Resolved history](#resolved-history).
 - **Status values:**
   - `Open`
   - `In progress`
-  - `Fixed (<commit>)`
+  - `Fixed (<commit>)`. While the fix is on an unmerged branch, use the batch
+    name (e.g. `Fixed (Batch 1)`), then swap in the commit or PR once it lands
+    on `main`, so squash merges and rebases don't leave stale hashes.
   - `Won't fix (<reason>)`
   - `Not reproduced`
 - **Fixing an issue:** update its row in the table, add a one-line resolution
@@ -42,11 +44,11 @@ findings are kept under [Resolved history](#resolved-history).
 
 | ID | Finding | Area | Status |
 |----|---------|------|--------|
-| PB-001 ✔︎ | Non-idempotent POSTs are retried, so a dispatch or rerun can run twice | GitHub provider | Open |
-| PB-002 ✔︎ | YAML alias bomb in a workflow file causes memory/CPU DoS | Workflow parser | Open |
+| PB-001 ✔︎ | Non-idempotent POSTs are retried, so a dispatch or rerun can run twice | GitHub provider | Fixed (Batch 1) |
+| PB-002 ✔︎ | YAML alias bomb in a workflow file causes memory/CPU DoS | Workflow parser | Fixed (Batch 1) |
 | PB-003 ✔︎ | Rate-limit backoff capped at 120 s, and requests sleep up to ~6 min | GitHub / Bitbucket clients | Open |
 | PB-004 ✔︎ | A failed discovery retries every 5 s and stops all run polling for that provider | Poller | Open |
-| PB-005 ✔︎ | Rerun with an unknown `pipeline_uuid` triggers the default pipeline on the main branch | Routes / Bitbucket | Open |
+| PB-005 ✔︎ | Rerun with an unknown `pipeline_uuid` triggers the default pipeline on the main branch | Routes / Bitbucket | Fixed (Batch 1) |
 | PB-006 | DNS rebinding bypasses the CSRF check on instances without `DASHBOARD_PASSWORD` | Security | Open |
 
 ### P2
@@ -74,7 +76,7 @@ findings are kept under [Resolved history](#resolved-history).
 | PB-020 | Log redirect handling: renamed repos give an empty log, relative `Location` fails, blob redirects are unrestricted | GitHub provider | Open |
 | PB-021 | Job logs are fully buffered in memory, and the output exceeds `max_bytes` | GitHub provider | Open |
 | PB-022 | Unvalidated JSON/base64 raise non-`ProviderAPIError` exceptions | GitHub provider | Open |
-| PB-023 | YAML 1.1 coercion corrupts choice options and defaults (`yes` → `true`) | Workflow parser | Open |
+| PB-023 | YAML 1.1 coercion corrupts choice options and defaults (`yes` → `true`) | Workflow parser | Fixed (Batch 1) |
 | PB-024 | Malformed JSON trigger body returns 500 | Routes | Open |
 | PB-025 | Bitbucket webhook: non-object payload returns 500, and the payload workspace is ignored | Webhooks | Open |
 | PB-026 | Webhook request body size is unbounded | Webhooks / Security | Open |
@@ -88,6 +90,7 @@ findings are kept under [Resolved history](#resolved-history).
 | PB-034 | Uncached GitHub routes can read any public repo when `GITHUB_OWNER` is empty | Routes / Scope | Open |
 | PB-035 | Empty optional inputs override workflow defaults on dispatch | GitHub provider | Open |
 | PB-036 | Expected API errors during the initial sync are logged as unexpected tracebacks | Poller | Open |
+| PB-043 | YAML 1.1 coercion corrupts Bitbucket variable defaults and allowed values | Bitbucket parser | Won't fix (matches Bitbucket's own YAML 1.1 parsing) |
 
 ### Nits
 
@@ -132,6 +135,10 @@ findings are kept under [Resolved history](#resolved-history).
 - **Fix direction:** Never retry POST, or retry it only on connect errors where
   the request was never sent. Add a test asserting a single POST on
   `ReadTimeout` and on 502.
+- **Resolution (Batch 1):** Restricted retries in `GitHubProvider._request`
+  and `BitbucketClient._request` to idempotent methods (`GET`, `HEAD`,
+  `OPTIONS`). Regression tests: `test_github_post_is_never_retried_on_timeout_or_502`,
+  `test_bitbucket_post_is_never_retried_on_timeout_or_502`.
 
 ### PB-002. YAML alias bomb in a workflow file causes memory/CPU DoS
 
@@ -149,6 +156,18 @@ findings are kept under [Resolved history](#resolved-history).
     invalid.
   - Cap the workflow file size before parsing.
   - Run `parse_workflow` in a thread (`asyncio.to_thread`).
+- **Resolution (Batch 1):** Added a 512 KB size cap, scalar-only
+  stringification in `workflow_parser.py` and `yaml_parser.py`, and offloaded
+  parsing via `asyncio.to_thread`. The scalar-only check is the actual fix:
+  PyYAML composes aliases as shared references, so a bomb stays small until
+  something stringifies it. The loaders also cap alias references at 10,000 as
+  defense in depth. An initial cap of 100 rejected ordinary Bitbucket files
+  that reuse steps through anchors, so it was raised. Regression tests:
+  `test_parse_rejects_yaml_alias_bomb_and_oversized_file`,
+  `test_parse_bitbucket_yaml_rejects_oversized_and_non_scalar_alias_bomb`,
+  `test_parse_accepts_realistic_anchor_reuse`,
+  `test_parse_bitbucket_yaml_accepts_realistic_step_anchor_reuse`,
+  `test_parse_bitbucket_yaml_keeps_date_like_defaults`.
 
 ### PB-003. Rate-limit backoff capped at 120 s, and requests sleep up to ~6 min
 
@@ -191,6 +210,9 @@ findings are kept under [Resolved history](#resolved-history).
   `{"target":{"ref_name":"main"}}` upstream. GitHub returns a misleading 400.
 - **Fix direction:** Return 404 when an explicit `pipeline_uuid` is given but
   not found. Keep the "latest run" fallback only when no ID is passed.
+- **Resolution (Batch 1):** `POST /api/repos/{repo_key}/rerun` now returns
+  HTTP 404 when an explicit `pipeline_uuid` is not found for the repository.
+  Regression test: `test_rerun_with_unknown_pipeline_uuid_returns_404_without_triggering_default`.
 
 ### PB-006. DNS rebinding bypasses the CSRF check on instances without `DASHBOARD_PASSWORD`
 
@@ -444,6 +466,16 @@ findings are kept under [Resolved history](#resolved-history).
 - **Fix direction:** Load with a YAML 1.2-style resolver, or a custom
   `SafeLoader` that keeps scalars as strings. Parse `required` strictly.
   Support `number`.
+- **Resolution (Batch 1):** Custom `_WorkflowSafeLoader` resolves only null
+  and the YAML 1.2 core booleans (`true`/`True`/`TRUE`, `false`/`False`/`FALSE`).
+  Everything else stays an exact string (`yes`/`no`, `1.10`, `010`). Boolean
+  input defaults are normalised to lowercase so they match the UI's
+  `false`/`true` options. `required` is parsed strictly, and the `number` input
+  type is supported (UI `<input type="number">`). Regression tests:
+  `test_parse_preserves_yaml12_scalars_and_strict_required`,
+  `test_parse_boolean_defaults_accept_yaml12_core_forms`. The Bitbucket parser
+  deliberately keeps YAML 1.1 coercion, because Bitbucket itself parses that
+  way: see PB-043.
 
 ### PB-024. Malformed JSON trigger body returns 500
 
@@ -571,6 +603,35 @@ findings are kept under [Resolved history](#resolved-history).
 - **Fix direction:** Add an `except ProviderAPIError` branch that logs a
   warning, as the discovery path does.
 
+### PB-043. YAML 1.1 coercion corrupts Bitbucket variable defaults and allowed values
+
+- **Location:** `app/yaml_parser.py` (`parse_bitbucket_pipelines_yaml`, which
+  loads with `_BoundedSafeLoader`, a plain `SafeLoader` resolver set).
+- **Problem:** The same issue as PB-023, in the Bitbucket parser:
+  - `default: 1.10` becomes `"1.1"`.
+  - `allowed-values: [yes, no]` becomes `["true", "false"]`.
+  - `010` becomes `"8"`.
+  - Branch-pattern and custom-pipeline keys go through the same coercion.
+- **Scenario:** A custom pipeline whose variable lists `yes`/`no` is triggered
+  with `true`, which the pipeline's script doesn't expect. Found during the
+  Batch 1 review.
+- **Fix direction:** Reuse the PB-023 resolver set (null plus YAML 1.2 core
+  booleans) for `bitbucket-pipelines.yml`. Check first that Bitbucket's own
+  parser treats these values as strings.
+- **Resolution: Won't fix (matches Bitbucket's own parsing).** Checked against
+  live Bitbucket on 2026-11-29 with a probe pipeline (`allowed-values: [yes, no]`,
+  `default: 1.10`, `default: 010`):
+  - Bitbucket's Run pipeline dialog offered `true`, `1.1` and `8`.
+  - The step environment received `true 1.1 8`.
+  - Bitbucket's in-browser editor flags unquoted `1.10` and `010` with
+    "Expected a string but found a scalar".
+
+  PipeBoard already shows and sends the same values Bitbucket uses, so keeping
+  the literal text would send values Bitbucket doesn't list. `_BoundedSafeLoader`
+  now documents why it keeps YAML 1.1 resolution. Workflow authors who want the
+  literal text must quote it, in Bitbucket as well as in PipeBoard. Regression
+  test: `test_parse_bitbucket_yaml_matches_bitbucket_yaml11_scalars`.
+
 ## Nit details
 
 - **PB-037:** `app/providers/github.py:179`. For tag-push runs, `head_branch`
@@ -638,7 +699,6 @@ Each of these should get a regression test when the matching issue is fixed:
   - GHES path-prefix pagination.
   - Secondary rate limit.
   - 301 and relative-`Location` log redirects.
-  - POST not retried on timeout or 502.
   - Base64 contents with newlines (handled correctly today, but untested).
 - **Poller:**
   - Discovery-failure path (PB-004).

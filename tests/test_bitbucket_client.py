@@ -286,3 +286,46 @@ async def test_bitbucket_provider_implements_ci_provider_protocol():
         parsed, err = await prov.get_trigger_metadata(repo, "main")
         assert err is None
         assert parsed.has_default is True
+
+
+@pytest.mark.asyncio
+async def test_bitbucket_post_is_never_retried_on_timeout_or_502():
+    from app.bitbucket_client import BitbucketAPIError
+
+    timeout_calls = 0
+
+    def timeout_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal timeout_calls
+        timeout_calls += 1
+        raise httpx.ReadTimeout("timed out", request=request)
+
+    async with BitbucketClient(
+        make_settings(),
+        transport=httpx.MockTransport(timeout_handler),
+        max_retries=3,
+        base_backoff=0.01,
+    ) as client:
+        with pytest.raises(BitbucketAPIError, match="Network error"):
+            await client.trigger_pipeline("svc-auth", branch="main")
+
+    assert timeout_calls == 1
+
+    bad_gateway_calls = 0
+
+    def bad_gateway_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal bad_gateway_calls
+        bad_gateway_calls += 1
+        return httpx.Response(502, text="Bad Gateway")
+
+    async with BitbucketClient(
+        make_settings(),
+        transport=httpx.MockTransport(bad_gateway_handler),
+        max_retries=3,
+        base_backoff=0.01,
+    ) as client:
+        with pytest.raises(BitbucketAPIError) as exc_info:
+            await client.trigger_pipeline("svc-auth", branch="main")
+        assert exc_info.value.status_code == 502
+
+    assert bad_gateway_calls == 1
+

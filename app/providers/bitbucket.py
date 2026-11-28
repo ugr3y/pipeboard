@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
 
 import httpx
@@ -119,7 +120,7 @@ class BitbucketProvider:
         if raw_yaml is None:
             return ParsedPipelinesYaml(), f"No bitbucket-pipelines.yml found on branch '{branch}'."
 
-        parsed = parse_bitbucket_pipelines_yaml(raw_yaml)
+        parsed = await asyncio.to_thread(parse_bitbucket_pipelines_yaml, raw_yaml)
         return parsed, parsed.parse_error
 
     async def trigger_pipeline(

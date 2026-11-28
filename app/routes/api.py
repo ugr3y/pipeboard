@@ -301,6 +301,14 @@ async def rerun_pipeline(
     target_run = None
     if pipeline_uuid:
         target_run = await db.get_pipeline(repo.repo_key, pipeline_uuid)
+        if target_run is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=(
+                    f"Pipeline run '{pipeline_uuid}' not found "
+                    f"for repository '{repo.repo_key}'."
+                ),
+            )
     else:
         recent = await db.get_recent_pipelines(repo.repo_key, limit=1)
         target_run = recent[0] if recent else None
