@@ -31,7 +31,7 @@ cp .env.example .env
 2. Edit `.env` and configure **at least one** provider:
    - **Bitbucket Cloud:** `BITBUCKET_WORKSPACE` + `BITBUCKET_TOKEN` (see [Bitbucket Token Permissions](#bitbucket-token-permissions)).
    - **GitHub Actions:** `GITHUB_ENABLED=true` + `GITHUB_TOKEN`, and optionally `GITHUB_OWNER` (see [GitHub Token Permissions](#github-token-permissions)).
-   - **Both:** set all of the above. Leave a provider's credentials empty (or unset) to disable it. Other empty values, such as `GITHUB_API_BASE=`, fall back to their defaults.
+   - **Both:** set all of the above. To disable Bitbucket, leave both `BITBUCKET_WORKSPACE` and `BITBUCKET_TOKEN` empty (or unset); to disable GitHub, set `GITHUB_ENABLED=false` (or leave it unset). Other empty values, such as `GITHUB_API_BASE=`, fall back to their defaults.
 
    Variables exported in the shell or container environment take priority over `.env`. A `GITHUB_TOKEN` exported by the `gh` CLI, Codespaces or a CI runner is ignored unless `GITHUB_ENABLED=true`.
 
