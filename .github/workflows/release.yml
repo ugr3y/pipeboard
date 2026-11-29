@@ -13,10 +13,6 @@ concurrency:
   group: release
   cancel-in-progress: false
 
-env:
-  # Docker Hub repository; override with the DOCKERHUB_IMAGE repository variable.
-  IMAGE: ${{ vars.DOCKERHUB_IMAGE || 'ugr3y/pipeboard' }}
-
 jobs:
   verify:
     runs-on: ubuntu-latest
@@ -24,17 +20,23 @@ jobs:
       version: ${{ steps.tag.outputs.version }}
       latest: ${{ steps.tag.outputs.latest }}
       major_enabled: ${{ steps.tag.outputs.major_enabled }}
+      minor_enabled: ${{ steps.tag.outputs.minor_enabled }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0 # all branches and tags, for the ancestry and version checks
-      - name: Require the tagged commit to be on main
+      - name: Require the tagged commit to be on main or a release/* branch
         run: |
-          git fetch --no-tags origin main
-          if ! git merge-base --is-ancestor "${GITHUB_SHA}" origin/main; then
-            echo "::error::${GITHUB_REF_NAME} (${GITHUB_SHA}) is not on main. Only tag reviewed, merged commits."
-            exit 1
-          fi
+          # release/* branches carry backports (e.g. v1.1.5 after v1.2.0); protect them
+          # with a branch ruleset like main so only reviewed commits can be tagged.
+          for ref in $(git for-each-ref --format='%(refname:short)' refs/remotes/origin/main 'refs/remotes/origin/release/*'); do
+            if git merge-base --is-ancestor "${GITHUB_SHA}" "${ref}"; then
+              echo "${GITHUB_REF_NAME} (${GITHUB_SHA}) is on ${ref}."
+              exit 0
+            fi
+          done
+          echo "::error::${GITHUB_REF_NAME} (${GITHUB_SHA}) is not on main or a release/* branch. Only tag reviewed, merged commits."
+          exit 1
       - name: Validate tag and package version
         id: tag
         run: python3 scripts/check-release-tag.py "${GITHUB_REF_NAME}"
@@ -54,7 +56,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
       - name: Lint with Ruff
-        run: ruff check app tests
+        run: ruff check app tests scripts
       - name: Run test suite
         run: pytest
 
@@ -63,6 +65,10 @@ jobs:
     runs-on: ubuntu-latest
     # Holds the Docker Hub secrets; add required reviewers here to gate publishing.
     environment: release
+    env:
+      # Job-level so it can read DOCKERHUB_IMAGE from the release environment's variables
+      # as well as the repository's (workflow-level env only sees repository variables).
+      IMAGE: ${{ vars.DOCKERHUB_IMAGE || 'ugr3y/pipeboard' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -71,6 +77,14 @@ jobs:
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      # Before the smoke-test builds too, so base-image pulls are authenticated and avoid
+      # Docker Hub's anonymous rate limit on shared runner IPs.
+      - name: Log in to Docker Hub
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Build amd64 image for smoke test
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
@@ -107,20 +121,15 @@ jobs:
         uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
         with:
           images: ${{ env.IMAGE }}
-          # Only the highest stable release moves `latest`, and only the highest stable
-          # release of a major line (>= 1) moves `X`, so backports never roll them back.
+          # Only the highest stable release moves `latest`, only the highest stable release
+          # of a major line (>= 1) moves `X`, and only the highest patch of a minor line
+          # moves `X.Y`, so backports and re-runs never roll them back.
           flavor: |
             latest=${{ needs.verify.outputs.latest }}
           tags: |
             type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}.{{minor}},enable=${{ needs.verify.outputs.minor_enabled }}
             type=semver,pattern={{major}},enable=${{ needs.verify.outputs.major_enabled }}
-
-      - name: Log in to Docker Hub
-        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       # Same Dockerfile, context and per-arch caches as the smoke-tested builds, so the
       # layers are reused; downloads in the Dockerfile are checksum-pinned either way.

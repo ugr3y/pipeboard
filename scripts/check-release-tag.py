@@ -4,15 +4,19 @@
 Usage: check-release-tag.py <tag>   (e.g. v1.2.3 or v1.3.0-rc.1)
 
 Fails unless the tag is strict SemVer with a leading "v" and matches the version in
-both pyproject.toml and app/__init__.py. Compares against the other v* tags in the
-local clone (fetch them first) and prints GitHub Actions outputs:
+both pyproject.toml and app/__init__.py. Pre-releases are limited to -alpha.N, -beta.N
+and -rc.N, the SemVer labels that PEP 440 (pip/setuptools) also accepts. Compares
+against the other v* tags in the local clone (fetch them first) and prints GitHub
+Actions outputs:
 
   version         1.2.3
   prerelease      true | false
   latest          true when this is the highest stable release overall
   major_enabled   true when the X tag should move (highest stable X.*.*, and X >= 1)
+  minor_enabled   true when the X.Y tag should move (highest stable X.Y.*)
 
-Backport releases (e.g. v1.1.5 after v1.2.0) therefore never move `latest` or `1`.
+Backport releases (e.g. v1.1.5 after v1.2.0) therefore never move `latest` or `1`, and
+re-running an older patch (v1.2.0 after v1.2.1) never moves `1.2` back.
 When GITHUB_OUTPUT is set, outputs are appended to it as well.
 """
 
@@ -27,7 +31,7 @@ from pathlib import Path
 
 SEMVER_TAG = re.compile(
     r"^v(?P<major>0|[1-9]\d*)\.(?P<minor>0|[1-9]\d*)\.(?P<patch>0|[1-9]\d*)"
-    r"(?:-(?P<pre>[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$"
+    r"(?:-(?P<pre>(?:alpha|beta|rc)\.(?:0|[1-9]\d*)))?$"
 )
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -53,7 +57,10 @@ def main() -> None:
 
     match = SEMVER_TAG.match(tag)
     if not match:
-        fail(f"Tag '{tag}' is not a SemVer release tag like v1.2.3 or v1.3.0-rc.1.")
+        fail(
+            f"Tag '{tag}' is not a release tag like v1.2.3, or a pre-release like "
+            "v1.3.0-alpha.1, v1.3.0-beta.1 or v1.3.0-rc.1."
+        )
     version = tag[1:]
 
     pyproject_version = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
@@ -84,12 +91,15 @@ def main() -> None:
     latest = not prerelease and all(current >= v for v in others)
     same_major = [v for v in others if v[0] == current[0]]
     major_enabled = not prerelease and current[0] >= 1 and all(current >= v for v in same_major)
+    same_minor = [v for v in same_major if v[1] == current[1]]
+    minor_enabled = not prerelease and all(current >= v for v in same_minor)
 
     outputs = {
         "version": version,
         "prerelease": str(prerelease).lower(),
         "latest": str(latest).lower(),
         "major_enabled": str(major_enabled).lower(),
+        "minor_enabled": str(minor_enabled).lower(),
     }
     lines = [f"{key}={value}" for key, value in outputs.items()]
     print("\n".join(lines))
