@@ -27,7 +27,7 @@ from tests.conftest import make_settings
 from tests.test_routes import _mock_bitbucket_transport, _mock_github_transport
 
 GH_REPO_KEY = "github:octo-org/svc-api"
-GH_KEY = "github%3Aocto-org%2Fsvc-api"
+GH_KEY = "github%3Aocto-org/svc-api"
 BB_REPO_KEY = "bitbucket:api-service"
 BB_KEY = "bitbucket%3Aapi-service"
 SAME_ORIGIN = {"Origin": "http://test", "Sec-Fetch-Site": "same-origin"}
@@ -402,7 +402,9 @@ async def test_github_workflow_dispatch_end_to_end():
         )
         assert modal.status_code == 200
         assert "Run Workflow" in modal.text
-        assert re.search(r'<option value="101"\s+selected>', modal.text)
+        assert re.search(r'<option value="101"[^>]*\bselected\b', modal.text)
+        assert 'name="workflow_name"' in modal.text
+        assert 'value="Deploy Service"' in modal.text
 
         # 2. Switch branch: workflow YAML is re-read at that ref.
         upstream.clear()
@@ -424,6 +426,7 @@ async def test_github_workflow_dispatch_end_to_end():
             data={
                 "branch": "release",
                 "custom_pipeline": "101",
+                "workflow_name": "Deploy Service",
                 "var_key": ["environment", "dry_run"],
                 "var_value": ["production", "true"],
             },
@@ -432,7 +435,11 @@ async def test_github_workflow_dispatch_end_to_end():
         hx = json.loads(dispatch.headers["HX-Trigger"])
         assert hx["close-modal"] is True and hx["refresh-pipelines"] is True
         assert hx["show-toast"]["type"] == "success"
-        assert "octo-org/svc-api" in hx["show-toast"]["message"]
+        assert (
+            hx["show-toast"]["message"]
+            == "Workflow dispatch queued on octo-org/svc-api (Deploy Service · release); "
+            "refreshing shortly."
+        )
         assert recorded["dispatches"] == [
             {"ref": "release", "inputs": {"environment": "production", "dry_run": "true"}}
         ]

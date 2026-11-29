@@ -1,6 +1,6 @@
 {% from "partials/_macros.html" import external_run_link, workflow_badge %}
 {% set is_gh = repo.provider == "github" %}
-{% set repo_path = repo_key | urlencode_path %}
+{% set repo_path = repo_key | urlencode_repo_key %}
 <div class="flex min-h-0 flex-1 flex-col">
   <!-- Build Summary Strip -->
   {% if selected_run %}

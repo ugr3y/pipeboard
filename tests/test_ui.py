@@ -17,7 +17,7 @@ from app.models import PipelineRun, PipelineStatus, ProviderType, Repository
 from tests.conftest import make_settings
 from tests.test_routes import _mock_bitbucket_transport, _mock_github_transport
 
-GH_KEY = "github%3Aocto-org%2Fsvc-api"
+GH_KEY = "github%3Aocto-org/svc-api"
 BB_KEY = "bitbucket%3Aapi-service"
 
 BB_REPO = Repository(
@@ -338,7 +338,7 @@ async def test_github_trigger_modal_requires_workflow_and_renders_typed_inputs()
         assert 'data-supports-secured="false"' in html
         assert re.search(r'<select\s+id="custom-pipeline-select"[^>]*required', html, re.DOTALL)
         # Single dispatchable workflow is preselected by ID
-        assert re.search(r'<option value="101"\s+selected>', html)
+        assert re.search(r'<option value="101"[^>]*\bselected\b', html)
         assert "deploy.yml" in html
 
         match = re.search(
@@ -389,7 +389,7 @@ async def test_bitbucket_trigger_modal_keeps_existing_ux():
             f"/partials/repos/{BB_KEY}/trigger-modal",
             params={"branch": "main", "custom_pipeline": "deploy"},
         )
-        assert re.search(r'<option value="deploy"\s+selected>', preselected.text)
+        assert re.search(r'<option value="deploy"[^>]*\bselected\b', preselected.text)
 
 
 # ---------------------------------------------------------------------------
@@ -1068,3 +1068,201 @@ process.stdout.write(JSON.stringify(prefilled));
         "tag": {"tag": "INPUT", "type": "text", "value": "v1.0.0"},
         "note": {"tag": "INPUT", "type": "text", "value": ""},
     }
+
+
+def test_urlencode_repo_key_preserves_slash_and_encodes_colon():
+    """PB-031: urlencode_repo_key leaves / unencoded while encoding : and special chars."""
+    from app.templating import urlencode_path, urlencode_repo_key
+
+    assert urlencode_repo_key("github:octo-org/svc-api") == "github%3Aocto-org/svc-api"
+    assert urlencode_repo_key("bitbucket:api-service") == "bitbucket%3Aapi-service"
+    assert urlencode_repo_key("github:octo-org/my repo#1") == "github%3Aocto-org/my%20repo%231"
+    # urlencode_path still encodes slashes for query params and single path segments.
+    assert urlencode_path("github:octo-org/svc-api") == "github%3Aocto-org%2Fsvc-api"
+
+
+@pytest.mark.asyncio
+async def test_github_rendered_action_urls_preserve_slash_without_percent_2f():
+    """PB-031: rendered GitHub HTMX URLs use github%3Aowner/repo (no %2F) and route cleanly."""
+    running_transport = _github_job_transport(
+        job_status="in_progress", completed_at=None, log_status=404
+    )
+    async with _client(
+        _github_settings(),
+        repos=[GH_REPO],
+        runs=[_gh_run()],
+        github_transport=running_transport,
+    ) as (client, _):
+        dashboard = (await client.get("/")).text
+        logs_modal = (await client.get(f"/partials/repos/{GH_KEY}/logs-modal")).text
+        logs_steps = (await client.get(f"/partials/repos/{GH_KEY}/pipelines/gh%3A9001/steps")).text
+        step_log = (
+            await client.get(
+                f"/partials/repos/{GH_KEY}/pipelines/gh%3A9001/steps/7001/log",
+                params={"step_name": "build-and-test", "active": "true"},
+            )
+        ).text
+
+    async with _client(_github_settings(), repos=[GH_REPO], runs=[_gh_run()]) as (client, _):
+        trigger_modal = (await client.get(f"/partials/repos/{GH_KEY}/trigger-modal")).text
+        # Legacy %2F-encoded URLs still resolve cleanly alongside raw /.
+        legacy_modal = await client.get(
+            "/partials/repos/github%3Aocto-org%2Fsvc-api/logs-modal"
+        )
+        assert legacy_modal.status_code == 200
+
+    for html in (dashboard, trigger_modal, logs_modal, logs_steps, step_log):
+        assert "github%3Aocto-org/svc-api" in html
+        assert "github%3Aocto-org%2Fsvc-api" not in html
+
+
+@pytest.mark.asyncio
+async def test_logs_modal_is_read_only_without_db_writes_when_cache_empty(monkeypatch):
+    """PB-038: GET .../logs-modal performs a read-only upstream fetch and zero DB writes."""
+    async with _client(_github_settings(), repos=[GH_REPO]) as (client, app):
+        async def _forbid_refresh(*args: object, **kwargs: object) -> object:
+            raise AssertionError("GET logs-modal must not call poller.refresh_repo")
+
+        monkeypatch.setattr(app.state.poller, "refresh_repo", _forbid_refresh)  # type: ignore[attr-defined]
+
+        resp = await client.get(f"/partials/repos/{GH_KEY}/logs-modal")
+        assert resp.status_code == 200
+        assert "Run #42" in resp.text
+        assert "build-and-test" in resp.text
+
+        # Zero DB writes: pipelines table remains empty and repo poll state is untouched.
+        cached_runs = await app.state.db.get_recent_pipelines(GH_REPO.repo_key, limit=5)  # type: ignore[attr-defined]
+        assert cached_runs == []
+        cached_repo = await app.state.db.get_repository(GH_REPO.repo_key)  # type: ignore[attr-defined]
+        assert cached_repo is not None
+        assert cached_repo.last_polled_at is None
+        assert cached_repo.is_active_run is False
+
+    # Upstream error while listing runs is surfaced cleanly instead of 500 or misleading empty copy.
+    def failing_runs(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/repos/octo-org/svc-api/actions/runs":
+            return httpx.Response(503, json={"message": "GitHub temporarily unavailable"})
+        return httpx.Response(404)
+
+    async with _client(
+        _github_settings(),
+        repos=[GH_REPO],
+        github_transport=httpx.MockTransport(failing_runs),
+    ) as (client, _):
+        err_resp = await client.get(f"/partials/repos/{GH_KEY}/logs-modal")
+        assert err_resp.status_code == 200
+        assert "Failed to load recent workflow runs:" in err_resp.text
+        assert "No recent workflow runs found" not in err_resp.text
+
+
+def test_pipeboard_js_syncs_workflow_name_hidden_input():
+    """PB-040: pipeboard.js keeps #trigger-workflow-name in sync with the selected option."""
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    node_bin = shutil.which("node")
+    if node_bin is None:
+        pytest.skip("node not available; JS workflow_name check not run")
+
+    js_path = Path(__file__).resolve().parent.parent / "app" / "static" / "pipeboard.js"
+    runner = r"""
+const fs = require("fs");
+const vm = require("vm");
+
+function makeEl(tag) {
+  const el = {
+    tagName: tag.toUpperCase(),
+    id: "",
+    name: "",
+    type: "",
+    value: "",
+    textContent: "",
+    className: "",
+    selected: false,
+    required: false,
+    dataset: {},
+    attrs: {},
+    children: [],
+    options: [],
+    selectedIndex: 0,
+    classList: { toggle() {}, replace() {} },
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    getAttribute(k) { return this.attrs[k] ?? null; },
+    addEventListener() {},
+    appendChild(child) { this.children.push(child); return child; },
+    append(...nodes) { this.children.push(...nodes); },
+    querySelector(sel) {
+      if (sel === "#custom-pipeline-select") return selectEl;
+      if (sel === "#custom-vars-data") return dataEl;
+      if (sel === "#trigger-variables-list") return listEl;
+      if (sel === "#trigger-workflow-name") return workflowNameInput;
+      return null;
+    },
+    querySelectorAll() { return []; },
+  };
+  Object.defineProperty(el, "innerHTML", {
+    get() { return ""; },
+    set() { el.children = []; },
+  });
+  return el;
+}
+
+const optPlaceholder = makeEl("option");
+optPlaceholder.value = "";
+const optDeploy = makeEl("option");
+optDeploy.value = "101";
+optDeploy.dataset.workflowName = "Deploy Service";
+const optSmoke = makeEl("option");
+optSmoke.value = "202";
+optSmoke.dataset.workflowName = "Smoke Tests";
+
+const selectEl = makeEl("select");
+selectEl.options = [optPlaceholder, optDeploy, optSmoke];
+selectEl.selectedIndex = 1;
+selectEl.value = "101";
+
+const workflowNameInput = makeEl("input");
+workflowNameInput.id = "trigger-workflow-name";
+workflowNameInput.name = "workflow_name";
+
+const dataEl = makeEl("script");
+dataEl.textContent = JSON.stringify({ "101": [], "202": [] });
+const listEl = makeEl("div");
+const sectionEl = makeEl("div");
+sectionEl.dataset = { supportsAdhoc: "false", supportsSecured: "false" };
+
+const bodyEl = makeEl("body");
+const document = {
+  body: bodyEl,
+  createElement: makeEl,
+  getElementById(id) { return id === "trigger-vars-section" ? sectionEl : null; },
+  querySelectorAll() { return []; },
+};
+const window = { document, setTimeout() {} };
+const ctx = vm.createContext({ window, document, JSON, Array, Boolean, String });
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), ctx);
+
+const observed = [];
+window.PipeBoard.renderSelectedPipelineVariables();
+observed.push(workflowNameInput.value);
+
+selectEl.selectedIndex = 2;
+selectEl.value = "202";
+window.PipeBoard.renderSelectedPipelineVariables();
+observed.push(workflowNameInput.value);
+
+selectEl.selectedIndex = 0;
+selectEl.value = "";
+window.PipeBoard.renderSelectedPipelineVariables();
+observed.push(workflowNameInput.value);
+
+process.stdout.write(JSON.stringify(observed));
+"""
+    proc = subprocess.run(
+        [node_bin, "-e", runner, str(js_path)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert json.loads(proc.stdout) == ["Deploy Service", "Smoke Tests", ""]

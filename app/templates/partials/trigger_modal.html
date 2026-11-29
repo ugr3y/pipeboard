@@ -1,5 +1,5 @@
 {% set is_gh = repo.provider == "github" %}
-{% set repo_path = repo.repo_key | urlencode_path %}
+{% set repo_path = repo.repo_key | urlencode_repo_key %}
 <dialog
   class="pb-dialog m-auto w-full max-w-xl p-4"
   aria-labelledby="trigger-modal-title"

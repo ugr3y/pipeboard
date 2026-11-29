@@ -251,6 +251,17 @@
     const supportsAdhoc = section.dataset.supportsAdhoc !== "false";
     const supportsSecured = section.dataset.supportsSecured !== "false";
     const selectedName = select.value;
+    const workflowNameInput = section.querySelector("#trigger-workflow-name");
+    if (workflowNameInput) {
+      const selectedOption =
+        select.options && select.selectedIndex >= 0
+          ? select.options[select.selectedIndex]
+          : null;
+      workflowNameInput.value =
+        selectedOption?.dataset?.workflowName ??
+        selectedOption?.getAttribute?.("data-workflow-name") ??
+        "";
+    }
     const defs = selectedName && Array.isArray(map[selectedName]) ? map[selectedName] : [];
 
     list.innerHTML = "";

@@ -9,10 +9,10 @@ It ships as a single Docker container with zero external database dependencies (
 - **Single-Pane Multi-Provider Dashboard:** One row per repository showing latest run status, branch, custom pipeline or workflow name badge, short commit hash, author, duration, and relative timestamps. Covers every Bitbucket repository with `bitbucket-pipelines.yml` and every GitHub repository with active `.github/workflows/*.yml` workflows. When both providers are enabled, provider badges and an `All | Bitbucket | GitHub` filter appear.
 - **Dynamic Trigger Modal:**
   - **Bitbucket:** Parses `bitbucket-pipelines.yml` on the selected branch to discover `custom` pipelines. It pre-populates YAML-defined variables, including defaults and `allowed-values`, and lets you add ad-hoc or secured variables.
-  - **GitHub Actions:** Lists workflows with an `on: workflow_dispatch` trigger on the selected branch and renders their typed `inputs` (`string`, `choice`, `boolean`, `environment`) with defaults, required markers, and descriptions.
+  - **GitHub Actions:** Lists workflows with an `on: workflow_dispatch` trigger on the selected branch and renders their typed `inputs` (`string`, `choice`, `boolean`, `number`, `environment`) with defaults, required markers, and descriptions.
 - **Re-runs:** Bitbucket re-triggers the branch or custom pipeline. GitHub uses the native workflow re-run API for the displayed run.
 - **Run History & Logs Drawer:** Inspect recent runs per repository, browse steps or jobs, and view ANSI-cleaned terminal logs. Bitbucket step logs live-tail while running. GitHub job logs appear once each job finishes (GitHub only publishes them then), and the drawer waits for them automatically.
-- **Smart Rate-Limit Protection:** A three-tier background poller per provider polls active runs frequently (`POLL_INTERVAL_ACTIVE`) and idle repositories gently (`POLL_INTERVAL_IDLE`), with bounded concurrency. It skips repositories without pipelines or workflows (re-probing hourly) and backs off on HTTP `429` or GitHub's rate-limited `403`. Each provider backs off independently, so one never stalls the other.
+- **Smart Rate-Limit Protection:** A two-tier (active/idle) background poller per provider polls active runs frequently (`POLL_INTERVAL_ACTIVE`) and idle repositories gently (`POLL_INTERVAL_IDLE`), with bounded concurrency. It skips repositories without pipelines or workflows (re-probing hourly) and backs off on HTTP `429` or GitHub's primary and secondary rate-limited `403` responses. Each provider backs off independently, so one never stalls the other.
 - **Optional Webhooks:** `POST /api/webhooks/bitbucket` and `POST /api/webhooks/github` trigger near-instant repository refreshes. Deliveries are verified with an HMAC secret (or Basic Auth), and bursts of events are coalesced so webhooks don't burn API budget.
 - **Security Controls:** Optional HTTP Basic Auth (`DASHBOARD_PASSWORD`) across all UI/API routes, with `/health` as the only unauthenticated endpoint. Also includes `READ_ONLY_MODE=true` to disable triggers and re-runs, a Host allowlist (`ALLOWED_HOSTS`) against DNS rebinding, CSRF protection on state-changing routes, anti-framing headers, and consistent enforcement of the configured workspace, owner, and `REPO_FILTER_REGEX` scope.
 
@@ -97,7 +97,7 @@ PipeBoard supports two Bitbucket Cloud authentication modes:
    BITBUCKET_AUTH_TYPE=bearer
    ```
 
-*(Note: Single-repo **Repository Access Tokens** do not work with PipeBoard because repository discovery queries `GET /2.0/repositories/{workspace}`, which returns `403 Forbidden` for repo-scoped tokens. Use an **Atlassian API Token** on Free and Standard plans.)*
+*(Note: Single-repo **Repository Access Tokens** are not supported because repository discovery enumerates workspace repositories via `GET /2.0/repositories/{workspace}`, which requires workspace-level or user-level access rather than a single-repo token. Use an **Atlassian API Token** on Free and Standard plans.)*
 
 ---
 
@@ -140,7 +140,7 @@ GITHUB_API_BASE=https://github.example.com/api/v3
 The URL must use `https://`, because the token is sent with every request.
 
 ### API Budget
-Personal access tokens get 5,000 GitHub REST requests per hour. Each repository refresh costs one request, so a large account polled at short intervals can approach that limit. PipeBoard backs off automatically and shows a banner when that happens. Raise `POLL_INTERVAL_IDLE`, narrow discovery with `GITHUB_OWNER` / `REPO_FILTER_REGEX`, or enable [webhooks](#optional-github-webhook-setup) to reduce polling.
+Personal access tokens get 5,000 GitHub REST requests per hour. Each `POLL_INTERVAL_IDLE` cycle makes roughly `1 + N` requests for `N` repositories (repository discovery plus one run-list request per repository, plus an extra workflow-list request during hourly re-probing). At the default intervals (`POLL_INTERVAL_IDLE=180`, `POLL_INTERVAL_ACTIVE=15`), 100 idle repositories use about **2,000 requests/hour**, roughly 250 idle repositories approach the 5,000/hour limit, and each actively running repository adds about **240 requests/hour**. PipeBoard backs off for the full rate-limit reset window (including secondary rate limits) and shows a banner when limited. To stay comfortably within budget on larger accounts, raise `POLL_INTERVAL_IDLE` or narrow discovery with `GITHUB_OWNER`, `REPO_FILTER_REGEX`, or a fine-grained PAT scoped to selected repositories. Note that [webhooks](#optional-github-webhook-setup) deliver faster updates (with burst coalescing) rather than eliminating background polling.
 
 ---
 
@@ -206,14 +206,13 @@ pipeboard.example.com {
 }
 ```
 
-**Apache** (GitHub repository URLs contain an encoded `/`, which Apache rejects unless `AllowEncodedSlashes NoDecode` is set):
+**Apache** (`ProxyPreserveHost On` forwards the original `Host`):
 
 ```apache
 <VirtualHost *:443>
     ServerName pipeboard.example.com
     ProxyPreserveHost On
-    AllowEncodedSlashes NoDecode
-    ProxyPass / http://127.0.0.1:8000/ nocanon
+    ProxyPass / http://127.0.0.1:8000/
     ProxyPassReverse / http://127.0.0.1:8000/
 </VirtualHost>
 ```

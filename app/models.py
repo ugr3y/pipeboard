@@ -261,4 +261,5 @@ class TriggerPipelineRequest(BaseModel):
 
     branch: str = Field(..., min_length=1)
     custom_pipeline: str | None = None
+    workflow_name: str | None = None
     variables: list[TriggerVariableInput] = Field(default_factory=list)

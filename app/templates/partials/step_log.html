@@ -3,7 +3,7 @@
 <div
   class="flex min-h-0 flex-1 flex-col"
   {% if active %}
-  hx-get="/partials/repos/{{ repo_key | urlencode_path }}/pipelines/{{ pipeline_uuid | urlencode_path }}/steps/{{ step_uuid | urlencode_path }}/log?step_name={{ step_name | urlencode_path }}&amp;active=true"
+  hx-get="/partials/repos/{{ repo_key | urlencode_repo_key }}/pipelines/{{ pipeline_uuid | urlencode_path }}/steps/{{ step_uuid | urlencode_path }}/log?step_name={{ step_name | urlencode_path }}&amp;active=true"
   hx-trigger="every {{ '4s' if live_tail else '5s' }}"
   hx-target="#step-log-container"
   hx-swap="innerHTML"

@@ -12,7 +12,6 @@ from fastapi.responses import HTMLResponse
 from app.config import Settings
 from app.database import Database
 from app.models import ParsedPipelinesYaml, PipelineStep, ProviderType, Repository
-from app.poller import PipelinePoller
 from app.providers.base import CIProvider, ProviderAPIError, ProviderRateLimitError
 from app.routes._helpers import resolve_repo_and_provider
 from app.security import require_dashboard_auth, require_writable
@@ -325,14 +324,17 @@ async def logs_modal(
 ) -> HTMLResponse:
     """Render the build details & step/job logs drawer for a repository."""
     db: Database = request.app.state.db
-    poller: PipelinePoller = request.app.state.poller
 
     repo, provider, _ = await resolve_repo_and_provider(request, repo_key, require_in_db=True)
 
     runs = await db.get_recent_pipelines(repo.repo_key, limit=5)
+    runs_error: str | None = None
     if not runs:
-        await poller.refresh_repo(repo.repo_key)
-        runs = await db.get_recent_pipelines(repo.repo_key, limit=5)
+        try:
+            runs = await provider.list_pipelines(repo, limit=5)
+        except ProviderAPIError as exc:
+            runs = []
+            runs_error = exc.message
 
     selected_run = None
     if pipeline_uuid:
@@ -356,6 +358,7 @@ async def logs_modal(
             "capabilities": provider.capabilities,
             "provider_display_name": provider.display_name,
             "runs": runs,
+            "runs_error": runs_error,
             "selected_run": selected_run,
             "steps": steps,
             "poll_steps": _log_poll_step_uuids(provider, steps),

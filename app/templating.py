@@ -101,6 +101,15 @@ def urlencode_path(value: str) -> str:
     return quote(str(value), safe="")
 
 
+def urlencode_repo_key(value: str) -> str:
+    """Percent-encode a repository key for ``{repo_key:path}`` routes, preserving ``/``.
+
+    Leaves ``/`` unencoded (e.g. ``github%3Aowner/repo``) so reverse proxies such as
+    Apache's default ``AllowEncodedSlashes Off`` do not reject GitHub action URLs.
+    """
+    return quote(str(value), safe="/")
+
+
 _SAFE_URL_SCHEMES = frozenset({"http", "https"})
 
 
@@ -158,6 +167,7 @@ def create_templates() -> Jinja2Templates:
     templates.env.filters["status_label"] = status_label
     templates.env.filters["status_badge_classes"] = status_badge_classes
     templates.env.filters["urlencode_path"] = urlencode_path
+    templates.env.filters["urlencode_repo_key"] = urlencode_repo_key
     templates.env.filters["provider_label"] = provider_label
     templates.env.filters["safe_url"] = safe_url
     templates.env.filters["format_timestamp"] = format_timestamp
