@@ -45,15 +45,6 @@ docker compose up -d --build
 
 4. Open `http://localhost:8000` in your browser.
 
-To run a published release instead of building locally, pin a version tag from Docker Hub:
-
-```bash
-docker run -d --name pipeboard -p 8000:8000 --env-file .env \
-  -v pipeboard_data:/data ugr3y/pipeboard:1.2.3
-```
-
-The newest patch of each `X.Y` line is also tagged `X.Y`, and the highest stable release is also tagged `latest` and, from `1.0.0`, `X`.
-
 PipeBoard only answers to `localhost` and `127.0.0.1` by default. To open it by LAN IP, hostname or domain, set `ALLOWED_HOSTS` (or `PUBLIC_ORIGIN` behind a reverse proxy). See [Network Access & Reverse Proxies](#network-access--reverse-proxies).
 
 > **Warning:** Without `DASHBOARD_PASSWORD`, anyone who can reach PipeBoard can trigger and re-run pipelines with your tokens. Set a password before exposing it beyond your own machine.
@@ -69,6 +60,32 @@ PipeBoard only answers to `localhost` and `127.0.0.1` by default. To open it by 
 > Set `GITHUB_ENABLED=true` and `GITHUB_TOKEN` whenever you're ready to enable GitHub Actions.
 >
 > **Still using a Bitbucket App Password?** Atlassian has retired App Passwords (removal scheduled for July 28, 2026), so `username:app_password` credentials no longer authenticate. Create an [Atlassian API Token](#option-1-atlassian-api-token-all-plans--recommended-for-free--standard) and set `BITBUCKET_TOKEN=your_atlassian_email:api_token`, keeping `BITBUCKET_AUTH_TYPE=basic`. Note that the username part changes from your Bitbucket username to your Atlassian account email.
+
+### Run the published image (no clone needed)
+
+Prebuilt `amd64` and `arm64` images are published to Docker Hub as [`ugr3y/pipeboard`](https://hub.docker.com/r/ugr3y/pipeboard). Pick a version from the [releases page](https://github.com/ugr3y/pipeboard/releases); the commands below use `0.1.0`.
+
+1. Download that version's example config as `.env`:
+
+   ```bash
+   curl -fsSL -o .env https://raw.githubusercontent.com/ugr3y/pipeboard/v0.1.0/.env.example
+   ```
+
+2. Edit `.env` and configure at least one provider, as in step 2 above. Set `DASHBOARD_PASSWORD` too.
+
+3. Start the container:
+
+   ```bash
+   docker run -d --name pipeboard -p 8000:8000 --env-file .env \
+     -e DATABASE_PATH=/data/pipeboard.db \
+     -v pipeboard_data:/data ugr3y/pipeboard:0.1.0
+   ```
+
+   Keep the `-e DATABASE_PATH` line: `.env.example` sets a local-development path, which would otherwise put the database inside the container instead of the `pipeboard_data` volume. Docker Compose sets this for you.
+
+4. Open `http://localhost:8000` in your browser.
+
+The newest patch of each `X.Y` line is also tagged `X.Y`, and the highest stable release is also tagged `latest` and, from `1.0.0`, `X`.
 
 ---
 
