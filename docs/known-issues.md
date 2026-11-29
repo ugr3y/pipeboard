@@ -27,6 +27,21 @@ findings are kept under [Resolved history](#resolved-history).
   - **P3:** low impact, hardening, or edge case.
   - **Nit:** cosmetic or naming.
 
+## Current status
+
+| | |
+|---|---|
+| **Date** | 2026-11-30 |
+| **Code** | `main` at `ca9686b` (PR #5 merged) |
+| **Findings** | All 54 closed: 52 fixed across Batches 1–6, 2 won't fix (PB-035, PB-043). No open items. |
+| **Batches** | Batch 1: `b782f86` · Batch 2: `c5ab15b` · Batch 3: PR #2 · Batch 4: PR #3 · Batch 5: PR #4 · Batch 6: PR #5 |
+| **Tests** | `.venv/bin/pytest -q`: **308 passed** |
+| **Lint** | `.venv/bin/ruff check app tests`: 0 errors |
+| **Known limitation** | The logs drawer's read-only run cache is per process; see the PB-038 resolution note. |
+
+The next full review should move these findings to
+[Resolved history](#resolved-history) and record its own results below.
+
 ## Latest review
 
 | | |
@@ -44,80 +59,80 @@ findings are kept under [Resolved history](#resolved-history).
 
 | ID | Finding | Area | Status |
 |----|---------|------|--------|
-| PB-001 ✔︎ | Non-idempotent POSTs are retried, so a dispatch or rerun can run twice | GitHub provider | Fixed (Batch 1) |
-| PB-002 ✔︎ | YAML alias bomb in a workflow file causes memory/CPU DoS | Workflow parser | Fixed (Batch 1) |
-| PB-003 ✔︎ | Rate-limit backoff capped at 120 s, and requests sleep up to ~6 min | GitHub / Bitbucket clients | Fixed (Batch 2) |
-| PB-004 ✔︎ | A failed discovery retries every 5 s and stops all run polling for that provider | Poller | Fixed (Batch 2) |
-| PB-005 ✔︎ | Rerun with an unknown `pipeline_uuid` triggers the default pipeline on the main branch | Routes / Bitbucket | Fixed (Batch 1) |
-| PB-006 | DNS rebinding bypasses the CSRF check on instances without `DASHBOARD_PASSWORD` | Security | Fixed (Batch 3) |
+| PB-001 ✔︎ | Non-idempotent POSTs are retried, so a dispatch or rerun can run twice | GitHub provider | Fixed (Batch 1, b782f86) |
+| PB-002 ✔︎ | YAML alias bomb in a workflow file causes memory/CPU DoS | Workflow parser | Fixed (Batch 1, b782f86) |
+| PB-003 ✔︎ | Rate-limit backoff capped at 120 s, and requests sleep up to ~6 min | GitHub / Bitbucket clients | Fixed (Batch 2, c5ab15b) |
+| PB-004 ✔︎ | A failed discovery retries every 5 s and stops all run polling for that provider | Poller | Fixed (Batch 2, c5ab15b) |
+| PB-005 ✔︎ | Rerun with an unknown `pipeline_uuid` triggers the default pipeline on the main branch | Routes / Bitbucket | Fixed (Batch 1, b782f86) |
+| PB-006 | DNS rebinding bypasses the CSRF check on instances without `DASHBOARD_PASSWORD` | Security | Fixed (Batch 3, #2) |
 
 ### P2
 
 | ID | Finding | Area | Status |
 |----|---------|------|--------|
-| PB-007 | GitHub secondary rate limits are not detected | GitHub provider | Fixed (Batch 2) |
-| PB-008 | `get_trigger_metadata` swallows rate limits and per-workflow errors | GitHub provider | Fixed (Batch 2) |
-| PB-009 | A webhook for an unknown repo runs a full rediscovery every time | Webhooks / Poller | Fixed (Batch 3) |
-| PB-010 | Every webhook forces a probe (≥2 API calls per event) | Webhooks | Fixed (Batch 3) |
-| PB-011 | Webhooks are unauthenticated when neither secret nor dashboard password is set | Webhooks / Security | Fixed (Batch 3) |
-| PB-012 | No clickjacking protection (`X-Frame-Options` / `frame-ancestors`) | Security | Fixed (Batch 3) |
-| PB-013 | A provider's poll loop dies if its error handler raises, and shutdown then hangs | Poller | Fixed (Batch 2) |
-| PB-014 | Latest-run tie-break uses the per-workflow `run_number`, which can hide a failure | GitHub provider / Database | Fixed (Batch 5) |
-| PB-015 | A `GITHUB_TOKEN` in the host environment silently enables GitHub on upgrade | Config / Security | Fixed (Batch 4) |
-| PB-016 ✔︎ | Non-ASCII Basic Auth credentials or signature headers return 500 | Security | Fixed (Batch 3) |
-| PB-017 ✔︎ | Empty values for a disabled provider's variables fail startup | Config | Fixed (Batch 4) |
+| PB-007 | GitHub secondary rate limits are not detected | GitHub provider | Fixed (Batch 2, c5ab15b) |
+| PB-008 | `get_trigger_metadata` swallows rate limits and per-workflow errors | GitHub provider | Fixed (Batch 2, c5ab15b) |
+| PB-009 | A webhook for an unknown repo runs a full rediscovery every time | Webhooks / Poller | Fixed (Batch 3, #2) |
+| PB-010 | Every webhook forces a probe (≥2 API calls per event) | Webhooks | Fixed (Batch 3, #2) |
+| PB-011 | Webhooks are unauthenticated when neither secret nor dashboard password is set | Webhooks / Security | Fixed (Batch 3, #2) |
+| PB-012 | No clickjacking protection (`X-Frame-Options` / `frame-ancestors`) | Security | Fixed (Batch 3, #2) |
+| PB-013 | A provider's poll loop dies if its error handler raises, and shutdown then hangs | Poller | Fixed (Batch 2, c5ab15b) |
+| PB-014 | Latest-run tie-break uses the per-workflow `run_number`, which can hide a failure | GitHub provider / Database | Fixed (Batch 5, #4) |
+| PB-015 | A `GITHUB_TOKEN` in the host environment silently enables GitHub on upgrade | Config / Security | Fixed (Batch 4, #3) |
+| PB-016 ✔︎ | Non-ASCII Basic Auth credentials or signature headers return 500 | Security | Fixed (Batch 3, #2) |
+| PB-017 ✔︎ | Empty values for a disabled provider's variables fail startup | Config | Fixed (Batch 4, #3) |
 
 ### P3
 
 | ID | Finding | Area | Status |
 |----|---------|------|--------|
-| PB-018 | `GITHUB_API_BASE` not validated (`http://` and scheme-less values accepted) | Config / Security | Fixed (Batch 4) |
-| PB-019 | Pagination `Link` check compares only netloc, case-sensitively | GitHub provider | Fixed (Batch 5) |
-| PB-020 | Log redirect handling: renamed repos give an empty log, relative `Location` fails, blob redirects are unrestricted | GitHub provider | Fixed (Batch 5) |
-| PB-021 | Job logs are fully buffered in memory, and the output exceeds `max_bytes` | GitHub provider | Fixed (Batch 5) |
-| PB-022 | Unvalidated JSON/base64 raise non-`ProviderAPIError` exceptions | GitHub provider | Fixed (Batch 5) |
-| PB-023 | YAML 1.1 coercion corrupts choice options and defaults (`yes` → `true`) | Workflow parser | Fixed (Batch 1) |
-| PB-024 | Malformed JSON trigger body returns 500 | Routes | Fixed (Batch 6) |
-| PB-025 | Bitbucket webhook: non-object payload returns 500, and the payload workspace is ignored | Webhooks | Fixed (Batch 3) |
-| PB-026 | Webhook request body size is unbounded | Webhooks / Security | Fixed (Batch 3) |
-| PB-027 ✔︎ | GitHub webhook accepts `sha1=` inside `X-Hub-Signature-256` | Webhooks / Security | Fixed (Batch 3) |
-| PB-028 | `/docs`, `/redoc` and `/openapi.json` bypass Basic Auth | Security | Fixed (Batch 3) |
-| PB-029 | A stale cached repo from a disabled provider causes a permanent 409 on bare slugs | Routes / Database | Fixed (Batch 4) |
-| PB-030 | CSRF check returns 403 behind reverse proxies that rewrite `Host` | Security / Deployment | Fixed (Batch 3) |
-| PB-031 | `%2F` in GitHub repo URLs returns 404 behind Apache's default config | Deployment | Fixed (Batch 6) |
-| PB-032 | `upsert_pipelines` does not roll back on failure | Database | Fixed (Batch 5) |
-| PB-033 | Migration check runs outside the write transaction (multi-worker race) | Database | Fixed (Batch 5) |
-| PB-034 | Uncached GitHub routes can read any public repo when `GITHUB_OWNER` is empty | Routes / Scope | Fixed (Batch 4) |
+| PB-018 | `GITHUB_API_BASE` not validated (`http://` and scheme-less values accepted) | Config / Security | Fixed (Batch 4, #3) |
+| PB-019 | Pagination `Link` check compares only netloc, case-sensitively | GitHub provider | Fixed (Batch 5, #4) |
+| PB-020 | Log redirect handling: renamed repos give an empty log, relative `Location` fails, blob redirects are unrestricted | GitHub provider | Fixed (Batch 5, #4) |
+| PB-021 | Job logs are fully buffered in memory, and the output exceeds `max_bytes` | GitHub provider | Fixed (Batch 5, #4) |
+| PB-022 | Unvalidated JSON/base64 raise non-`ProviderAPIError` exceptions | GitHub provider | Fixed (Batch 5, #4) |
+| PB-023 | YAML 1.1 coercion corrupts choice options and defaults (`yes` → `true`) | Workflow parser | Fixed (Batch 1, b782f86) |
+| PB-024 | Malformed JSON trigger body returns 500 | Routes | Fixed (Batch 6, #5) |
+| PB-025 | Bitbucket webhook: non-object payload returns 500, and the payload workspace is ignored | Webhooks | Fixed (Batch 3, #2) |
+| PB-026 | Webhook request body size is unbounded | Webhooks / Security | Fixed (Batch 3, #2) |
+| PB-027 ✔︎ | GitHub webhook accepts `sha1=` inside `X-Hub-Signature-256` | Webhooks / Security | Fixed (Batch 3, #2) |
+| PB-028 | `/docs`, `/redoc` and `/openapi.json` bypass Basic Auth | Security | Fixed (Batch 3, #2) |
+| PB-029 | A stale cached repo from a disabled provider causes a permanent 409 on bare slugs | Routes / Database | Fixed (Batch 4, #3) |
+| PB-030 | CSRF check returns 403 behind reverse proxies that rewrite `Host` | Security / Deployment | Fixed (Batch 3, #2) |
+| PB-031 | `%2F` in GitHub repo URLs returns 404 behind Apache's default config | Deployment | Fixed (Batch 6, #5) |
+| PB-032 | `upsert_pipelines` does not roll back on failure | Database | Fixed (Batch 5, #4) |
+| PB-033 | Migration check runs outside the write transaction (multi-worker race) | Database | Fixed (Batch 5, #4) |
+| PB-034 | Uncached GitHub routes can read any public repo when `GITHUB_OWNER` is empty | Routes / Scope | Fixed (Batch 4, #3) |
 | PB-035 | Empty optional inputs override workflow defaults on dispatch | GitHub provider | Won't fix (UI prefills workflow defaults) |
-| PB-036 | Expected API errors during the initial sync are logged as unexpected tracebacks | Poller | Fixed (Batch 2) |
+| PB-036 | Expected API errors during the initial sync are logged as unexpected tracebacks | Poller | Fixed (Batch 2, c5ab15b) |
 | PB-043 | YAML 1.1 coercion corrupts Bitbucket variable defaults and allowed values | Bitbucket parser | Won't fix (matches Bitbucket's own YAML 1.1 parsing) |
 
 ### Nits
 
 | ID | Finding | Area | Status |
 |----|---------|------|--------|
-| PB-037 | `ref_type` is always `branch`, even for tag-push runs | GitHub provider | Fixed (Batch 5) |
-| PB-038 | `GET .../logs-modal` changes state (refresh + DB write) | Routes | Fixed (Batch 6) |
-| PB-039 | Run/job/step IDs in paths are not validated (`..` is accepted) | Providers | Fixed (Batch 5) |
-| PB-040 | The dispatch toast shows the workflow ID instead of its name | Routes / UI | Fixed (Batch 6) |
-| PB-041 | The `PipelineRun` validator builds `github:<slug>` without the owner when `repo_key` is omitted | Models | Fixed (Batch 5) |
-| PB-042 | `list_branches` / `probe_has_pipelines` silently cap pagination (400 branches) | GitHub provider | Fixed (Batch 5) |
+| PB-037 | `ref_type` is always `branch`, even for tag-push runs | GitHub provider | Fixed (Batch 5, #4) |
+| PB-038 | `GET .../logs-modal` changes state (refresh + DB write) | Routes | Fixed (Batch 6, #5) |
+| PB-039 | Run/job/step IDs in paths are not validated (`..` is accepted) | Providers | Fixed (Batch 5, #4) |
+| PB-040 | The dispatch toast shows the workflow ID instead of its name | Routes / UI | Fixed (Batch 6, #5) |
+| PB-041 | The `PipelineRun` validator builds `github:<slug>` without the owner when `repo_key` is omitted | Models | Fixed (Batch 5, #4) |
+| PB-042 | `list_branches` / `probe_has_pipelines` silently cap pagination (400 branches) | GitHub provider | Fixed (Batch 5, #4) |
 
 ### Documentation
 
 | ID | Inaccuracy | File | Status |
 |----|-----------|------|--------|
-| DOC-01 | "Verifies `X-Hub-Signature-256` on every delivery" is false without a secret | `README.md:181` | Fixed (Batch 3) |
-| DOC-02 | "All UI/API routes protected, only `/health` open" is false | `README.md:17`, `README.md:146` | Fixed (Batch 3) |
-| DOC-03 | The API budget paragraph understates the cost and says webhooks reduce polling | `README.md:125` | Fixed (Batch 6) |
-| DOC-04 | The poller is described as "three-tier" | `README.md:15` | Fixed (Batch 6) |
-| DOC-05 | The Repository Access Token 403 is stated as fact but was never verified | `README.md:84` | Fixed (Batch 6) |
-| DOC-06 | `BITBUCKET_API_BASE` is undocumented | `README.md`, `.env.example` | Fixed (Batch 4) |
-| DOC-07 | "Leave a provider's variables empty to disable it" breaks startup | `.env.example:7`, `README.md:34` | Fixed (Batch 4) |
-| DOC-08 | The upgrade note says no configuration changes are required | `README.md:44` | Fixed (Batch 4) |
-| DOC-09 | The plan says "SHA-1-only signatures → 401" | `docs/github-actions-plan.md` (Phase 5) | Fixed (Batch 3) |
-| DOC-10 | The plan says `docker compose build` was not run (now verified) | `docs/github-actions-plan.md` (Phase 5 follow-ups) | Fixed (Batch 6) |
-| DOC-11 | Phase 1/2 spec claims overstate the pagination, redirect and truncation behaviour | `docs/github-actions-plan.md` (Phases 1–2) | Fixed (Batch 5) |
+| DOC-01 | "Verifies `X-Hub-Signature-256` on every delivery" is false without a secret | `README.md:181` | Fixed (Batch 3, #2) |
+| DOC-02 | "All UI/API routes protected, only `/health` open" is false | `README.md:17`, `README.md:146` | Fixed (Batch 3, #2) |
+| DOC-03 | The API budget paragraph understates the cost and says webhooks reduce polling | `README.md:125` | Fixed (Batch 6, #5) |
+| DOC-04 | The poller is described as "three-tier" | `README.md:15` | Fixed (Batch 6, #5) |
+| DOC-05 | The Repository Access Token 403 is stated as fact but was never verified | `README.md:84` | Fixed (Batch 6, #5) |
+| DOC-06 | `BITBUCKET_API_BASE` is undocumented | `README.md`, `.env.example` | Fixed (Batch 4, #3) |
+| DOC-07 | "Leave a provider's variables empty to disable it" breaks startup | `.env.example:7`, `README.md:34` | Fixed (Batch 4, #3) |
+| DOC-08 | The upgrade note says no configuration changes are required | `README.md:44` | Fixed (Batch 4, #3) |
+| DOC-09 | The plan says "SHA-1-only signatures → 401" | `docs/github-actions-plan.md` (Phase 5) | Fixed (Batch 3, #2) |
+| DOC-10 | The plan says `docker compose build` was not run (now verified) | `docs/github-actions-plan.md` (Phase 5 follow-ups) | Fixed (Batch 6, #5) |
+| DOC-11 | Phase 1/2 spec claims overstate the pagination, redirect and truncation behaviour | `docs/github-actions-plan.md` (Phases 1–2) | Fixed (Batch 5, #4) |
 
 ---
 
