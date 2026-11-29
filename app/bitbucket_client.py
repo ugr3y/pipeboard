@@ -29,6 +29,8 @@ from app.providers.base import (
     ProviderNotFoundError,
     ProviderRateLimitError,
     strip_ansi,
+    truncate_log_tail,
+    validate_same_api_url,
 )
 
 logger = logging.getLogger(__name__)
@@ -62,6 +64,13 @@ class BitbucketRateLimitError(BitbucketAPIError, ProviderRateLimitError):
 
 class BitbucketNotFoundError(BitbucketAPIError, ProviderNotFoundError):
     """Raised when a requested Bitbucket resource returns HTTP 404."""
+
+
+def _validate_path_segment(value: str, label: str) -> str:
+    cleaned = value.strip()
+    if not cleaned or cleaned in {".", ".."} or "/" in cleaned or "\\" in cleaned:
+        raise BitbucketAPIError(f"Invalid Bitbucket {label}.", status_code=400)
+    return cleaned
 
 
 def normalize_bitbucket_status(
@@ -154,7 +163,6 @@ class BitbucketClient:
         self.base_backoff = base_backoff
         self.max_inline_retry_sleep = max_inline_retry_sleep
         self.on_rate_limit = on_rate_limit
-        self._allowed_host = urlparse(self.base_url).netloc
 
         self._client = httpx.AsyncClient(
             headers={
@@ -180,13 +188,12 @@ class BitbucketClient:
         await self.aclose()
 
     def _build_url(self, url_or_path: str) -> str:
-        if url_or_path.startswith("http://") or url_or_path.startswith("https://"):
-            parsed = urlparse(url_or_path)
-            if parsed.netloc != self._allowed_host:
-                raise BitbucketAPIError(
-                    f"Refusing to follow pagination URL to unexpected host: {parsed.netloc}"
-                )
-            return url_or_path
+        parsed = urlparse(url_or_path)
+        if parsed.scheme or url_or_path.startswith("//"):
+            try:
+                return validate_same_api_url(url_or_path, self.base_url)
+            except ValueError as exc:
+                raise BitbucketAPIError(str(exc)) from exc
         path = url_or_path if url_or_path.startswith("/") else f"/{url_or_path}"
         return f"{self.base_url}{path}"
 
@@ -473,9 +480,10 @@ class BitbucketClient:
 
     async def list_pipeline_steps(self, repo_slug: str, pipeline_uuid: str) -> list[PipelineStep]:
         """Fetch steps for a specific pipeline execution."""
+        validated_pipeline_uuid = _validate_path_segment(pipeline_uuid, "pipeline identifier")
         path = (
             f"/repositories/{quote(self.workspace, safe='')}/{quote(repo_slug, safe='')}"
-            f"/pipelines/{quote(pipeline_uuid, safe='')}/steps/"
+            f"/pipelines/{quote(validated_pipeline_uuid, safe='')}/steps/"
         )
         response = await self._request("GET", path)
         payload = response.json()
@@ -506,9 +514,12 @@ class BitbucketClient:
         max_bytes: int = 512_000,
     ) -> str:
         """Fetch raw terminal log output for a pipeline step."""
+        validated_pipeline_uuid = _validate_path_segment(pipeline_uuid, "pipeline identifier")
+        validated_step_uuid = _validate_path_segment(step_uuid, "step identifier")
         path = (
             f"/repositories/{quote(self.workspace, safe='')}/{quote(repo_slug, safe='')}"
-            f"/pipelines/{quote(pipeline_uuid, safe='')}/steps/{quote(step_uuid, safe='')}/log"
+            f"/pipelines/{quote(validated_pipeline_uuid, safe='')}"
+            f"/steps/{quote(validated_step_uuid, safe='')}/log"
         )
         try:
             response = await self._request("GET", path, headers={"Accept": "text/plain"})
@@ -516,8 +527,4 @@ class BitbucketClient:
             return ""
 
         text = strip_ansi(response.text)
-        encoded = text.encode("utf-8")
-        if len(encoded) > max_bytes:
-            tail = encoded[-max_bytes:].decode("utf-8", errors="ignore")
-            return f"... [log truncated to last {max_bytes // 1024} KB] ...\n{tail}"
-        return text
+        return truncate_log_tail(text, max_bytes)

@@ -62,7 +62,7 @@ findings are kept under [Resolved history](#resolved-history).
 | PB-011 | Webhooks are unauthenticated when neither secret nor dashboard password is set | Webhooks / Security | Fixed (Batch 3) |
 | PB-012 | No clickjacking protection (`X-Frame-Options` / `frame-ancestors`) | Security | Fixed (Batch 3) |
 | PB-013 | A provider's poll loop dies if its error handler raises, and shutdown then hangs | Poller | Fixed (Batch 2) |
-| PB-014 | Latest-run tie-break uses the per-workflow `run_number`, which can hide a failure | GitHub provider / Database | Open |
+| PB-014 | Latest-run tie-break uses the per-workflow `run_number`, which can hide a failure | GitHub provider / Database | Fixed (Batch 5) |
 | PB-015 | A `GITHUB_TOKEN` in the host environment silently enables GitHub on upgrade | Config / Security | Fixed (Batch 4) |
 | PB-016 ✔︎ | Non-ASCII Basic Auth credentials or signature headers return 500 | Security | Fixed (Batch 3) |
 | PB-017 ✔︎ | Empty values for a disabled provider's variables fail startup | Config | Fixed (Batch 4) |
@@ -72,10 +72,10 @@ findings are kept under [Resolved history](#resolved-history).
 | ID | Finding | Area | Status |
 |----|---------|------|--------|
 | PB-018 | `GITHUB_API_BASE` not validated (`http://` and scheme-less values accepted) | Config / Security | Fixed (Batch 4) |
-| PB-019 | Pagination `Link` check compares only netloc, case-sensitively | GitHub provider | Open |
-| PB-020 | Log redirect handling: renamed repos give an empty log, relative `Location` fails, blob redirects are unrestricted | GitHub provider | Open |
-| PB-021 | Job logs are fully buffered in memory, and the output exceeds `max_bytes` | GitHub provider | Open |
-| PB-022 | Unvalidated JSON/base64 raise non-`ProviderAPIError` exceptions | GitHub provider | Open |
+| PB-019 | Pagination `Link` check compares only netloc, case-sensitively | GitHub provider | Fixed (Batch 5) |
+| PB-020 | Log redirect handling: renamed repos give an empty log, relative `Location` fails, blob redirects are unrestricted | GitHub provider | Fixed (Batch 5) |
+| PB-021 | Job logs are fully buffered in memory, and the output exceeds `max_bytes` | GitHub provider | Fixed (Batch 5) |
+| PB-022 | Unvalidated JSON/base64 raise non-`ProviderAPIError` exceptions | GitHub provider | Fixed (Batch 5) |
 | PB-023 | YAML 1.1 coercion corrupts choice options and defaults (`yes` → `true`) | Workflow parser | Fixed (Batch 1) |
 | PB-024 | Malformed JSON trigger body returns 500 | Routes | Open |
 | PB-025 | Bitbucket webhook: non-object payload returns 500, and the payload workspace is ignored | Webhooks | Fixed (Batch 3) |
@@ -85,10 +85,10 @@ findings are kept under [Resolved history](#resolved-history).
 | PB-029 | A stale cached repo from a disabled provider causes a permanent 409 on bare slugs | Routes / Database | Fixed (Batch 4) |
 | PB-030 | CSRF check returns 403 behind reverse proxies that rewrite `Host` | Security / Deployment | Fixed (Batch 3) |
 | PB-031 | `%2F` in GitHub repo URLs returns 404 behind Apache's default config | Deployment | Open |
-| PB-032 | `upsert_pipelines` does not roll back on failure | Database | Open |
-| PB-033 | Migration check runs outside the write transaction (multi-worker race) | Database | Open |
+| PB-032 | `upsert_pipelines` does not roll back on failure | Database | Fixed (Batch 5) |
+| PB-033 | Migration check runs outside the write transaction (multi-worker race) | Database | Fixed (Batch 5) |
 | PB-034 | Uncached GitHub routes can read any public repo when `GITHUB_OWNER` is empty | Routes / Scope | Fixed (Batch 4) |
-| PB-035 | Empty optional inputs override workflow defaults on dispatch | GitHub provider | Open |
+| PB-035 | Empty optional inputs override workflow defaults on dispatch | GitHub provider | Won't fix (UI prefills workflow defaults) |
 | PB-036 | Expected API errors during the initial sync are logged as unexpected tracebacks | Poller | Fixed (Batch 2) |
 | PB-043 | YAML 1.1 coercion corrupts Bitbucket variable defaults and allowed values | Bitbucket parser | Won't fix (matches Bitbucket's own YAML 1.1 parsing) |
 
@@ -96,12 +96,12 @@ findings are kept under [Resolved history](#resolved-history).
 
 | ID | Finding | Area | Status |
 |----|---------|------|--------|
-| PB-037 | `ref_type` is always `branch`, even for tag-push runs | GitHub provider | Open |
+| PB-037 | `ref_type` is always `branch`, even for tag-push runs | GitHub provider | Fixed (Batch 5) |
 | PB-038 | `GET .../logs-modal` changes state (refresh + DB write) | Routes | Open |
-| PB-039 | Run/job/step IDs in paths are not validated (`..` is accepted) | Providers | Open |
+| PB-039 | Run/job/step IDs in paths are not validated (`..` is accepted) | Providers | Fixed (Batch 5) |
 | PB-040 | The dispatch toast shows the workflow ID instead of its name | Routes / UI | Open |
-| PB-041 | The `PipelineRun` validator builds `github:<slug>` without the owner when `repo_key` is omitted | Models | Open |
-| PB-042 | `list_branches` / `probe_has_pipelines` silently cap pagination (400 branches) | GitHub provider | Open |
+| PB-041 | The `PipelineRun` validator builds `github:<slug>` without the owner when `repo_key` is omitted | Models | Fixed (Batch 5) |
+| PB-042 | `list_branches` / `probe_has_pipelines` silently cap pagination (400 branches) | GitHub provider | Fixed (Batch 5) |
 
 ### Documentation
 
@@ -117,7 +117,7 @@ findings are kept under [Resolved history](#resolved-history).
 | DOC-08 | The upgrade note says no configuration changes are required | `README.md:44` | Fixed (Batch 4) |
 | DOC-09 | The plan says "SHA-1-only signatures → 401" | `docs/github-actions-plan.md` (Phase 5) | Fixed (Batch 3) |
 | DOC-10 | The plan says `docker compose build` was not run (now verified) | `docs/github-actions-plan.md` (Phase 5 follow-ups) | Open |
-| DOC-11 | Phase 1/2 spec claims overstate the pagination, redirect and truncation behaviour | `docs/github-actions-plan.md` (Phases 1–2) | Open |
+| DOC-11 | Phase 1/2 spec claims overstate the pagination, redirect and truncation behaviour | `docs/github-actions-plan.md` (Phases 1–2) | Fixed (Batch 5) |
 
 ---
 
@@ -459,6 +459,17 @@ findings are kept under [Resolved history](#resolved-history).
 - **Fix direction:** Tie-break on the GitHub run `id`, which increases
   repo-wide, or on a status-aware rule. Check all runs from the latest batch
   for activity.
+- **Resolution (Batch 5):** `get_dashboard_items` and `get_distinct_branches`
+  now break same-second ties by status priority (active > failed/error > other),
+  then numeric GitHub run ID (`gh:<id>`), then `build_number`.
+  `get_recent_pipelines` orders chronologically using numeric GitHub run ID
+  instead of per-workflow `run_number`, and `PipelinePoller.refresh_repo` checks
+  all runs in the fetched batch for fast-poll activity (always keeping
+  `IN_PROGRESS` active, excluding `PAUSED` runs awaiting manual approval, and
+  counting `PENDING` runs only within 1 hour of creation). Regression tests:
+  `test_same_second_github_runs_tie_break_without_hiding_failure`,
+  `test_refresh_repo_checks_all_runs_for_activity_beyond_first_three`,
+  `test_refresh_repo_excludes_paused_and_stale_pending_from_fast_poll`.
 
 ### PB-015. A `GITHUB_TOKEN` in the host environment silently enables GitHub on upgrade
 
@@ -572,6 +583,15 @@ findings are kept under [Resolved history](#resolved-history).
     `GITHUB_API_BASE=https://API.github.com`, which makes discovery fail.
 - **Fix direction:** Compare the normalized scheme, host and port, and require
   the base path prefix.
+- **Resolution (Batch 5):** Added `normalized_url_origin` and
+  `validate_same_api_url` in `app/providers/base.py` and wired both
+  `GitHubProvider._build_url` and `BitbucketClient._build_url` through it.
+  Pagination URLs are normalized by scheme, lowercased host and effective port
+  (443/80), reject embedded credentials and backslashes, and must stay under the
+  configured API base path prefix across both raw and percent-decoded paths
+  (preventing sibling-prefix, `..`, and `%2e%2e`/`..%2f` traversal). Regression
+  tests: `test_pagination_normalizes_origin_and_enforces_ghes_base_path_prefix`,
+  `test_bitbucket_pagination_normalizes_origin_and_enforces_base_path`.
 
 ### PB-020. Log redirect handling
 
@@ -589,6 +609,13 @@ findings are kept under [Resolved history](#resolved-history).
   - Strip auth only for cross-origin targets.
   - Send only 302/307 to the blob client, and disable redirects on it (or
     restrict them to https).
+- **Resolution (Batch 5):** `GitHubProvider.get_step_log` resolves `Location`
+  with `urljoin`, follows `301`/`308` only on the same normalized API
+  origin/path prefix with `_client` (retaining auth, max 3 hops), rejects
+  unexpected 3xx statuses, and streams `302`/`307` via `_blob_client`
+  configured with `follow_redirects=False` (manually following at most 3
+  `https://` — or base-scheme — hops without credentials). Regression test:
+  `test_get_step_log_301_same_origin_relative_location_and_restricted_blob_redirects`.
 
 ### PB-021. Job logs are fully buffered in memory, and the output exceeds `max_bytes`
 
@@ -604,6 +631,18 @@ findings are kept under [Resolved history](#resolved-history).
   - OSC sequences (`\x1b]8;;url\x07`) are only partly stripped.
 - **Fix direction:** Stream with `client.stream()` into a tail buffer of
   `max_bytes`, account for the header, and strip the BOM and OSC sequences.
+- **Resolution (Batch 5):** Expanded `ANSI_ESCAPE_RE` / `strip_ansi` to strip
+  leading UTF-8 BOM (`\ufeff`) and OSC sequences (BEL and ST terminators),
+  added shared `truncate_log_tail` (using byte units `< 1024` and reserving
+  header bytes so output is always `<= max_bytes` UTF-8 bytes) and
+  `StreamingLogTailBuffer` in `app/providers/base.py` (incrementally decoding
+  UTF-8 and stripping ANSI/OSC escapes across chunk boundaries before tail
+  truncation), streamed GitHub blob downloads through it, and switched
+  `BitbucketClient.get_step_log` to `truncate_log_tail`. Regression tests:
+  `test_get_step_log_streams_tail_strict_max_bytes_and_strips_bom_and_osc`,
+  `test_streaming_ansi_stripping_preserves_visible_tail_and_split_sequences`,
+  `test_streaming_log_tail_buffer_every_split_offset`,
+  `test_bitbucket_step_log_strict_max_bytes_and_bom_osc_stripping`.
 
 ### PB-022. Unvalidated JSON/base64 raise non-`ProviderAPIError` exceptions
 
@@ -617,6 +656,17 @@ findings are kept under [Resolved history](#resolved-history).
   `encoding: "none"` (files over 1 MB) are parsed as an empty file.
 - **Fix direction:** Validate shapes as `list_repositories` already does, and
   wrap decode errors in `GitHubAPIError`.
+- **Resolution (Batch 5):** Added `_parse_json_object` and `_parse_json_list`
+  helpers used across all GitHub JSON endpoints (and validated `workflows`,
+  `workflow_runs`, and `jobs` list fields as well as per-run/per-job `id` and
+  field types / `ValidationError` wrapping), normalized non-error upstream
+  statuses (`< 400`) to HTTP `502` in `ProviderAPIError`, wrapped strict
+  whitespace-stripped `base64.b64decode(..., validate=True)` errors as
+  `GitHubAPIError`, and raised a clear `GitHubAPIError` for `encoding == "none"`
+  files. Regression tests:
+  `test_malformed_json_and_base64_and_encoding_none_raise_github_api_error`,
+  `test_malformed_run_and_job_fields_and_non_error_statuses_normalize_to_502`,
+  `test_malformed_upstream_200_jobs_payload_returns_502_not_200`.
 
 ### PB-023. YAML 1.1 coercion corrupts choice options and defaults
 
@@ -776,6 +826,9 @@ findings are kept under [Resolved history](#resolved-history).
   partial rows are committed by the next unrelated `set_state()`.
 - **Fix direction:** Wrap the upsert in `try/except: rollback`, as
   `upsert_repositories` does.
+- **Resolution (Batch 5):** Wrapped `upsert_pipelines`'s `executemany` +
+  `commit()` in `try / except BaseException: await self.conn.rollback(); raise`.
+  Regression test: `test_upsert_pipelines_rolls_back_cleanly_on_fk_error`.
 
 ### PB-033. Migration check runs outside the write transaction (multi-worker race)
 
@@ -788,6 +841,11 @@ findings are kept under [Resolved history](#resolved-history).
   worker.
 - **Fix direction:** Use `BEGIN IMMEDIATE` and re-check the schema inside the
   transaction.
+- **Resolution (Batch 5):** `_migrate_legacy_schema_if_needed` now starts
+  `BEGIN IMMEDIATE` before checking `PRAGMA table_info(repositories)`, executes
+  each DDL/DML migration statement individually (without `executescript`'s
+  implicit commit), and cleanly commits or rolls back. Regression test:
+  `test_legacy_migration_uses_begin_immediate_and_rolls_back_on_failure`.
 
 ### PB-034. Uncached GitHub routes can read any public repo when `GITHUB_OWNER` is empty
 
@@ -811,6 +869,14 @@ findings are kept under [Resolved history](#resolved-history).
   default when the input is omitted.
 - **Fix direction:** Omit empty values for optional inputs, unless the UI
   always prefills defaults (check this).
+- **Resolution (Batch 5): Won't fix.** `buildInputRow` in `pipeboard.js`
+  already prefills every input's declared `default` (text/number/environment
+  value or selected choice/boolean option), so `""` reaches GitHub only when an
+  input has no default or the user deliberately cleared a prefilled field —
+  which omitting would override. Regression tests:
+  `test_github_trigger_form_prefills_input_defaults`,
+  `test_pipeboard_js_prefills_input_defaults`,
+  `test_trigger_pipeline_forwards_empty_input_values_as_is`.
 
 ### PB-036. Expected API errors during the initial sync are logged as unexpected tracebacks
 
@@ -858,6 +924,10 @@ findings are kept under [Resolved history](#resolved-history).
 
 - **PB-037:** `app/providers/github.py:179`. For tag-push runs, `head_branch`
   holds the tag name, but `ref_type` is always `branch`.
+  *Fixed (Batch 5): `parse_workflow_run_payload` sets `ref_type="tag"` for
+  `release` events, `"ref"` for ambiguous ref events (`push`, `create`,
+  `delete`, `workflow_dispatch`), and `"branch"` otherwise. Regression test:
+  `test_parse_workflow_run_payload_sets_ref_type_by_event`.*
 - **PB-038:** `app/routes/ui.py:295-297`. `GET .../logs-modal` calls
   `poller.refresh_repo` when no runs are cached, which makes upstream calls and
   writes to the DB.
@@ -865,14 +935,27 @@ findings are kept under [Resolved history](#resolved-history).
   `:480`. `quote(..., safe='')` leaves `..` unchanged. For example,
   `step_uuid=..` builds `/repos/o/r/actions/logs`. This stays inside the same
   repo. Require GitHub run/job IDs to be numeric.
+  *Fixed (Batch 5): GitHub run/job IDs require ASCII digits
+  (`isascii() and isdigit()`), GitHub workflow IDs reject `.`/`..`/`/`/`\`, and
+  Bitbucket `pipeline_uuid`/`step_uuid` reject `.`/`..`/`/`/`\`. Regression
+  tests: `test_rejects_non_numeric_github_run_and_job_ids_and_traversal_workflow_ids`,
+  `test_bitbucket_rejects_path_traversal_in_pipeline_and_step_uuids`.*
 - **PB-040:** `app/routes/api.py:248`. The dispatch toast reads "…(101);
   refreshing shortly." Show the workflow name and branch instead.
 - **PB-041:** `app/models.py:137-141`. The `PipelineRun` validator calls
   `make_repo_key(provider, repo_slug)` without `full_name`, so a GitHub run
   built without `repo_key` gets `github:web`. This is latent today because
   callers pass `repo_key`.
+  *Fixed (Batch 5): `PipelineRun._populate_repo_key` and `make_repo_key` both
+  require an owner-qualified key for `ProviderType.GITHUB`, raising
+  `ValueError` if omitted. Regression test:
+  `test_pipeline_run_and_make_repo_key_require_owner_qualified_github_key`.*
 - **PB-042:** `list_branches` silently caps at 4 pages (400 branches) and
   `probe_has_pipelines` at 2 pages. Document the caps or report truncation.
+  *Fixed (Batch 5): `_list_workflows`, `list_branches`, and `list_steps` log an
+  `INFO` truncation notice when `max_pages` is hit with a remaining `next` link,
+  and the caps are documented in `docs/github-actions-plan.md`. Regression test:
+  `test_pagination_caps_log_truncation_notice`.*
 
 ## Documentation details
 
@@ -920,18 +1003,17 @@ findings are kept under [Resolved history](#resolved-history).
   - Output can exceed `max_bytes` (PB-021).
   - `make_repo_key` is not always owner-qualified (PB-041).
   - The rate-limit spec omits secondary limits (PB-007).
+  *Fixed (Batch 5): updated Phases 1–2 in `docs/github-actions-plan.md` to
+  match the hardened origin/path pagination, redirect, streaming tail
+  truncation, owner-qualified `make_repo_key`, secondary rate-limit, and
+  pagination-cap behavior.*
 
 ---
 
 ## Test gaps
 
-Each of these should get a regression test when the matching issue is fixed:
-
-- **GitHub provider:**
-  - GHES path-prefix pagination.
-  - 301 and relative-`Location` log redirects.
-  - Base64 contents with newlines (handled correctly today, but untested).
-- **Database:** migration failure and rollback, and `upsert_pipelines` rollback.
+All recorded test gaps from the 2026-11-28 review have been covered with
+regression tests across Batches 1–5.
 
 ## Verified sound (2026-11-28)
 

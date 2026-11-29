@@ -565,3 +565,279 @@ async def test_get_repository_applies_settings_with_provider_filter(db: Database
     # Without settings the provider-filtered lookup is still ambiguous.
     with pytest.raises(AmbiguousRepositoryError):
         await db.get_repository("api-service", provider=ProviderType.GITHUB)
+
+
+@pytest.mark.asyncio
+async def test_same_second_github_runs_tie_break_without_hiding_failure(db: Database):
+    """PB-014: same-second runs prioritize active > failed > higher GitHub run ID."""
+    gh_repo = Repository(
+        provider=ProviderType.GITHUB,
+        owner="octo-org",
+        slug="deploy-svc",
+        name="deploy-svc",
+        full_name="octo-org/deploy-svc",
+        has_pipelines=True,
+    )
+    await db.upsert_repositories([gh_repo])
+    same_ts = "2026-11-28T10:00:00Z"
+
+    # CI (#500, SUCCESSFUL) vs Deploy (#12, FAILED) in the exact same second:
+    # Deploy failure must not be hidden behind CI's higher per-workflow run_number.
+    await db.upsert_pipelines(
+        [
+            PipelineRun(
+                uuid="gh:9999",
+                provider=ProviderType.GITHUB,
+                repo_key=gh_repo.repo_key,
+                repo_slug=gh_repo.slug,
+                build_number=500,
+                status=PipelineStatus.SUCCESSFUL,
+                ref_name="ci-branch",
+                workflow_name="CI",
+                created_on=same_ts,
+            ),
+            PipelineRun(
+                uuid="gh:10000",
+                provider=ProviderType.GITHUB,
+                repo_key=gh_repo.repo_key,
+                repo_slug=gh_repo.slug,
+                build_number=12,
+                status=PipelineStatus.FAILED,
+                ref_name="deploy-branch",
+                workflow_name="Deploy",
+                created_on=same_ts,
+            ),
+        ]
+    )
+
+    items = await db.get_dashboard_items()
+    assert len(items) == 1
+    assert items[0].latest_pipeline is not None
+    assert items[0].latest_pipeline.uuid == "gh:10000"
+    assert items[0].latest_pipeline.status == PipelineStatus.FAILED
+    assert await db.get_distinct_branches() == ["deploy-branch"]
+
+    # Recent pipelines orders chronologically using numeric GitHub run ID (10000 > 9999,
+    # even though "10000" < "9999" lexicographically and build_number 12 < 500).
+    recent = await db.get_recent_pipelines(gh_repo.repo_key, limit=5)
+    assert [run.uuid for run in recent] == ["gh:10000", "gh:9999"]
+
+    # Same-second active run takes priority over both failed and successful runs.
+    await db.upsert_pipelines(
+        [
+            PipelineRun(
+                uuid="gh:9998",
+                provider=ProviderType.GITHUB,
+                repo_key=gh_repo.repo_key,
+                repo_slug=gh_repo.slug,
+                build_number=3,
+                status=PipelineStatus.IN_PROGRESS,
+                ref_name="hotfix",
+                workflow_name="Release",
+                created_on=same_ts,
+            )
+        ]
+    )
+    items = await db.get_dashboard_items()
+    assert items[0].latest_pipeline is not None
+    assert items[0].latest_pipeline.uuid == "gh:9998"
+    assert await db.get_distinct_branches() == ["hotfix"]
+
+    # Same-second same-status runs break ties by numeric GitHub run ID, not build_number.
+    gh_repo_2 = Repository(
+        provider=ProviderType.GITHUB,
+        owner="octo-org",
+        slug="tie-svc",
+        name="tie-svc",
+        full_name="octo-org/tie-svc",
+        has_pipelines=True,
+    )
+    await db.upsert_repositories([gh_repo_2])
+    await db.upsert_pipelines(
+        [
+            PipelineRun(
+                uuid="gh:99990",
+                provider=ProviderType.GITHUB,
+                repo_key=gh_repo_2.repo_key,
+                repo_slug=gh_repo_2.slug,
+                build_number=500,
+                status=PipelineStatus.SUCCESSFUL,
+                ref_name="older-id",
+                created_on=same_ts,
+            ),
+            PipelineRun(
+                uuid="gh:100001",
+                provider=ProviderType.GITHUB,
+                repo_key=gh_repo_2.repo_key,
+                repo_slug=gh_repo_2.slug,
+                build_number=1,
+                status=PipelineStatus.SUCCESSFUL,
+                ref_name="newer-id",
+                created_on=same_ts,
+            ),
+        ]
+    )
+    tie_items = [i for i in await db.get_dashboard_items() if i.repo.slug == "tie-svc"]
+    assert tie_items[0].latest_pipeline is not None
+    assert tie_items[0].latest_pipeline.uuid == "gh:100001"
+
+
+@pytest.mark.asyncio
+async def test_upsert_pipelines_rolls_back_cleanly_on_fk_error(db: Database):
+    """PB-032: a failed executemany must roll back so no partial rows or open tx remain."""
+    import aiosqlite
+
+    await db.upsert_repositories([Repository(slug="existing", name="Existing", has_pipelines=True)])
+
+    with pytest.raises(aiosqlite.IntegrityError):
+        await db.upsert_pipelines(
+            [
+                PipelineRun(
+                    uuid="{p-valid}",
+                    repo_slug="existing",
+                    build_number=1,
+                    status=PipelineStatus.SUCCESSFUL,
+                ),
+                PipelineRun(
+                    uuid="{p-orphan}",
+                    repo_slug="pruned-repo",
+                    build_number=2,
+                    status=PipelineStatus.SUCCESSFUL,
+                ),
+            ]
+        )
+
+    assert db.conn.in_transaction is False
+    # A subsequent unrelated write must not commit the rolled-back first row.
+    await db.set_state("last_full_sync", "2026-11-28T12:00:00Z")
+    assert await db.get_recent_pipelines("existing") == []
+
+
+@pytest.mark.asyncio
+async def test_legacy_migration_uses_begin_immediate_and_rolls_back_on_failure(tmp_path):
+    """PB-033: migration checks schema inside BEGIN IMMEDIATE and rolls back DDL+DML on error."""
+    import aiosqlite
+
+    # 1) Failure mid-migration (missing legacy pipelines table fails after renaming repositories)
+    broken_file = tmp_path / "broken_legacy.db"
+    async with aiosqlite.connect(str(broken_file)) as conn:
+        await conn.executescript(
+            """
+            CREATE TABLE repositories (
+                slug TEXT PRIMARY KEY,
+                uuid TEXT NOT NULL DEFAULT '',
+                name TEXT NOT NULL,
+                full_name TEXT NOT NULL DEFAULT '',
+                mainbranch TEXT NOT NULL DEFAULT 'main',
+                web_url TEXT NOT NULL DEFAULT '',
+                has_pipelines INTEGER DEFAULT NULL,
+                pipelines_checked_at TEXT DEFAULT NULL,
+                last_polled_at TEXT DEFAULT NULL,
+                is_active_run INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL
+            );
+            INSERT INTO repositories (slug, name, full_name, updated_at)
+            VALUES ('legacy-only', 'Legacy Only', 'acme/legacy-only', '2026-11-28T08:00:00Z');
+            """
+        )
+        await conn.commit()
+
+    broken_db = Database(str(broken_file))
+    with pytest.raises(aiosqlite.OperationalError):
+        await broken_db.connect()
+    assert broken_db.conn.in_transaction is False
+    await broken_db.close()
+
+    # Original legacy repositories table must still exist intact (DDL rolled back cleanly).
+    async with aiosqlite.connect(str(broken_file)) as conn:
+        conn.row_factory = aiosqlite.Row
+        async with conn.execute("SELECT name FROM sqlite_master WHERE type='table'") as cur:
+            tables = {row["name"] for row in await cur.fetchall()}
+        assert "repositories" in tables
+        assert "repositories_legacy" not in tables
+        async with conn.execute("SELECT slug FROM repositories") as cur:
+            assert [row["slug"] for row in await cur.fetchall()] == ["legacy-only"]
+
+    # 2) Verify BEGIN IMMEDIATE precedes PRAGMA table_info and re-running preserves GitHub rows.
+    ok_file = tmp_path / "ok_migrated.db"
+    migrated = Database(str(ok_file))
+    await migrated.connect()
+    await migrated.upsert_repositories(
+        [
+            Repository(
+                provider=ProviderType.GITHUB,
+                owner="octo-org",
+                slug="gh-app",
+                name="gh-app",
+                full_name="octo-org/gh-app",
+                has_pipelines=True,
+            )
+        ]
+    )
+    await migrated.upsert_pipelines(
+        [
+            PipelineRun(
+                uuid="gh:42",
+                provider=ProviderType.GITHUB,
+                repo_key="github:octo-org/gh-app",
+                repo_slug="gh-app",
+                build_number=1,
+                status=PipelineStatus.SUCCESSFUL,
+                workflow_id="101",
+                workflow_name="Deploy",
+            )
+        ]
+    )
+
+    executed_sql: list[str] = []
+    orig_execute = migrated.conn.execute
+
+    def recording_execute(sql, *args, **kwargs):
+        executed_sql.append(str(sql).strip().upper())
+        return orig_execute(sql, *args, **kwargs)
+
+    migrated.conn.execute = recording_execute  # type: ignore[method-assign]
+    await migrated._migrate_legacy_schema_if_needed()
+    migrated.conn.execute = orig_execute  # type: ignore[method-assign]
+
+    begin_idx = next(i for i, s in enumerate(executed_sql) if s.startswith("BEGIN IMMEDIATE"))
+    pragma_idx = next(i for i, s in enumerate(executed_sql) if "PRAGMA TABLE_INFO" in s)
+    assert begin_idx < pragma_idx
+
+    # GitHub rows and columns are untouched by re-running the migration check.
+    repo = await migrated.get_repository("github:octo-org/gh-app")
+    assert repo is not None and repo.provider == ProviderType.GITHUB
+    runs = await migrated.get_recent_pipelines("github:octo-org/gh-app")
+    assert len(runs) == 1 and runs[0].workflow_name == "Deploy"
+    await migrated.close()
+
+
+def test_pipeline_run_and_make_repo_key_require_owner_qualified_github_key():
+    """PB-041: GitHub PipelineRun/make_repo_key must not silently create github:<slug>."""
+    from pydantic import ValidationError
+
+    from app.models import make_repo_key
+
+    with pytest.raises(ValidationError, match="owner-qualified repo_key"):
+        PipelineRun(
+            uuid="gh:1",
+            provider=ProviderType.GITHUB,
+            repo_slug="web",
+            build_number=1,
+        )
+
+    with pytest.raises(ValueError, match="owner-qualified"):
+        make_repo_key(ProviderType.GITHUB, "web")
+    with pytest.raises(ValueError, match="owner-qualified"):
+        make_repo_key(ProviderType.GITHUB, "web", "web")
+
+    assert make_repo_key(ProviderType.GITHUB, "web", "octo-org/web") == "github:octo-org/web"
+
+    repo = Repository(
+        provider=ProviderType.GITHUB,
+        owner="octo-org",
+        slug="web",
+        name="web",
+    )
+    assert repo.full_name == "octo-org/web"
+    assert repo.repo_key == "github:octo-org/web"

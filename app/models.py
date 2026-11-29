@@ -31,8 +31,13 @@ def make_repo_key(
     full_name: str = "",
 ) -> str:
     """Build a globally unique, provider-scoped repository key."""
-    if provider == ProviderType.GITHUB and full_name:
-        return f"{provider.value}:{full_name}"
+    if provider == ProviderType.GITHUB:
+        cleaned_full_name = full_name.strip()
+        if not cleaned_full_name or "/" not in cleaned_full_name:
+            raise ValueError(
+                "GitHub repository keys require an owner-qualified full_name ('<owner>/<repo>')."
+            )
+        return f"{provider.value}:{cleaned_full_name}"
     return f"{provider.value}:{slug}"
 
 
@@ -89,6 +94,8 @@ class Repository(BaseModel):
     def _populate_derived_fields(self) -> Repository:
         if not self.owner and "/" in self.full_name:
             self.owner = self.full_name.split("/", 1)[0]
+        if not self.full_name and self.owner and self.slug:
+            self.full_name = f"{self.owner}/{self.slug}"
         if not self.repo_key:
             self.repo_key = make_repo_key(self.provider, self.slug, self.full_name)
         if not self.pipelines_url and self.web_url:
@@ -137,6 +144,11 @@ class PipelineRun(BaseModel):
     @model_validator(mode="after")
     def _populate_repo_key(self) -> PipelineRun:
         if not self.repo_key:
+            if self.provider == ProviderType.GITHUB:
+                raise ValueError(
+                    "GitHub PipelineRun requires an explicit owner-qualified repo_key "
+                    "(e.g. 'github:<owner>/<repo>')."
+                )
             self.repo_key = make_repo_key(self.provider, self.repo_slug)
         return self
 

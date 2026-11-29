@@ -1765,3 +1765,46 @@ async def test_uncached_github_repo_returns_404_when_github_owner_is_empty():
                 assert trigger.status_code == 404, identifier
     assert upstream_calls == []
     assert bb_calls == []
+
+
+@pytest.mark.asyncio
+async def test_malformed_upstream_200_jobs_payload_returns_502_not_200():
+    """PR #4 review: parse errors on upstream 200 responses must return HTTP 502, never 200."""
+    settings = make_settings(
+        bitbucket_workspace="",
+        bitbucket_token="",
+        github_enabled=True,
+        github_token="ghp_test",
+        github_owner="octo-org",
+    )
+
+    def bad_jobs_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/repos/octo-org/svc-api/actions/runs/9001/jobs":
+            return httpx.Response(200, json=["not-an-object"])
+        return httpx.Response(404)
+
+    app = create_app(
+        settings=settings,
+        start_poller=False,
+        github_transport=httpx.MockTransport(bad_jobs_handler),
+    )
+    async with app.router.lifespan_context(app):
+        await app.state.db.upsert_repositories(
+            [
+                Repository(
+                    provider=ProviderType.GITHUB,
+                    owner="octo-org",
+                    slug="svc-api",
+                    name="svc-api",
+                    full_name="octo-org/svc-api",
+                    has_pipelines=True,
+                )
+            ]
+        )
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            resp = await client.get(
+                "/api/repos/github%3Aocto-org%2Fsvc-api/pipelines/gh%3A9001/steps"
+            )
+            assert resp.status_code == 502
+            assert "expected JSON object" in resp.json()["detail"]
