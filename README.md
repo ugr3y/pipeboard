@@ -30,8 +30,12 @@ cp .env.example .env
 
 2. Edit `.env` and configure **at least one** provider:
    - **Bitbucket Cloud:** `BITBUCKET_WORKSPACE` + `BITBUCKET_TOKEN` (see [Bitbucket Token Permissions](#bitbucket-token-permissions)).
-   - **GitHub Actions:** `GITHUB_TOKEN`, and optionally `GITHUB_OWNER` (see [GitHub Token Permissions](#github-token-permissions)).
-   - **Both:** set all of the above. Leave a provider's variables empty to disable it.
+   - **GitHub Actions:** `GITHUB_ENABLED=true` + `GITHUB_TOKEN`, and optionally `GITHUB_OWNER` (see [GitHub Token Permissions](#github-token-permissions)).
+   - **Both:** set all of the above.
+
+   To disable Bitbucket, leave both `BITBUCKET_WORKSPACE` and `BITBUCKET_TOKEN` empty or unset. To disable GitHub, set `GITHUB_ENABLED=false` or leave it empty or unset. Other empty values, such as `GITHUB_API_BASE=`, fall back to their defaults.
+
+   Variables exported in the shell or container environment take priority over `.env`. A `GITHUB_TOKEN` exported by the `gh` CLI, Codespaces or a CI runner is ignored unless `GITHUB_ENABLED=true`.
 
 3. Start PipeBoard:
 
@@ -49,8 +53,11 @@ PipeBoard only answers to `localhost` and `127.0.0.1` by default. To open it by 
 > - **Host allowlist:** if you open PipeBoard by anything other than `localhost` / `127.0.0.1` (a LAN IP, hostname or domain), add it to `ALLOWED_HOSTS`, or set `PUBLIC_ORIGIN` behind a reverse proxy. Otherwise requests fail with `400 Invalid host header`.
 > - **Webhooks:** deliveries are rejected with `403` unless a webhook secret or `DASHBOARD_PASSWORD` is configured.
 > - **API docs:** `/docs`, `/redoc` and `/openapi.json` have been removed; they bypassed Basic Auth.
+> - **GitHub Actions is opt-in:** set `GITHUB_ENABLED=true` together with `GITHUB_TOKEN`. A `GITHUB_TOKEN` on its own no longer enables GitHub, so a token already exported in your shell can't expose its repositories by accident. A GitHub-only setup without `GITHUB_ENABLED=true` fails to start with an error that says so.
+> - **API base URLs:** `GITHUB_API_BASE` and `BITBUCKET_API_BASE` must be `https://` URLs. Set `ALLOW_INSECURE_API_BASE=true` only for a local `http://` mock server.
+> - **Uncached GitHub repositories:** with `GITHUB_OWNER` empty, only discovered repositories can be opened. URLs for other repositories return `404`.
 >
-> Add `GITHUB_TOKEN` whenever you're ready to enable GitHub Actions.
+> Set `GITHUB_ENABLED=true` and `GITHUB_TOKEN` whenever you're ready to enable GitHub Actions.
 >
 > **Still using a Bitbucket App Password?** Atlassian has retired App Passwords (removal scheduled for July 28, 2026), so `username:app_password` credentials no longer authenticate. Create an [Atlassian API Token](#option-1-atlassian-api-token-all-plans--recommended-for-free--standard) and set `BITBUCKET_TOKEN=your_atlassian_email:api_token`, keeping `BITBUCKET_AUTH_TYPE=basic`. Note that the username part changes from your Bitbucket username to your Atlassian account email.
 
@@ -110,6 +117,7 @@ PipeBoard supports two Bitbucket Cloud authentication modes:
 
 5. Set in `.env`:
    ```env
+   GITHUB_ENABLED=true
    GITHUB_TOKEN=github_pat_11AB...
    GITHUB_OWNER=your-org          # optional; omit to show all repos the token can access
    GITHUB_OWNER_TYPE=auto         # auto | org | user
@@ -120,7 +128,7 @@ Classic tokens work but cannot be limited to specific repositories. Grant the **
 
 ### Repository Discovery
 - **`GITHUB_OWNER` set:** PipeBoard lists that owner's repositories. With `GITHUB_OWNER_TYPE=auto` (default), it detects whether the owner is an organization or a user. If `GITHUB_OWNER` is your own login, PipeBoard includes your private repositories too. For another user's account, GitHub only exposes their public repositories.
-- **`GITHUB_OWNER` empty:** PipeBoard lists every repository accessible to the token. In both cases, repositories are then filtered by `REPO_FILTER_REGEX`, which is matched against the repository name and `owner/repo`.
+- **`GITHUB_OWNER` empty:** PipeBoard lists every repository accessible to the token and logs a startup warning. Only discovered repositories can be opened, so the token can't be used to read arbitrary public repositories through PipeBoard. In both cases, repositories are then filtered by `REPO_FILTER_REGEX`, which is matched against the repository name and `owner/repo`.
 
 Only repositories with at least one **active** workflow appear on the dashboard.
 
@@ -129,6 +137,7 @@ Point `GITHUB_API_BASE` at your instance's REST API:
 ```env
 GITHUB_API_BASE=https://github.example.com/api/v3
 ```
+The URL must use `https://`, because the token is sent with every request.
 
 ### API Budget
 Personal access tokens get 5,000 GitHub REST requests per hour. Each repository refresh costs one request, so a large account polled at short intervals can approach that limit. PipeBoard backs off automatically and shows a banner when that happens. Raise `POLL_INTERVAL_IDLE`, narrow discovery with `GITHUB_OWNER` / `REPO_FILTER_REGEX`, or enable [webhooks](#optional-github-webhook-setup) to reduce polling.
@@ -137,17 +146,19 @@ Personal access tokens get 5,000 GitHub REST requests per hour. Each repository 
 
 ## Configuration Reference
 
-All configuration is loaded from environment variables (or `.env`). At least one provider must be configured.
+All configuration is loaded from environment variables (or `.env`); environment variables take priority over `.env`. At least one provider must be configured. An empty value (`VAR=`) is treated as unset, so the default applies.
 
 | Variable | Required | Default | Description |
 | :--- | :---: | :--- | :--- |
 | `BITBUCKET_WORKSPACE` | For Bitbucket | — | Bitbucket Cloud workspace slug. Set together with `BITBUCKET_TOKEN` to enable Bitbucket. |
 | `BITBUCKET_TOKEN` | For Bitbucket | — | Atlassian API Token as `email:api_token` (`basic`, all plans) or Workspace Access Token (`bearer`, Premium). |
 | `BITBUCKET_AUTH_TYPE` | No | `bearer` | `basic` (Atlassian API Token, all plans) or `bearer` (Workspace Access Token, Premium). |
-| `GITHUB_TOKEN` | For GitHub | — | Fine-grained or classic PAT. Setting it enables GitHub Actions. |
+| `BITBUCKET_API_BASE` | No | `https://api.bitbucket.org/2.0` | Bitbucket Cloud REST API base URL. Must be `https://` (see `ALLOW_INSECURE_API_BASE`). |
+| `GITHUB_ENABLED` | For GitHub | `false` | Set to `true` to enable GitHub Actions. Requires `GITHUB_TOKEN`. |
+| `GITHUB_TOKEN` | For GitHub | — | Fine-grained or classic PAT. Ignored unless `GITHUB_ENABLED=true`. |
 | `GITHUB_OWNER` | No | — | Org or user login to scope discovery. Empty = all repositories accessible to the token. |
 | `GITHUB_OWNER_TYPE` | No | `auto` | `auto`, `org`, or `user`. |
-| `GITHUB_API_BASE` | No | `https://api.github.com` | GitHub REST API base URL (override for GitHub Enterprise Server). |
+| `GITHUB_API_BASE` | No | `https://api.github.com` | GitHub REST API base URL (override for GitHub Enterprise Server). Must be `https://`. |
 | `GITHUB_WEBHOOK_SECRET` | No | — | HMAC secret for `POST /api/webhooks/github`. Falls back to `WEBHOOK_SECRET` if empty. |
 | `POLL_INTERVAL_ACTIVE` | No | `15` | Poll interval (seconds) for repos with running or pending runs (min `5`). |
 | `POLL_INTERVAL_IDLE` | No | `180` | Poll interval (seconds) for idle repos and repository discovery (min `15`). |
@@ -156,6 +167,7 @@ All configuration is loaded from environment variables (or `.env`). At least one
 | `WEBHOOK_SECRET` | No | — | HMAC secret for `POST /api/webhooks/bitbucket` (and GitHub, if `GITHUB_WEBHOOK_SECRET` is empty). Webhooks are rejected unless a webhook secret or `DASHBOARD_PASSWORD` is set. |
 | `ALLOWED_HOSTS` | No | `localhost,127.0.0.1` | Comma-separated hostnames PipeBoard answers to (e.g. `pipeboard.lan,192.168.1.20`). Supports `*.example.com` and `*` (any host; disables the protection). Names only, no ports. `localhost`, `127.0.0.1`, `[::1]` and the `PUBLIC_ORIGIN` host are always allowed. |
 | `PUBLIC_ORIGIN` | No | — | The URL users open, e.g. `https://pipeboard.example.com` (scheme, host and optional port only; no wildcards). Set this behind a reverse proxy; its host is added to `ALLOWED_HOSTS` and used for CSRF checks. |
+| `ALLOW_INSECURE_API_BASE` | No | `false` | Allow `http://` API base URLs. Only for local development against a mock server: tokens are sent in clear text. |
 | `READ_ONLY_MODE` | No | `false` | If `true`, hides trigger/re-run buttons and rejects trigger/re-run API calls with `403`. |
 | `DATABASE_PATH` | No | `/data/pipeboard.db` | Local SQLite database file path. |
 | `REPO_FILTER_REGEX` | No | `.*` | Regex to include only matching repositories (e.g. `^(api\|web)-`). Matched against the slug, and for GitHub also `owner/repo`. |

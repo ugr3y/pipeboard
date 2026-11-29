@@ -508,59 +508,59 @@ class Database:
         identifier: str,
         *,
         provider: ProviderType | None = None,
+        settings: Settings | None = None,
     ) -> Repository | None:
-        """Fetch a single repository by repo_key, or unambiguous full_name / legacy slug."""
-        if provider is not None:
-            async with self.conn.execute(
-                "SELECT * FROM repositories WHERE provider = ? AND repo_key = ?",
-                (provider.value, identifier),
-            ) as cursor:
-                row = await cursor.fetchone()
-            if row:
-                return self._row_to_repo(row)
+        """Fetch a single repository by repo_key, or unambiguous full_name / legacy slug.
 
-            for column in ("full_name", "slug"):
-                async with self.conn.execute(
-                    f"""
-                    SELECT * FROM repositories
-                    WHERE provider = ? AND {column} = ?
-                    ORDER BY repo_key ASC
-                    LIMIT 2
-                    """,
-                    (provider.value, identifier),
-                ) as cursor:
-                    rows = await cursor.fetchall()
-                if len(rows) == 1:
-                    return self._row_to_repo(rows[0])
-                if len(rows) > 1:
-                    raise AmbiguousRepositoryError(
-                        identifier,
-                        [str(r["repo_key"]) for r in rows],
-                    )
-            return None
+        An exact repo_key always matches. With ``settings``, a bare full_name / slug ignores
+        rows from disabled providers, and out-of-scope rows only count when no in-scope row
+        matches either column. Pruning only covers enabled, in-scope repositories, so these
+        leftovers would otherwise cause a permanent 409. An out-of-scope row is still returned
+        as a last resort so the route answers 403: Bitbucket keys contain only the slug, so
+        ignoring it would let the bare slug reach an uncached repository with its key.
+        """
+        provider_sql = " AND provider = ?" if provider is not None else ""
+        provider_params: tuple[str, ...] = (provider.value,) if provider is not None else ()
 
         async with self.conn.execute(
-            "SELECT * FROM repositories WHERE repo_key = ?",
-            (identifier,),
+            f"SELECT * FROM repositories WHERE repo_key = ?{provider_sql}",
+            (identifier, *provider_params),
         ) as cursor:
             row = await cursor.fetchone()
         if row:
             return self._row_to_repo(row)
 
+        enabled = set(settings.enabled_providers) if settings is not None else set()
+        out_of_scope_fallback: Repository | None = None
         for column in ("full_name", "slug"):
+            # Without settings, two rows are enough to detect ambiguity.
+            limit_sql = " LIMIT 2" if settings is None else ""
             async with self.conn.execute(
-                f"SELECT * FROM repositories WHERE {column} = ? ORDER BY repo_key ASC LIMIT 2",
-                (identifier,),
+                f"SELECT * FROM repositories WHERE {column} = ?{provider_sql}"
+                f" ORDER BY repo_key ASC{limit_sql}",
+                (identifier, *provider_params),
             ) as cursor:
-                rows = await cursor.fetchall()
-            if len(rows) == 1:
-                return self._row_to_repo(rows[0])
-            if len(rows) > 1:
+                candidates = [self._row_to_repo(r) for r in await cursor.fetchall()]
+            if settings is not None:
+                candidates = [repo for repo in candidates if repo.provider in enabled]
+                in_scope = [
+                    repo
+                    for repo in candidates
+                    if settings.is_repo_in_scope(
+                        repo.provider, repo.slug, owner=repo.owner, full_name=repo.full_name
+                    )
+                ]
+                if out_of_scope_fallback is None and candidates and not in_scope:
+                    out_of_scope_fallback = candidates[0]
+                candidates = in_scope
+            if len(candidates) == 1:
+                return candidates[0]
+            if len(candidates) > 1:
                 raise AmbiguousRepositoryError(
                     identifier,
-                    [str(r["repo_key"]) for r in rows],
+                    [c.repo_key for c in candidates],
                 )
-        return None
+        return out_of_scope_fallback
 
     async def list_repositories(
         self,

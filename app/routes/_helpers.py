@@ -62,13 +62,16 @@ async def resolve_repo_and_provider(
     Raises HTTP 409 when a bare identifier is ambiguous, HTTP 403 when a repository falls
     outside configured owner/regex scope, HTTP 404 when unresolved, or HTTP 503 if the
     repository's provider is not currently enabled on this instance.
+
+    Uncached GitHub repositories are only served when GITHUB_OWNER is set. Without it the
+    token may read any public repository, so only discovered (cached) repositories are served.
     """
     db: Database = request.app.state.db
     settings: Settings = request.app.state.settings
     providers: dict[ProviderType, CIProvider] = request.app.state.providers
 
     try:
-        repo = await db.get_repository(repo_identifier)
+        repo = await db.get_repository(repo_identifier, settings=settings)
     except AmbiguousRepositoryError as exc:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -108,6 +111,7 @@ async def resolve_repo_and_provider(
             and _is_valid_segment(parts[0])
             and _is_valid_segment(parts[1])
             and ProviderType.GITHUB in providers
+            and settings.github_owner
         ):
             owner, slug = parts
             full_name = f"{owner}/{slug}"
@@ -149,7 +153,7 @@ async def resolve_repo_and_provider(
                 False,
             )
 
-    elif "/" in repo_identifier and ProviderType.GITHUB in providers:
+    elif "/" in repo_identifier and ProviderType.GITHUB in providers and settings.github_owner:
         parts = repo_identifier.strip("/").split("/")
         if len(parts) == 2 and _is_valid_segment(parts[0]) and _is_valid_segment(parts[1]):
             owner, slug = parts

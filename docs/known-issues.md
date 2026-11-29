@@ -63,15 +63,15 @@ findings are kept under [Resolved history](#resolved-history).
 | PB-012 | No clickjacking protection (`X-Frame-Options` / `frame-ancestors`) | Security | Fixed (Batch 3) |
 | PB-013 | A provider's poll loop dies if its error handler raises, and shutdown then hangs | Poller | Fixed (Batch 2) |
 | PB-014 | Latest-run tie-break uses the per-workflow `run_number`, which can hide a failure | GitHub provider / Database | Open |
-| PB-015 | A `GITHUB_TOKEN` in the host environment silently enables GitHub on upgrade | Config / Security | Open |
+| PB-015 | A `GITHUB_TOKEN` in the host environment silently enables GitHub on upgrade | Config / Security | Fixed (Batch 4) |
 | PB-016 ✔︎ | Non-ASCII Basic Auth credentials or signature headers return 500 | Security | Fixed (Batch 3) |
-| PB-017 ✔︎ | Empty values for a disabled provider's variables fail startup | Config | Open |
+| PB-017 ✔︎ | Empty values for a disabled provider's variables fail startup | Config | Fixed (Batch 4) |
 
 ### P3
 
 | ID | Finding | Area | Status |
 |----|---------|------|--------|
-| PB-018 | `GITHUB_API_BASE` not validated (`http://` and scheme-less values accepted) | Config / Security | Open |
+| PB-018 | `GITHUB_API_BASE` not validated (`http://` and scheme-less values accepted) | Config / Security | Fixed (Batch 4) |
 | PB-019 | Pagination `Link` check compares only netloc, case-sensitively | GitHub provider | Open |
 | PB-020 | Log redirect handling: renamed repos give an empty log, relative `Location` fails, blob redirects are unrestricted | GitHub provider | Open |
 | PB-021 | Job logs are fully buffered in memory, and the output exceeds `max_bytes` | GitHub provider | Open |
@@ -82,12 +82,12 @@ findings are kept under [Resolved history](#resolved-history).
 | PB-026 | Webhook request body size is unbounded | Webhooks / Security | Fixed (Batch 3) |
 | PB-027 ✔︎ | GitHub webhook accepts `sha1=` inside `X-Hub-Signature-256` | Webhooks / Security | Fixed (Batch 3) |
 | PB-028 | `/docs`, `/redoc` and `/openapi.json` bypass Basic Auth | Security | Fixed (Batch 3) |
-| PB-029 | A stale cached repo from a disabled provider causes a permanent 409 on bare slugs | Routes / Database | Open |
+| PB-029 | A stale cached repo from a disabled provider causes a permanent 409 on bare slugs | Routes / Database | Fixed (Batch 4) |
 | PB-030 | CSRF check returns 403 behind reverse proxies that rewrite `Host` | Security / Deployment | Fixed (Batch 3) |
 | PB-031 | `%2F` in GitHub repo URLs returns 404 behind Apache's default config | Deployment | Open |
 | PB-032 | `upsert_pipelines` does not roll back on failure | Database | Open |
 | PB-033 | Migration check runs outside the write transaction (multi-worker race) | Database | Open |
-| PB-034 | Uncached GitHub routes can read any public repo when `GITHUB_OWNER` is empty | Routes / Scope | Open |
+| PB-034 | Uncached GitHub routes can read any public repo when `GITHUB_OWNER` is empty | Routes / Scope | Fixed (Batch 4) |
 | PB-035 | Empty optional inputs override workflow defaults on dispatch | GitHub provider | Open |
 | PB-036 | Expected API errors during the initial sync are logged as unexpected tracebacks | Poller | Fixed (Batch 2) |
 | PB-043 | YAML 1.1 coercion corrupts Bitbucket variable defaults and allowed values | Bitbucket parser | Won't fix (matches Bitbucket's own YAML 1.1 parsing) |
@@ -112,9 +112,9 @@ findings are kept under [Resolved history](#resolved-history).
 | DOC-03 | The API budget paragraph understates the cost and says webhooks reduce polling | `README.md:125` | Open |
 | DOC-04 | The poller is described as "three-tier" | `README.md:15` | Open |
 | DOC-05 | The Repository Access Token 403 is stated as fact but was never verified | `README.md:84` | Open |
-| DOC-06 | `BITBUCKET_API_BASE` is undocumented | `README.md`, `.env.example` | Open |
-| DOC-07 | "Leave a provider's variables empty to disable it" breaks startup | `.env.example:7`, `README.md:34` | Open |
-| DOC-08 | The upgrade note says no configuration changes are required | `README.md:44` | Open |
+| DOC-06 | `BITBUCKET_API_BASE` is undocumented | `README.md`, `.env.example` | Fixed (Batch 4) |
+| DOC-07 | "Leave a provider's variables empty to disable it" breaks startup | `.env.example:7`, `README.md:34` | Fixed (Batch 4) |
+| DOC-08 | The upgrade note says no configuration changes are required | `README.md:44` | Fixed (Batch 4) |
 | DOC-09 | The plan says "SHA-1-only signatures → 401" | `docs/github-actions-plan.md` (Phase 5) | Fixed (Batch 3) |
 | DOC-10 | The plan says `docker compose build` was not run (now verified) | `docs/github-actions-plan.md` (Phase 5 follow-ups) | Open |
 | DOC-11 | Phase 1/2 spec claims overstate the pagination, redirect and truncation behaviour | `docs/github-actions-plan.md` (Phases 1–2) | Open |
@@ -474,6 +474,19 @@ findings are kept under [Resolved history](#resolved-history).
     empty `GITHUB_OWNER`.
 
   Also fix DOC-08.
+- **Resolution (Batch 4):** GitHub requires `GITHUB_ENABLED=true` (default
+  `false`) as well as `GITHUB_TOKEN`. This also covers a subtler case:
+  pydantic-settings gives the process environment priority over `.env`, so
+  `GITHUB_TOKEN=` in `.env` could not blank out a token exported in the shell.
+  `GITHUB_ENABLED=true` without a token fails validation. A GitHub-only config
+  with a token but no opt-in fails with an error naming `GITHUB_ENABLED=true`.
+  At startup, `create_app` logs an info line when a token is set but GitHub is
+  disabled, and a warning when GitHub is enabled without `GITHUB_OWNER`.
+  Regression tests: `test_github_token_alone_does_not_enable_github`,
+  `test_host_github_token_overriding_blank_env_file_does_not_enable_github`,
+  `test_github_enabled_requires_token`,
+  `test_github_only_token_without_opt_in_names_github_enabled`,
+  `test_startup_logs_explain_github_state`.
 
 ### PB-016 ✔︎ Non-ASCII Basic Auth credentials or signature headers return 500
 
@@ -509,6 +522,14 @@ findings are kept under [Resolved history](#resolved-history).
 - **Fix direction:** Treat empty strings as "use the default" for
   enum/base-URL fields (a `mode="before"` validator), or skip validation for
   disabled providers.
+- **Resolution (Batch 4):** A `mode="before"` validator maps a blank value to
+  the field default for every setting with a non-empty default: the enum, URL
+  and boolean fields, plus the poll intervals, `ALLOWED_HOSTS`,
+  `DASHBOARD_USERNAME`, `READ_ONLY_MODE`, `DATABASE_PATH` (blank would
+  otherwise open a temporary SQLite database), `REPO_FILTER_REGEX` and
+  `LOG_LEVEL`. Secrets are unaffected. Regression tests:
+  `test_empty_disabled_provider_variables_start_cleanly`,
+  `test_blank_github_enabled_is_false`.
 
 ## P3 details
 
@@ -523,6 +544,21 @@ findings are kept under [Resolved history](#resolved-history).
   - `http://` is accepted, which sends the PAT in cleartext.
 - **Fix direction:** Require `https://`, with an explicit opt-in for `http://`
   in dev, and a host.
+- **Resolution (Batch 4):** `GITHUB_API_BASE` and `BITBUCKET_API_BASE` must be
+  absolute `https://` URLs with a host and a valid port, and without
+  credentials, whitespace or control characters, `;params`, query or
+  fragment (a bare trailing `?`, `#` or `;` included, since the clients append
+  endpoint paths to the base). `http://` is allowed only with `ALLOW_INSECURE_API_BASE=true`. Any
+  `@` in the value is rejected as credentials without echoing it (including
+  scheme-less `user:token@host`), and malformed IPv6 hosts produce an error
+  that names the setting. `Settings` also sets `hide_input_in_errors=True`:
+  pydantic otherwise appends the raw input to every config error, which
+  printed the start of `GITHUB_TOKEN` in startup logs (found in the Batch 4
+  Docker smoke test). Regression tests:
+  `test_api_base_rejects_invalid_urls`,
+  `test_api_base_rejects_http_unless_insecure_opt_in`,
+  `test_api_base_rejects_credentials_without_echoing_them`,
+  `test_validation_errors_do_not_include_secret_input`.
 
 ### PB-019. Pagination `Link` check compares only netloc, case-sensitively
 
@@ -681,6 +717,19 @@ findings are kept under [Resolved history](#resolved-history).
   rerun routes.
 - **Fix direction:** Only consider in-scope repos from enabled providers when
   resolving bare slugs, and/or prune disabled providers' repos on startup.
+- **Resolution (Batch 4):** `Database.get_repository(..., settings=...)` (used
+  by `resolve_repo_and_provider`) ignores rows from disabled providers when
+  matching a bare `full_name`/slug, and prefers in-scope rows across both
+  columns (with or without a `provider` filter). If no in-scope row matches
+  either column, the first out-of-scope enabled-provider match is returned, so
+  the route answers 403. Bitbucket keys contain only the slug, so dropping the
+  row would let the bare slug reach an uncached repository with the stale
+  row's key. An exact `repo_key` still matches the stale row (503/403).
+  Regression tests:
+  `test_bare_identifier_with_settings_ignores_disabled_and_out_of_scope_rows`,
+  `test_out_of_scope_full_name_does_not_shadow_in_scope_slug`,
+  `test_get_repository_applies_settings_with_provider_filter`,
+  `test_stale_disabled_provider_repo_does_not_cause_409_on_bare_slug`.
 
 ### PB-030. CSRF check returns 403 behind reverse proxies that rewrite `Host`
 
@@ -749,6 +798,11 @@ findings are kept under [Resolved history](#resolved-history).
   check is `REPO_FILTER_REGEX`.
 - **Fix direction:** When `GITHUB_OWNER` is empty, only allow repos already
   discovered, i.e. cached.
+- **Resolution (Batch 4):** `resolve_repo_and_provider` only builds an uncached
+  GitHub `Repository` when `GITHUB_OWNER` is set. Otherwise an uncached
+  `github:owner/repo` or `owner/repo` returns 404 without any upstream call.
+  Regression test:
+  `test_uncached_github_repo_returns_404_when_github_owner_is_empty`.
 
 ### PB-035. Empty optional inputs override workflow defaults on dispatch
 
@@ -842,10 +896,16 @@ findings are kept under [Resolved history](#resolved-history).
 - **DOC-06:** `BITBUCKET_API_BASE` (`app/config.py:43`) is missing from the
   README configuration table and `.env.example`. It was also missing on
   `main`.
+  *Fixed (Batch 4): documented in both, with `GITHUB_ENABLED` and
+  `ALLOW_INSECURE_API_BASE`.*
 - **DOC-07** (`.env.example:7`, `README.md:34`): The advice is only true when
   a variable is unset or commented out, not set to an empty value (PB-017).
+  *Fixed (Batch 4): blank values now fall back to defaults (PB-017), and both
+  files say so. They also say that environment variables override `.env`.*
 - **DOC-08** (`README.md:44`): Warn that an existing `GITHUB_TOKEN` in the
   environment enables GitHub (PB-015).
+  *Fixed (Batch 4): the upgrade note covers the `GITHUB_ENABLED` opt-in,
+  `https://` API bases and the uncached-repository 404.*
 - **DOC-09** (`docs/github-actions-plan.md`, Phase 5 webhooks bullet): The plan
   says "SHA-1-only signatures → 401". A `sha1=` value is accepted in
   `X-Hub-Signature-256` (PB-027).

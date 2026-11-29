@@ -2,10 +2,21 @@
 
 from __future__ import annotations
 
+import pytest
 import pytest_asyncio
 
 from app.config import Settings
 from app.database import Database
+
+
+@pytest.fixture(autouse=True)
+def _isolate_settings_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep host variables (e.g. a GITHUB_TOKEN exported by the gh CLI) out of every test.
+
+    ``Settings(_env_file=None)`` skips ``.env`` but still reads the process environment.
+    """
+    for name in Settings.model_fields:
+        monkeypatch.delenv(name.upper(), raising=False)
 
 
 @pytest_asyncio.fixture

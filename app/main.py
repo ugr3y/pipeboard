@@ -37,6 +37,21 @@ def _configure_logging(level: str) -> None:
     )
 
 
+def _log_github_configuration(settings: Settings) -> None:
+    """Explain GitHub's state at startup (here, not in a validator that runs per Settings())."""
+    if settings.github_token and not settings.github_enabled:
+        logger.info(
+            "GITHUB_TOKEN is set but GitHub Actions is disabled; set GITHUB_ENABLED=true to "
+            "enable it."
+        )
+    if settings.github_enabled and not settings.github_owner:
+        logger.warning(
+            "GitHub Actions is enabled without GITHUB_OWNER: PipeBoard will show every "
+            "repository the token can access. Set GITHUB_OWNER or scope the token to "
+            "specific repositories."
+        )
+
+
 def create_app(
     settings: Settings | None = None,
     *,
@@ -48,6 +63,7 @@ def create_app(
     """Create and configure the FastAPI application instance."""
     resolved_settings = settings or Settings()  # type: ignore[call-arg]
     _configure_logging(resolved_settings.log_level)
+    _log_github_configuration(resolved_settings)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:

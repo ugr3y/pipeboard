@@ -6,6 +6,7 @@ import pytest
 
 from app.database import AmbiguousRepositoryError, Database
 from app.models import PipelineRun, PipelineStatus, ProviderType, Repository
+from tests.conftest import make_settings
 
 
 @pytest.mark.asyncio
@@ -429,3 +430,138 @@ async def test_ambiguous_bare_slug_rejected_while_unambiguous_and_scoped_keys_wo
     # Unambiguous legacy Bitbucket bare slug still resolves cleanly
     solo = await db.get_repository("solo-bb")
     assert solo is not None and solo.repo_key == "bitbucket:solo-bb"
+
+
+@pytest.mark.asyncio
+async def test_bare_identifier_with_settings_ignores_disabled_and_out_of_scope_rows(db: Database):
+    """PB-029: leftovers from disabled/out-of-scope providers must not cause a permanent 409."""
+    await db.upsert_repositories(
+        [
+            Repository(
+                provider=ProviderType.BITBUCKET,
+                owner="acme-workspace",
+                slug="api-service",
+                name="BB API",
+                full_name="acme-workspace/api-service",
+            ),
+            Repository(
+                provider=ProviderType.GITHUB,
+                owner="octo-org",
+                slug="api-service",
+                name="GH API (stale)",
+                full_name="octo-org/api-service",
+            ),
+            Repository(
+                provider=ProviderType.GITHUB,
+                owner="octo-org",
+                slug="gh-only",
+                name="GH only (stale)",
+                full_name="octo-org/gh-only",
+            ),
+            Repository(
+                provider=ProviderType.BITBUCKET,
+                owner="old-workspace",
+                slug="old-only",
+                name="Old workspace",
+                full_name="old-workspace/old-only",
+            ),
+        ]
+    )
+    bitbucket_only = make_settings()
+
+    # Without settings the collision is still ambiguous (unchanged behaviour).
+    with pytest.raises(AmbiguousRepositoryError):
+        await db.get_repository("api-service")
+
+    repo = await db.get_repository("api-service", settings=bitbucket_only)
+    assert repo is not None and repo.repo_key == "bitbucket:api-service"
+
+    # Rows from a disabled provider never match a bare identifier...
+    assert await db.get_repository("gh-only", settings=bitbucket_only) is None
+    assert await db.get_repository("octo-org/gh-only", settings=bitbucket_only) is None
+    # ...but an explicit repo_key still does (the route then answers 503).
+    explicit = await db.get_repository("github:octo-org/gh-only", settings=bitbucket_only)
+    assert explicit is not None and explicit.provider == ProviderType.GITHUB
+
+    # An out-of-scope row of an enabled provider is still returned when nothing in scope
+    # matches, so the route answers 403 instead of serving a repo with the stale row's key.
+    stale = await db.get_repository("old-only", settings=bitbucket_only)
+    assert stale is not None and stale.owner == "old-workspace"
+
+    # Hybrid: an out-of-scope GitHub owner is ignored in favour of the in-scope Bitbucket repo.
+    hybrid_other_owner = make_settings(
+        github_enabled=True, github_token="ghp", github_owner="another-org"
+    )
+    repo = await db.get_repository("api-service", settings=hybrid_other_owner)
+    assert repo is not None and repo.provider == ProviderType.BITBUCKET
+
+    # Hybrid with both in scope: still ambiguous.
+    hybrid = make_settings(github_enabled=True, github_token="ghp", github_owner="octo-org")
+    with pytest.raises(AmbiguousRepositoryError) as excinfo:
+        await db.get_repository("api-service", settings=hybrid)
+    assert excinfo.value.candidates == ["bitbucket:api-service", "github:octo-org/api-service"]
+
+
+@pytest.mark.asyncio
+async def test_out_of_scope_full_name_does_not_shadow_in_scope_slug(db: Database):
+    """An out-of-scope full_name match is only a fallback once the slug pass finds nothing."""
+    await db.upsert_repositories(
+        [
+            # Legacy GitHub row whose full_name has no owner part, outside GITHUB_OWNER.
+            Repository(
+                provider=ProviderType.GITHUB,
+                repo_key="github:other-org/foo",
+                owner="other-org",
+                slug="foo-legacy",
+                name="Legacy",
+                full_name="foo",
+            ),
+            Repository(
+                provider=ProviderType.BITBUCKET,
+                owner="acme-workspace",
+                slug="foo",
+                name="BB foo",
+                full_name="acme-workspace/foo",
+            ),
+        ]
+    )
+    hybrid = make_settings(github_enabled=True, github_token="ghp", github_owner="octo-org")
+    repo = await db.get_repository("foo", settings=hybrid)
+    assert repo is not None and repo.repo_key == "bitbucket:foo"
+
+
+@pytest.mark.asyncio
+async def test_get_repository_applies_settings_with_provider_filter(db: Database):
+    await db.upsert_repositories(
+        [
+            Repository(
+                provider=ProviderType.GITHUB,
+                owner="octo-org",
+                slug="api-service",
+                name="GH API",
+                full_name="octo-org/api-service",
+            ),
+            Repository(
+                provider=ProviderType.GITHUB,
+                owner="other-org",
+                slug="api-service",
+                name="Other GH API",
+                full_name="other-org/api-service",
+            ),
+        ]
+    )
+    bitbucket_only = make_settings()
+    assert (
+        await db.get_repository(
+            "api-service", provider=ProviderType.GITHUB, settings=bitbucket_only
+        )
+        is None
+    )
+
+    scoped = make_settings(github_enabled=True, github_token="ghp", github_owner="octo-org")
+    repo = await db.get_repository("api-service", provider=ProviderType.GITHUB, settings=scoped)
+    assert repo is not None and repo.repo_key == "github:octo-org/api-service"
+
+    # Without settings the provider-filtered lookup is still ambiguous.
+    with pytest.raises(AmbiguousRepositoryError):
+        await db.get_repository("api-service", provider=ProviderType.GITHUB)

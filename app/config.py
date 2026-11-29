@@ -9,7 +9,7 @@ from functools import cached_property
 from typing import Literal
 from urllib.parse import urlparse
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.models import ProviderType
@@ -57,6 +57,63 @@ def _host_for_allowlist(hostname: str) -> str:
     return f"[{hostname}]" if ":" in hostname else hostname
 
 
+# Settings with a non-empty default, where an empty value (``VAR=``) means "use the default"
+# instead of failing validation (or, for DATABASE_PATH, silently using a temporary database).
+# Secrets are not listed: their default is already empty.
+_BLANK_MEANS_DEFAULT: tuple[str, ...] = (
+    "bitbucket_auth_type",
+    "bitbucket_api_base",
+    "github_enabled",
+    "github_owner_type",
+    "github_api_base",
+    "allow_insecure_api_base",
+    "poll_interval_active",
+    "poll_interval_idle",
+    "allowed_hosts",
+    "dashboard_username",
+    "read_only_mode",
+    "database_path",
+    "repo_filter_regex",
+    "log_level",
+)
+
+
+def _validate_api_base(name: str, value: str, *, allow_insecure: bool) -> None:
+    """Require an https:// (or opted-in http://) URL with a host and no credentials."""
+    # Checked on the raw value, before anything echoes it: a scheme-less ``user:token@host``
+    # parses with an empty netloc, so checking only the netloc would miss it.
+    if "@" in value:
+        raise ValueError(f"Invalid {name}: credentials in the URL are not allowed.")
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise ValueError(f"Invalid {name} {value!r}: contains whitespace or control characters.")
+    invalid = ValueError(
+        f"Invalid {name} {value!r}: expected an absolute https:// URL with a host, "
+        "e.g. https://github.example.com/api/v3."
+    )
+    try:
+        # urlparse, .hostname and .port all raise ValueError on malformed hosts and ports
+        # (e.g. an unclosed IPv6 bracket); re-raise with the setting's name.
+        parsed = urlparse(value)
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        raise invalid from None
+    scheme = parsed.scheme.lower()
+    if scheme == "http" and not allow_insecure:
+        raise ValueError(
+            f"{name} {value!r} uses http://, which sends the API token in clear text; "
+            "use https:// (or set ALLOW_INSECURE_API_BASE=true for local development)."
+        )
+    if scheme not in {"https", "http"} or not hostname or port == 0:
+        raise invalid
+    # Checked by character, not parsed component: a bare trailing "?", "#" or ";" parses as
+    # empty, yet the clients append endpoint paths to the base, which would land after it.
+    if any(ch in value for ch in "?#;"):
+        raise ValueError(
+            f"Invalid {name} {value!r}: ;params, query strings and fragments are not allowed."
+        )
+
+
 class Settings(BaseSettings):
     """Typed application settings for PipeBoard."""
 
@@ -65,6 +122,8 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",
         case_sensitive=False,
+        # Validation errors would otherwise repeat the raw input, including token prefixes.
+        hide_input_in_errors=True,
     )
 
     bitbucket_workspace: str = Field(
@@ -89,6 +148,13 @@ class Settings(BaseSettings):
         description="Bitbucket Cloud REST API v2.0 base URL.",
     )
 
+    github_enabled: bool = Field(
+        default=False,
+        description=(
+            "Enable GitHub Actions. Required alongside GITHUB_TOKEN so a token already exported "
+            "in the host environment (gh CLI, Codespaces, CI runners) never enables GitHub."
+        ),
+    )
     github_token: str = Field(
         default="",
         description="GitHub Fine-Grained or Classic Personal Access Token.",
@@ -108,6 +174,10 @@ class Settings(BaseSettings):
     github_webhook_secret: str = Field(
         default="",
         description="Optional HMAC secret for GitHub webhooks (falls back to WEBHOOK_SECRET).",
+    )
+    allow_insecure_api_base: bool = Field(
+        default=False,
+        description="Allow http:// API base URLs (local development only; sends tokens in clear).",
     )
 
     poll_interval_active: int = Field(
@@ -153,6 +223,14 @@ class Settings(BaseSettings):
     @classmethod
     def _strip_whitespace(cls, value: str) -> str:
         return value.strip()
+
+    @field_validator(*_BLANK_MEANS_DEFAULT, mode="before")
+    @classmethod
+    def _blank_means_default(cls, value: object, info: ValidationInfo) -> object:
+        # ``VAR=`` in .env (or the environment) means "not set", not an invalid empty value.
+        if isinstance(value, str) and not value.strip():
+            return cls.model_fields[info.field_name].default
+        return value
 
     @field_validator("bitbucket_auth_type", "github_owner_type", mode="before")
     @classmethod
@@ -213,10 +291,16 @@ class Settings(BaseSettings):
     @field_validator("bitbucket_api_base", "github_api_base")
     @classmethod
     def _strip_trailing_slash(cls, value: str) -> str:
-        cleaned = value.strip().rstrip("/")
-        if not cleaned:
-            raise ValueError("API base URL must not be empty")
-        return cleaned
+        return value.strip().rstrip("/")
+
+    @model_validator(mode="after")
+    def _validate_api_bases(self) -> Settings:
+        allow_insecure = self.allow_insecure_api_base
+        _validate_api_base(
+            "BITBUCKET_API_BASE", self.bitbucket_api_base, allow_insecure=allow_insecure
+        )
+        _validate_api_base("GITHUB_API_BASE", self.github_api_base, allow_insecure=allow_insecure)
+        return self
 
     @model_validator(mode="after")
     def _validate_providers(self) -> Settings:
@@ -225,10 +309,19 @@ class Settings(BaseSettings):
                 "Both BITBUCKET_WORKSPACE and BITBUCKET_TOKEN must be set "
                 "to enable Bitbucket Cloud."
             )
+        if self.github_enabled and not self.github_token:
+            raise ValueError("GITHUB_ENABLED=true requires GITHUB_TOKEN to be set.")
         if not self.bitbucket_enabled and not self.github_enabled:
+            if self.github_token:
+                raise ValueError(
+                    "GITHUB_TOKEN is set but GitHub Actions is not enabled: set "
+                    "GITHUB_ENABLED=true to use GitHub (or configure "
+                    "BITBUCKET_WORKSPACE + BITBUCKET_TOKEN)."
+                )
             raise ValueError(
                 "At least one CI provider must be configured: set "
-                "BITBUCKET_WORKSPACE + BITBUCKET_TOKEN and/or GITHUB_TOKEN."
+                "BITBUCKET_WORKSPACE + BITBUCKET_TOKEN and/or "
+                "GITHUB_ENABLED=true + GITHUB_TOKEN."
             )
         return self
 
@@ -241,11 +334,6 @@ class Settings(BaseSettings):
     def bitbucket_enabled(self) -> bool:
         """Whether Bitbucket Cloud Pipelines integration is configured."""
         return bool(self.bitbucket_workspace and self.bitbucket_token)
-
-    @property
-    def github_enabled(self) -> bool:
-        """Whether GitHub Actions integration is configured."""
-        return bool(self.github_token)
 
     @property
     def enabled_providers(self) -> list[ProviderType]:
