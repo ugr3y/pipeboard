@@ -546,9 +546,11 @@ findings are kept under [Resolved history](#resolved-history).
   in dev, and a host.
 - **Resolution (Batch 4):** `GITHUB_API_BASE` and `BITBUCKET_API_BASE` must be
   absolute `https://` URLs with a host and a valid port, and without
-  credentials, query or fragment. `http://` is allowed only with
-  `ALLOW_INSECURE_API_BASE=true`. A URL with credentials is rejected without
-  echoing it in the error. `Settings` also sets `hide_input_in_errors=True`:
+  credentials, whitespace or control characters, `;params`, query or
+  fragment. `http://` is allowed only with `ALLOW_INSECURE_API_BASE=true`. Any
+  `@` in the value is rejected as credentials without echoing it (including
+  scheme-less `user:token@host`), and malformed IPv6 hosts produce an error
+  that names the setting. `Settings` also sets `hide_input_in_errors=True`:
   pydantic otherwise appends the raw input to every config error, which
   printed the start of `GITHUB_TOKEN` in startup logs (found in the Batch 4
   Docker smoke test). Regression tests:
@@ -716,13 +718,16 @@ findings are kept under [Resolved history](#resolved-history).
   resolving bare slugs, and/or prune disabled providers' repos on startup.
 - **Resolution (Batch 4):** `Database.get_repository(..., settings=...)` (used
   by `resolve_repo_and_provider`) ignores rows from disabled providers when
-  matching a bare `full_name`/slug, and prefers in-scope rows. If every
-  enabled-provider match is out of scope, the first one is still returned, so
+  matching a bare `full_name`/slug, and prefers in-scope rows across both
+  columns (with or without a `provider` filter). If no in-scope row matches
+  either column, the first out-of-scope enabled-provider match is returned, so
   the route answers 403. Bitbucket keys contain only the slug, so dropping the
   row would let the bare slug reach an uncached repository with the stale
   row's key. An exact `repo_key` still matches the stale row (503/403).
   Regression tests:
   `test_bare_identifier_with_settings_ignores_disabled_and_out_of_scope_rows`,
+  `test_out_of_scope_full_name_does_not_shadow_in_scope_slug`,
+  `test_get_repository_applies_settings_with_provider_filter`,
   `test_stale_disabled_provider_repo_does_not_cause_409_on_bare_slug`.
 
 ### PB-030. CSRF check returns 403 behind reverse proxies that rewrite `Host`

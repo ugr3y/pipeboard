@@ -80,27 +80,36 @@ _BLANK_MEANS_DEFAULT: tuple[str, ...] = (
 
 def _validate_api_base(name: str, value: str, *, allow_insecure: bool) -> None:
     """Require an https:// (or opted-in http://) URL with a host and no credentials."""
-    parsed = urlparse(value)
-    # Checked first so later error messages, which echo the value, never include credentials.
-    if "@" in parsed.netloc:
+    # Checked on the raw value, before anything echoes it: a scheme-less ``user:token@host``
+    # parses with an empty netloc, so checking only the netloc would miss it.
+    if "@" in value:
         raise ValueError(f"Invalid {name}: credentials in the URL are not allowed.")
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise ValueError(f"Invalid {name} {value!r}: contains whitespace or control characters.")
+    invalid = ValueError(
+        f"Invalid {name} {value!r}: expected an absolute https:// URL with a host, "
+        "e.g. https://github.example.com/api/v3."
+    )
+    try:
+        # urlparse, .hostname and .port all raise ValueError on malformed hosts and ports
+        # (e.g. an unclosed IPv6 bracket); re-raise with the setting's name.
+        parsed = urlparse(value)
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        raise invalid from None
     scheme = parsed.scheme.lower()
     if scheme == "http" and not allow_insecure:
         raise ValueError(
             f"{name} {value!r} uses http://, which sends the API token in clear text; "
             "use https:// (or set ALLOW_INSECURE_API_BASE=true for local development)."
         )
-    try:
-        valid_port = parsed.port is None or parsed.port > 0
-    except ValueError:
-        valid_port = False
-    if scheme not in {"https", "http"} or not parsed.hostname or not valid_port:
+    if scheme not in {"https", "http"} or not hostname or port == 0:
+        raise invalid
+    if parsed.params or parsed.query or parsed.fragment:
         raise ValueError(
-            f"Invalid {name} {value!r}: expected an absolute https:// URL with a host, "
-            "e.g. https://github.example.com/api/v3."
+            f"Invalid {name} {value!r}: ;params, query strings and fragments are not allowed."
         )
-    if parsed.query or parsed.fragment:
-        raise ValueError(f"Invalid {name} {value!r}: query strings and fragments are not allowed.")
 
 
 class Settings(BaseSettings):

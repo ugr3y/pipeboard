@@ -500,3 +500,68 @@ async def test_bare_identifier_with_settings_ignores_disabled_and_out_of_scope_r
     with pytest.raises(AmbiguousRepositoryError) as excinfo:
         await db.get_repository("api-service", settings=hybrid)
     assert excinfo.value.candidates == ["bitbucket:api-service", "github:octo-org/api-service"]
+
+
+@pytest.mark.asyncio
+async def test_out_of_scope_full_name_does_not_shadow_in_scope_slug(db: Database):
+    """An out-of-scope full_name match is only a fallback once the slug pass finds nothing."""
+    await db.upsert_repositories(
+        [
+            # Legacy GitHub row whose full_name has no owner part, outside GITHUB_OWNER.
+            Repository(
+                provider=ProviderType.GITHUB,
+                repo_key="github:other-org/foo",
+                owner="other-org",
+                slug="foo-legacy",
+                name="Legacy",
+                full_name="foo",
+            ),
+            Repository(
+                provider=ProviderType.BITBUCKET,
+                owner="acme-workspace",
+                slug="foo",
+                name="BB foo",
+                full_name="acme-workspace/foo",
+            ),
+        ]
+    )
+    hybrid = make_settings(github_enabled=True, github_token="ghp", github_owner="octo-org")
+    repo = await db.get_repository("foo", settings=hybrid)
+    assert repo is not None and repo.repo_key == "bitbucket:foo"
+
+
+@pytest.mark.asyncio
+async def test_get_repository_applies_settings_with_provider_filter(db: Database):
+    await db.upsert_repositories(
+        [
+            Repository(
+                provider=ProviderType.GITHUB,
+                owner="octo-org",
+                slug="api-service",
+                name="GH API",
+                full_name="octo-org/api-service",
+            ),
+            Repository(
+                provider=ProviderType.GITHUB,
+                owner="other-org",
+                slug="api-service",
+                name="Other GH API",
+                full_name="other-org/api-service",
+            ),
+        ]
+    )
+    bitbucket_only = make_settings()
+    assert (
+        await db.get_repository(
+            "api-service", provider=ProviderType.GITHUB, settings=bitbucket_only
+        )
+        is None
+    )
+
+    scoped = make_settings(github_enabled=True, github_token="ghp", github_owner="octo-org")
+    repo = await db.get_repository("api-service", provider=ProviderType.GITHUB, settings=scoped)
+    assert repo is not None and repo.repo_key == "github:octo-org/api-service"
+
+    # Without settings the provider-filtered lookup is still ambiguous.
+    with pytest.raises(AmbiguousRepositoryError):
+        await db.get_repository("api-service", provider=ProviderType.GITHUB)

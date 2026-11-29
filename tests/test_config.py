@@ -188,12 +188,6 @@ def test_public_origin_rejects_non_origin_values(value: str):
 # ---------------------------------------------------------------------------
 
 
-def _clear_settings_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Remove every Settings variable from the process environment (e.g. a host GITHUB_TOKEN)."""
-    for name in Settings.model_fields:
-        monkeypatch.delenv(name.upper(), raising=False)
-
-
 def test_github_token_alone_does_not_enable_github():
     settings = make_settings(github_token="ghp_from_host")
     assert settings.github_enabled is False
@@ -204,7 +198,6 @@ def test_host_github_token_overriding_blank_env_file_does_not_enable_github(
     monkeypatch: pytest.MonkeyPatch, tmp_path
 ):
     """Process env beats .env, so `GITHUB_TOKEN=` in .env cannot blank out a shell token."""
-    _clear_settings_env(monkeypatch)
     env_file = tmp_path / ".env"
     env_file.write_text(
         "BITBUCKET_WORKSPACE=acme\nBITBUCKET_TOKEN=tok\nGITHUB_TOKEN=\nDATABASE_PATH=:memory:\n"
@@ -217,8 +210,7 @@ def test_host_github_token_overriding_blank_env_file_does_not_enable_github(
     assert settings.enabled_providers == [ProviderType.BITBUCKET]
 
 
-def test_blank_github_enabled_is_false(monkeypatch: pytest.MonkeyPatch, tmp_path):
-    _clear_settings_env(monkeypatch)
+def test_blank_github_enabled_is_false(tmp_path):
     env_file = tmp_path / ".env"
     env_file.write_text(
         "BITBUCKET_WORKSPACE=acme\nBITBUCKET_TOKEN=tok\nGITHUB_ENABLED=\nGITHUB_TOKEN=ghp\n"
@@ -240,8 +232,7 @@ def test_github_only_token_without_opt_in_names_github_enabled():
     assert "At least one CI provider" not in str(excinfo.value)
 
 
-def test_empty_disabled_provider_variables_start_cleanly(monkeypatch: pytest.MonkeyPatch, tmp_path):
-    _clear_settings_env(monkeypatch)
+def test_empty_disabled_provider_variables_start_cleanly(tmp_path):
     bitbucket_only = tmp_path / "bitbucket.env"
     bitbucket_only.write_text(
         "BITBUCKET_WORKSPACE=acme\nBITBUCKET_TOKEN=tok\nBITBUCKET_API_BASE=\n"
@@ -286,6 +277,13 @@ def test_empty_disabled_provider_variables_start_cleanly(monkeypatch: pytest.Mon
         "https://github.example.com:abc/api/v3",
         "https://github.example.com/api/v3?per_page=100",
         "https://github.example.com/api/v3#frag",
+        "https://github.example.com/api/v3;params",
+        "https://github.example.com:0/api/v3",
+        "https://[::1",
+        "https://[invalid]/api",
+        "https://api.github.com\n/v3",
+        "https://api github.com/v3",
+        "https://api.github.com/v3\x00",
     ],
 )
 def test_api_base_rejects_invalid_urls(value: str):
@@ -295,9 +293,18 @@ def test_api_base_rejects_invalid_urls(value: str):
         make_settings(bitbucket_api_base=value)
 
 
-def test_api_base_rejects_credentials_without_echoing_them():
+@pytest.mark.parametrize(
+    "value",
+    [
+        "https://user:s3cr3t-token@github.example.com/api/v3",
+        # Scheme-less: parses with scheme "user" and an empty netloc.
+        "user:s3cr3t-token@github.example.com/api/v3",
+        "ftp://user:s3cr3t-token@github.example.com",
+    ],
+)
+def test_api_base_rejects_credentials_without_echoing_them(value: str):
     with pytest.raises(ValidationError, match="credentials in the URL") as excinfo:
-        make_settings(github_api_base="https://user:s3cr3t-token@github.example.com/api/v3")
+        make_settings(github_api_base=value)
     assert "s3cr3t-token" not in str(excinfo.value)
 
 
@@ -322,6 +329,8 @@ def test_api_base_rejects_http_unless_insecure_opt_in():
 def test_api_base_accepts_https_enterprise_url_with_port():
     settings = make_settings(github_api_base=" https://GHES.example.com:8443/api/v3/ ")
     assert settings.github_api_base == "https://GHES.example.com:8443/api/v3"
+    ipv6 = make_settings(github_api_base="https://[::1]:8443/api/v3")
+    assert ipv6.github_api_base == "https://[::1]:8443/api/v3"
 
 
 def test_startup_logs_explain_github_state(caplog: pytest.LogCaptureFixture):

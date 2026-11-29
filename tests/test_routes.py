@@ -1738,3 +1738,30 @@ async def test_uncached_github_repo_returns_404_when_github_owner_is_empty():
                 cached = await client.get(f"/api/repos/{identifier}/pipelines/gh%3A1/steps")
                 assert cached.status_code == 200, identifier
             assert upstream_calls == ["/repos/me/mine/actions/runs/1/jobs"] * 2
+
+    # Hybrid mode: an uncached owner/repo must not fall through to the Bitbucket branch.
+    bb_calls: list[str] = []
+
+    def bb_handler(request: httpx.Request) -> httpx.Response:
+        bb_calls.append(request.url.path)
+        return httpx.Response(200, json={"values": []})
+
+    upstream_calls.clear()
+    hybrid_app = create_app(
+        settings=make_settings(github_enabled=True, github_token="ghp_no_owner"),
+        start_poller=False,
+        bitbucket_transport=httpx.MockTransport(bb_handler),
+        github_transport=httpx.MockTransport(gh_handler),
+    )
+    async with hybrid_app.router.lifespan_context(hybrid_app):
+        transport = httpx.ASGITransport(app=hybrid_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            for identifier in ("github%3Athird-party%2Fpublic-repo", "third-party/public-repo"):
+                steps = await client.get(f"/api/repos/{identifier}/pipelines/gh%3A1/steps")
+                assert steps.status_code == 404, identifier
+                trigger = await client.post(
+                    f"/api/repos/{identifier}/trigger", json={"branch": "main"}
+                )
+                assert trigger.status_code == 404, identifier
+    assert upstream_calls == []
+    assert bb_calls == []

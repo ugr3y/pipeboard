@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Iterable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -113,29 +112,6 @@ def _parse_provider(value: str | None) -> ProviderType:
         return ProviderType((value or ProviderType.BITBUCKET.value).lower())
     except ValueError:
         return ProviderType.BITBUCKET
-
-
-def _bare_identifier_candidates(
-    repos: Iterable[Repository], settings: Settings
-) -> list[Repository]:
-    """Narrow the cached matches for a bare full_name / slug to the ones that count.
-
-    Rows from disabled providers are ignored, and so are out-of-scope rows when an in-scope
-    match exists: pruning only covers enabled, in-scope repositories, so these leftovers would
-    otherwise cause a permanent 409. When every enabled match is out of scope, the first is
-    kept so the route still answers 403. Bitbucket keys contain only the slug, so dropping it
-    would let the bare slug reach an uncached repository with the stale row's key.
-    """
-    enabled = set(settings.enabled_providers)
-    candidates = [repo for repo in repos if repo.provider in enabled]
-    in_scope = [
-        repo
-        for repo in candidates
-        if settings.is_repo_in_scope(
-            repo.provider, repo.slug, owner=repo.owner, full_name=repo.full_name
-        )
-    ]
-    return in_scope or candidates[:1]
 
 
 class AmbiguousRepositoryError(ValueError):
@@ -536,61 +512,47 @@ class Database:
     ) -> Repository | None:
         """Fetch a single repository by repo_key, or unambiguous full_name / legacy slug.
 
-        With ``settings``, a bare full_name / slug ignores rows from disabled providers and
-        prefers in-scope rows (see ``_bare_identifier_candidates``). An exact repo_key always
-        matches.
+        An exact repo_key always matches. With ``settings``, a bare full_name / slug ignores
+        rows from disabled providers, and out-of-scope rows only count when no in-scope row
+        matches either column. Pruning only covers enabled, in-scope repositories, so these
+        leftovers would otherwise cause a permanent 409. An out-of-scope row is still returned
+        as a last resort so the route answers 403: Bitbucket keys contain only the slug, so
+        ignoring it would let the bare slug reach an uncached repository with its key.
         """
-        if provider is not None:
-            async with self.conn.execute(
-                "SELECT * FROM repositories WHERE provider = ? AND repo_key = ?",
-                (provider.value, identifier),
-            ) as cursor:
-                row = await cursor.fetchone()
-            if row:
-                return self._row_to_repo(row)
-
-            for column in ("full_name", "slug"):
-                async with self.conn.execute(
-                    f"""
-                    SELECT * FROM repositories
-                    WHERE provider = ? AND {column} = ?
-                    ORDER BY repo_key ASC
-                    LIMIT 2
-                    """,
-                    (provider.value, identifier),
-                ) as cursor:
-                    rows = await cursor.fetchall()
-                if len(rows) == 1:
-                    return self._row_to_repo(rows[0])
-                if len(rows) > 1:
-                    raise AmbiguousRepositoryError(
-                        identifier,
-                        [str(r["repo_key"]) for r in rows],
-                    )
-            return None
+        provider_sql = " AND provider = ?" if provider is not None else ""
+        provider_params: tuple[str, ...] = (provider.value,) if provider is not None else ()
 
         async with self.conn.execute(
-            "SELECT * FROM repositories WHERE repo_key = ?",
-            (identifier,),
+            f"SELECT * FROM repositories WHERE repo_key = ?{provider_sql}",
+            (identifier, *provider_params),
         ) as cursor:
             row = await cursor.fetchone()
         if row:
             return self._row_to_repo(row)
 
+        enabled = set(settings.enabled_providers) if settings is not None else set()
+        out_of_scope_fallback: Repository | None = None
         for column in ("full_name", "slug"):
-            if settings is None:
-                async with self.conn.execute(
-                    f"SELECT * FROM repositories WHERE {column} = ? ORDER BY repo_key ASC LIMIT 2",
-                    (identifier,),
-                ) as cursor:
-                    candidates = [self._row_to_repo(r) for r in await cursor.fetchall()]
-            else:
-                async with self.conn.execute(
-                    f"SELECT * FROM repositories WHERE {column} = ? ORDER BY repo_key ASC",
-                    (identifier,),
-                ) as cursor:
-                    rows = await cursor.fetchall()
-                candidates = _bare_identifier_candidates(map(self._row_to_repo, rows), settings)
+            # Without settings, two rows are enough to detect ambiguity.
+            limit_sql = " LIMIT 2" if settings is None else ""
+            async with self.conn.execute(
+                f"SELECT * FROM repositories WHERE {column} = ?{provider_sql}"
+                f" ORDER BY repo_key ASC{limit_sql}",
+                (identifier, *provider_params),
+            ) as cursor:
+                candidates = [self._row_to_repo(r) for r in await cursor.fetchall()]
+            if settings is not None:
+                candidates = [repo for repo in candidates if repo.provider in enabled]
+                in_scope = [
+                    repo
+                    for repo in candidates
+                    if settings.is_repo_in_scope(
+                        repo.provider, repo.slug, owner=repo.owner, full_name=repo.full_name
+                    )
+                ]
+                if out_of_scope_fallback is None and candidates and not in_scope:
+                    out_of_scope_fallback = candidates[0]
+                candidates = in_scope
             if len(candidates) == 1:
                 return candidates[0]
             if len(candidates) > 1:
@@ -598,7 +560,7 @@ class Database:
                     identifier,
                     [c.repo_key for c in candidates],
                 )
-        return None
+        return out_of_scope_fallback
 
     async def list_repositories(
         self,
