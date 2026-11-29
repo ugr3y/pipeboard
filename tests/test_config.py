@@ -278,6 +278,10 @@ def test_empty_disabled_provider_variables_start_cleanly(tmp_path):
         "https://github.example.com/api/v3?per_page=100",
         "https://github.example.com/api/v3#frag",
         "https://github.example.com/api/v3;params",
+        # Bare delimiters parse as empty components but would swallow appended endpoint paths.
+        "https://api.github.com?",
+        "https://api.github.com/#",
+        "https://github.example.com/api/v3;",
         "https://github.example.com:0/api/v3",
         "https://[::1",
         "https://[invalid]/api",

@@ -106,7 +106,9 @@ def _validate_api_base(name: str, value: str, *, allow_insecure: bool) -> None:
         )
     if scheme not in {"https", "http"} or not hostname or port == 0:
         raise invalid
-    if parsed.params or parsed.query or parsed.fragment:
+    # Checked by character, not parsed component: a bare trailing "?", "#" or ";" parses as
+    # empty, yet the clients append endpoint paths to the base, which would land after it.
+    if any(ch in value for ch in "?#;"):
         raise ValueError(
             f"Invalid {name} {value!r}: ;params, query strings and fragments are not allowed."
         )

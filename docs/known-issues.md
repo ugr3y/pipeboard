@@ -547,7 +547,8 @@ findings are kept under [Resolved history](#resolved-history).
 - **Resolution (Batch 4):** `GITHUB_API_BASE` and `BITBUCKET_API_BASE` must be
   absolute `https://` URLs with a host and a valid port, and without
   credentials, whitespace or control characters, `;params`, query or
-  fragment. `http://` is allowed only with `ALLOW_INSECURE_API_BASE=true`. Any
+  fragment (a bare trailing `?`, `#` or `;` included, since the clients append
+  endpoint paths to the base). `http://` is allowed only with `ALLOW_INSECURE_API_BASE=true`. Any
   `@` in the value is rejected as credentials without echoing it (including
   scheme-less `user:token@host`), and malformed IPv6 hosts produce an error
   that names the setting. `Settings` also sets `hide_input_in_errors=True`:
