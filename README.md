@@ -45,6 +45,15 @@ docker compose up -d --build
 
 4. Open `http://localhost:8000` in your browser.
 
+To run a published release instead of building locally, pin a version tag from Docker Hub:
+
+```bash
+docker run -d --name pipeboard -p 8000:8000 --env-file .env \
+  -v pipeboard_data:/data ugr3y/pipeboard:1.2.3
+```
+
+The newest patch of each `X.Y` line is also tagged `X.Y`, and the highest stable release is also tagged `latest` and, from `1.0.0`, `X`.
+
 PipeBoard only answers to `localhost` and `127.0.0.1` by default. To open it by LAN IP, hostname or domain, set `ALLOWED_HOSTS` (or `PUBLIC_ORIGIN` behind a reverse proxy). See [Network Access & Reverse Proxies](#network-access--reverse-proxies).
 
 > **Warning:** Without `DASHBOARD_PASSWORD`, anyone who can reach PipeBoard can trigger and re-run pipelines with your tokens. Set a password before exposing it beyond your own machine.
@@ -271,11 +280,34 @@ uvicorn app.main:create_app --factory --reload --port 8000
 ### Running Tests & Linting
 
 ```bash
-ruff check app tests
+ruff check app tests scripts
 pytest
 ```
 
 All upstream APIs are mocked with `httpx.MockTransport`, so the test suite needs no credentials or network access. `tests/test_integration.py` holds the end-to-end flows (GitHub-only, hybrid, `workflow_dispatch`, webhooks, and XSS regressions).
+
+To smoke-test a locally built image the same way CI does:
+
+```bash
+docker build -t pipeboard:local .
+scripts/smoke-test.sh pipeboard:local
+```
+
+### Releasing
+
+Pushing a `vX.Y.Z` tag runs [`.github/workflows/release.yml`](.github/workflows/release.yml), which tests, smoke-tests both architectures and publishes a multi-arch (`amd64`/`arm64`) image to Docker Hub.
+
+1. Bump the version in both `pyproject.toml` and `app/__init__.py`, and merge that to `main` (or to a `release/X.Y` branch for a backport).
+2. Tag the merge commit and push the tag:
+
+   ```bash
+   git checkout main && git pull
+   git tag v1.2.3 && git push origin v1.2.3
+   ```
+
+The release fails if the tag isn't `vX.Y.Z` (or a `-alpha.N`, `-beta.N` or `-rc.N` pre-release), doesn't match both version strings, or points to a commit that isn't on `main` or a `release/*` branch. Protect `release/*` branches like `main`, since any commit on them can be released.
+
+Images are always tagged with the exact version (`1.2.3`). `1.2`, `1` and `latest` move only when the release is the highest stable version in that line (`1` only from `1.0.0`), so a backport such as `v1.1.5` after `v1.2.0`, or re-running an older patch, never rolls them back. Pre-releases get only their exact version tag.
 
 ---
 
