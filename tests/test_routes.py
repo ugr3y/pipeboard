@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import json
 import re
+import sqlite3
 from datetime import UTC, datetime, timedelta
 
 import httpx
@@ -1857,6 +1858,8 @@ async def test_trigger_malformed_json_bodies_return_422():
                 b'{"branch": "   "}',
                 b'{"branch": 5}',
                 b"\xff\xfe",
+                # Deep nesting makes json.loads raise RecursionError, not JSONDecodeError.
+                b"[" * 100_000,
             ]
             for path in (
                 "/api/repos/bitbucket%3Aapi-service/trigger",
@@ -2032,3 +2035,55 @@ async def test_github_dispatch_toast_shows_workflow_name_and_branch():
                 "Workflow dispatch queued on octo-org/svc-api (Smoke Tests · release); "
                 "refreshing shortly."
             )
+
+
+@pytest.mark.asyncio
+async def test_dispatch_toast_survives_workflow_name_lookup_failure():
+    """PR #5 review 5: once GitHub accepted the dispatch, a failing SQLite name lookup only
+    degrades the toast label to the workflow ID; it never turns the response into a 500."""
+    recorded: dict[str, list[dict[str, object]]] = {}
+    settings = make_settings(
+        bitbucket_workspace="",
+        bitbucket_token="",
+        github_enabled=True,
+        github_token="ghp_test",
+        github_owner="octo-org",
+    )
+    app = create_app(
+        settings=settings,
+        start_poller=False,
+        github_transport=_mock_github_transport(recorded),
+    )
+    async with app.router.lifespan_context(app):
+        app.state.poller.async_refresh_delay = 0.0
+        await app.state.db.upsert_repositories(
+            [
+                Repository(
+                    provider=ProviderType.GITHUB,
+                    owner="octo-org",
+                    slug="svc-api",
+                    name="svc-api",
+                    full_name="octo-org/svc-api",
+                    has_pipelines=True,
+                )
+            ]
+        )
+
+        async def locked(*_args: object, **_kwargs: object) -> str | None:
+            raise sqlite3.OperationalError("database is locked")
+
+        app.state.db.get_workflow_name = locked
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            resp = await client.post(
+                "/api/repos/github%3Aocto-org/svc-api/trigger",
+                headers={"HX-Request": "true"},
+                data={"branch": "main", "custom_pipeline": "101"},
+            )
+        assert resp.status_code == 204
+        assert recorded["dispatches"] == [{"ref": "main"}]
+        toast = json.loads(resp.headers["HX-Trigger"])
+        assert toast["close-modal"] is True
+        assert toast["show-toast"]["message"] == (
+            "Workflow dispatch queued on octo-org/svc-api (101 · main); refreshing shortly."
+        )

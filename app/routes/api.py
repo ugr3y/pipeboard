@@ -44,6 +44,12 @@ async def _parse_trigger_request(request: Request) -> TriggerPipelineRequest:
     if "application/json" in content_type:
         try:
             payload = await request.json()
+        except RecursionError as exc:
+            # json.loads raises RecursionError (not JSONDecodeError) on very deep nesting.
+            raise HTTPException(
+                status_code=422,
+                detail="Invalid JSON body: nesting too deep.",
+            ) from exc
         except (json.JSONDecodeError, ValueError) as exc:
             raise HTTPException(
                 status_code=422,
@@ -288,7 +294,19 @@ async def trigger_pipeline(
                     repo.repo_key, workflow_id, branch=trigger_req.branch.strip()
                 )
             if not resolved_name:
-                resolved_name = await db.get_workflow_name(repo.repo_key, workflow_id)
+                # The dispatch already succeeded: a failing name lookup (e.g. SQLite busy or
+                # closing) must only degrade the toast label, never turn this into a 500 that
+                # leaves the modal open and invites a duplicate dispatch.
+                try:
+                    resolved_name = await db.get_workflow_name(repo.repo_key, workflow_id)
+                except Exception as exc:
+                    logger.warning(
+                        "Workflow name lookup for %s/%s failed after dispatch: %s",
+                        repo.repo_key,
+                        workflow_id,
+                        exc,
+                    )
+                    resolved_name = None
         workflow_label = resolved_name or workflow_id
         branch_label = trigger_req.branch.strip()
         if workflow_label and branch_label:

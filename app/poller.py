@@ -321,8 +321,19 @@ class PipelinePoller:
         if time.monotonic() - fetched_at < self._readonly_run_ttl(run):
             return run
 
+        refresh = self._shared_readonly_refresh(repo)
+        if refresh is None:
+            # Shutting down: don't start new background work or serve a stale status.
+            return None
         try:
-            await asyncio.shield(self._shared_readonly_refresh(repo))
+            await asyncio.shield(refresh)
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if refresh.cancelled() and (current is None or current.cancelling() == 0):
+                # stop() cancelled the shared refresh; this request itself was not cancelled,
+                # so render without a summary instead of failing with CancelledError.
+                return None
+            raise
         except ProviderAPIError as exc:
             logger.debug("Read-only refresh of run %s failed: %s", pipeline_uuid, exc)
             if self._readonly_runs.get(key) is entry:
@@ -335,11 +346,19 @@ class PipelinePoller:
             return None
         return refreshed[0]
 
-    def _shared_readonly_refresh(self, repo: Repository) -> asyncio.Task[list[PipelineRun]]:
-        """Return the in-flight read-only refresh for ``repo``, starting one if needed."""
+    def _shared_readonly_refresh(
+        self,
+        repo: Repository,
+    ) -> asyncio.Task[list[PipelineRun]] | None:
+        """Return the in-flight read-only refresh for ``repo``, starting one if needed.
+
+        Returns ``None`` once ``stop()`` has begun, so no refresh task outlives shutdown.
+        """
         task = self._readonly_refreshes.get(repo.repo_key)
         if task is not None and not task.done():
             return task
+        if self._stop_event.is_set():
+            return None
         task = asyncio.create_task(
             self.fetch_recent_pipelines_readonly(repo, limit=5),
             name=f"pipeboard-readonly-refresh:{repo.repo_key}",

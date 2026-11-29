@@ -2070,3 +2070,54 @@ async def test_stop_cancels_in_flight_readonly_refreshes(db: Database):
         await poller.stop()
         assert shared_task.cancelled()
         assert poller._readonly_refreshes == {}  # type: ignore[attr-defined]
+
+
+@pytest.mark.asyncio
+async def test_readonly_lookup_during_and_after_stop_returns_none(db: Database):
+    """PR #5 review 5: a request waiting on a shared refresh that stop() cancels gets None
+    (no CancelledError), and stale lookups after stop() start no new refresh task."""
+    refresh_started = asyncio.Event()
+    gate = asyncio.Event()
+    calls = 0
+
+    async def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            refresh_started.set()
+            await gate.wait()
+        return httpx.Response(
+            200,
+            json={"workflow_runs": [_readonly_run_payload(9001, "completed", "success")]},
+        )
+
+    async with GitHubProvider(
+        _gh_org_settings(),
+        transport=httpx.MockTransport(handler),
+        max_retries=0,
+    ) as gh:
+        poller = PipelinePoller(_gh_org_settings(), db, {ProviderType.GITHUB: gh})
+        repo = _READONLY_GH_REPO
+        await poller.fetch_recent_pipelines_readonly(repo, limit=5)
+
+        def age_cache() -> None:
+            cache = poller._readonly_runs  # type: ignore[attr-defined]
+            for key, (cached_run, fetched_at) in list(cache.items()):
+                cache[key] = (cached_run, fetched_at - 181)
+
+        age_cache()
+        waiter = asyncio.create_task(poller.get_readonly_run(repo, "gh:9001"))
+        await asyncio.wait_for(refresh_started.wait(), timeout=2.0)
+
+        await poller.stop()
+        assert await waiter is None
+        assert calls == 2
+
+        # After stop(): a stale entry starts no new background refresh or upstream call.
+        gate.set()
+        await poller.fetch_recent_pipelines_readonly(repo, limit=5)
+        assert calls == 3
+        age_cache()
+        assert await poller.get_readonly_run(repo, "gh:9001") is None
+        assert poller._readonly_refreshes == {}  # type: ignore[attr-defined]
+        assert calls == 3
