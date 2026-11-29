@@ -375,6 +375,10 @@ class GitHubProvider:
         # server-side without trusting client-submitted labels or adding extra API calls.
         self._workflow_names: dict[str, dict[str, str]] = {}
         self._max_workflow_name_cache_repos = 1000
+        # Names as shown in the trigger modal for a specific branch (the workflow file's
+        # `name:` on that ref), which can differ from the API name taken from the default
+        # branch. Keyed by (repo_key, branch); bounded like _workflow_names.
+        self._branch_workflow_names: dict[tuple[str, str], dict[str, str]] = {}
 
     async def aclose(self) -> None:
         """Close underlying HTTPX clients."""
@@ -833,11 +837,47 @@ class GitHubProvider:
         else:
             self._workflow_names[repo_key] = names
 
-    def get_cached_workflow_name(self, repo_key: str, workflow_id: str) -> str | None:
-        """Return a cached canonical display name for ``workflow_id`` without network I/O."""
+    def _cache_branch_workflow_names(
+        self,
+        repo_key: str,
+        branch: str,
+        defs: list[CustomPipelineDef],
+    ) -> None:
+        names: dict[str, str] = {}
+        for wf_def in defs:
+            if not wf_def.name:
+                continue
+            if wf_def.id:
+                names[wf_def.id] = wf_def.name
+            if wf_def.path:
+                names[wf_def.path] = wf_def.name
+        key = (repo_key, branch.strip())
+        if (
+            key not in self._branch_workflow_names
+            and len(self._branch_workflow_names) >= self._max_workflow_name_cache_repos
+        ):
+            self._branch_workflow_names.pop(next(iter(self._branch_workflow_names)))
+        self._branch_workflow_names.pop(key, None)
+        self._branch_workflow_names[key] = names
+
+    def get_cached_workflow_name(
+        self,
+        repo_key: str,
+        workflow_id: str,
+        branch: str | None = None,
+    ) -> str | None:
+        """Return a cached display name for ``workflow_id`` without network I/O.
+
+        When ``branch`` is given, prefer the name the trigger modal showed for that branch,
+        falling back to the canonical API name.
+        """
         cleaned = workflow_id.strip()
         if not cleaned:
             return None
+        if branch:
+            branch_names = self._branch_workflow_names.get((repo_key, branch.strip()), {})
+            if cleaned in branch_names:
+                return branch_names[cleaned]
         return self._workflow_names.get(repo_key, {}).get(cleaned)
 
     async def probe_has_pipelines(self, repo: Repository) -> bool:
@@ -1001,6 +1041,7 @@ class GitHubProvider:
                     )
                 )
 
+        self._cache_branch_workflow_names(repo.repo_key, branch, custom_defs)
         error_msg = "; ".join(workflow_errors) if workflow_errors else None
         if active_workflows and fetch_failures == len(active_workflows):
             # Nothing could be inspected, so "no dispatchable workflows" would be misleading;

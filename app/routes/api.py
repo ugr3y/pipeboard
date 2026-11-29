@@ -284,7 +284,9 @@ async def trigger_pipeline(
         if workflow_id:
             cached_fn = getattr(provider, "get_cached_workflow_name", None)
             if callable(cached_fn):
-                resolved_name = cached_fn(repo.repo_key, workflow_id)
+                resolved_name = cached_fn(
+                    repo.repo_key, workflow_id, branch=trigger_req.branch.strip()
+                )
             if not resolved_name:
                 resolved_name = await db.get_workflow_name(repo.repo_key, workflow_id)
         workflow_label = resolved_name or workflow_id

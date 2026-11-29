@@ -1764,3 +1764,57 @@ async def test_truncated_workflow_probe_preserves_previously_cached_workflow_nam
         assert prov.get_cached_workflow_name(repo.repo_key, "101") == "CI"
         assert prov.get_cached_workflow_name(repo.repo_key, "202") == "Deploy"
         assert prov.get_cached_workflow_name(repo.repo_key, "303") == "Release"
+
+
+@pytest.mark.asyncio
+async def test_cached_workflow_name_prefers_branch_specific_modal_name():
+    """PR #5 review 4: the dispatch toast uses the workflow name the trigger modal showed for
+    the selected branch (the YAML `name:` on that ref), not the default-branch API name."""
+    repo = make_repo()
+    feature_yaml = "name: Deploy (beta)\non:\n  workflow_dispatch: {}\njobs: {}\n"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/repos/octo-org/svc-api/actions/workflows":
+            return httpx.Response(
+                200,
+                json={
+                    "workflows": [
+                        {
+                            "id": 101,
+                            "name": "Deploy",
+                            "path": ".github/workflows/deploy.yml",
+                            "state": "active",
+                        }
+                    ]
+                },
+            )
+        if request.url.path == "/repos/octo-org/svc-api/contents/.github/workflows/deploy.yml":
+            assert request.url.params.get("ref") == "feature"
+            return httpx.Response(
+                200,
+                json={
+                    "encoding": "base64",
+                    "content": base64.b64encode(feature_yaml.encode()).decode(),
+                },
+            )
+        return httpx.Response(404)
+
+    async with GitHubProvider(
+        token="ghp_test", transport=httpx.MockTransport(handler), max_retries=0
+    ) as prov:
+        parsed, _ = await prov.get_trigger_metadata(repo, "feature")
+        assert [c.name for c in parsed.custom] == ["Deploy (beta)"]
+
+        assert (
+            prov.get_cached_workflow_name(repo.repo_key, "101", branch="feature")
+            == "Deploy (beta)"
+        )
+        assert (
+            prov.get_cached_workflow_name(
+                repo.repo_key, ".github/workflows/deploy.yml", branch="feature"
+            )
+            == "Deploy (beta)"
+        )
+        # Branches the modal never loaded, or no branch, fall back to the canonical API name.
+        assert prov.get_cached_workflow_name(repo.repo_key, "101", branch="main") == "Deploy"
+        assert prov.get_cached_workflow_name(repo.repo_key, "101") == "Deploy"

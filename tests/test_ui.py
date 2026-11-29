@@ -1347,7 +1347,12 @@ async def test_logs_modal_github_404_is_surfaced_not_empty_state():
     """PR #5 review 3: on GitHub a 404 listing runs means the repo is gone or the token lost
     Actions access, so the drawer shows the error instead of "No recent workflow runs"."""
 
+    runs_calls = 0
+
     def gh_404(request: httpx.Request) -> httpx.Response:
+        nonlocal runs_calls
+        if request.url.path == "/repos/octo-org/svc-api/actions/runs":
+            runs_calls += 1
         return httpx.Response(404, json={"message": "Not Found"})
 
     async with _client(
@@ -1355,6 +1360,9 @@ async def test_logs_modal_github_404_is_surfaced_not_empty_state():
         repos=[GH_REPO],
         github_transport=httpx.MockTransport(gh_404),
     ) as (client, _app):
-        modal = await client.get(f"/partials/repos/{GH_KEY}/logs-modal")
-        assert modal.status_code == 200
-        assert "Failed to load" in modal.text
+        for _ in range(3):
+            modal = await client.get(f"/partials/repos/{GH_KEY}/logs-modal")
+            assert modal.status_code == 200
+            assert "Failed to load" in modal.text
+        # PR #5 review 4: the 404 is remembered, so repeated opens cost one upstream call.
+        assert runs_calls == 1

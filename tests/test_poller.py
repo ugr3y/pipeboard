@@ -12,7 +12,7 @@ from app.bitbucket_client import BitbucketClient
 from app.database import Database
 from app.models import PipelineRun, PipelineStatus, ProviderType, Repository
 from app.poller import PipelinePoller
-from app.providers.base import ProviderAPIError, ProviderRateLimitError
+from app.providers.base import ProviderAPIError, ProviderNotFoundError, ProviderRateLimitError
 from app.providers.bitbucket import BitbucketProvider
 from app.providers.github import GitHubProvider
 from tests.conftest import make_settings
@@ -1940,3 +1940,86 @@ async def test_get_readonly_run_ttl_refresh_and_unknown_ids(db: Database):
         assert upstream_calls == 3
         assert await poller.get_readonly_run(repo, "gh:9001") is None
         assert upstream_calls == 3
+
+
+@pytest.mark.asyncio
+async def test_readonly_fetch_remembers_404_for_idle_interval(db: Database):
+    """PR #5 review 4: a 404 from the read-only fetch is remembered in memory for the idle
+    interval, so repeated drawer opens don't re-call upstream, without writing repo state."""
+    upstream_calls = 0
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal upstream_calls
+        upstream_calls += 1
+        return httpx.Response(404, json={"message": "Not Found"})
+
+    async with GitHubProvider(
+        _gh_org_settings(),
+        transport=httpx.MockTransport(handler),
+        max_retries=0,
+    ) as gh:
+        poller = PipelinePoller(_gh_org_settings(), db, {ProviderType.GITHUB: gh})
+        repo = _READONLY_GH_REPO
+
+        for _ in range(3):
+            with pytest.raises(ProviderNotFoundError):
+                await poller.fetch_recent_pipelines_readonly(repo, limit=5)
+        assert upstream_calls == 1
+
+        # After the idle interval expires, upstream is asked again.
+        message, expires_at = poller._readonly_not_found[repo.repo_key]  # type: ignore[attr-defined]
+        poller._readonly_not_found[repo.repo_key] = (message, expires_at - 181)  # type: ignore[attr-defined]
+        with pytest.raises(ProviderNotFoundError):
+            await poller.fetch_recent_pipelines_readonly(repo, limit=5)
+        assert upstream_calls == 2
+
+
+@pytest.mark.asyncio
+async def test_get_readonly_run_shares_one_refresh_and_keeps_entry_until_done(db: Database):
+    """PR #5 review 4: concurrent stale lookups for the same repo share one listing, and a
+    second request during the refresh still gets the run (not a missing summary)."""
+    upstream_calls = 0
+    gate = asyncio.Event()
+
+    async def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal upstream_calls
+        upstream_calls += 1
+        if upstream_calls > 1:
+            await gate.wait()
+        return httpx.Response(
+            200,
+            json={
+                "workflow_runs": [
+                    _readonly_run_payload(9001, "completed", "success"),
+                    _readonly_run_payload(9000, "completed", "failure"),
+                ]
+            },
+        )
+
+    async with GitHubProvider(
+        _gh_org_settings(),
+        transport=httpx.MockTransport(handler),
+        max_retries=0,
+    ) as gh:
+        poller = PipelinePoller(_gh_org_settings(), db, {ProviderType.GITHUB: gh})
+        repo = _READONLY_GH_REPO
+        await poller.fetch_recent_pipelines_readonly(repo, limit=5)
+        assert upstream_calls == 1
+
+        cache = poller._readonly_runs  # type: ignore[attr-defined]
+        for key, (cached_run, fetched_at) in list(cache.items()):
+            cache[key] = (cached_run, fetched_at - 181)
+
+        lookups = [
+            asyncio.create_task(poller.get_readonly_run(repo, "gh:9001")),
+            asyncio.create_task(poller.get_readonly_run(repo, "gh:9001")),
+            asyncio.create_task(poller.get_readonly_run(repo, "gh:9000")),
+        ]
+        await asyncio.sleep(0.05)
+        # The stale entries stay in place while the shared refresh is in flight.
+        assert (repo.repo_key, "gh:9001") in cache
+        gate.set()
+        results = await asyncio.gather(*lookups)
+
+        assert upstream_calls == 2
+        assert [r.uuid if r else None for r in results] == ["gh:9001", "gh:9001", "gh:9000"]
