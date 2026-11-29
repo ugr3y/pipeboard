@@ -1328,11 +1328,33 @@ async def test_logs_modal_readonly_second_run_keeps_summary_and_run_link():
         assert "Fix release" in steps.text
         assert 'href="https://github.com/octo-org/svc-api/actions/runs/9000"' in steps.text
 
-        # Cold readonly memory (e.g. another worker) falls back read-only and still finds run #41.
+        # PR #5 review 3: run IDs this worker never showed (another worker, older runs,
+        # crafted IDs) cost no runs listing; steps still render, without a summary strip.
         app.state.poller._readonly_runs.clear()  # type: ignore[attr-defined]
         cold_steps = await client.get(f"/partials/repos/{GH_KEY}/pipelines/gh%3A9000/steps")
         assert cold_steps.status_code == 200
-        assert run_list_calls == 2
-        assert "Run #41" in cold_steps.text
-        assert 'href="https://github.com/octo-org/svc-api/actions/runs/9000"' in cold_steps.text
+        assert run_list_calls == 1
+        assert "build-and-test" in cold_steps.text
+        assert "Run #41" not in cold_steps.text
+        unknown = await client.get(f"/partials/repos/{GH_KEY}/pipelines/gh%3A123456/steps")
+        assert unknown.status_code == 200
+        assert run_list_calls == 1
         assert await app.state.db.get_recent_pipelines(GH_REPO.repo_key, limit=5) == []  # type: ignore[attr-defined]
+
+
+@pytest.mark.asyncio
+async def test_logs_modal_github_404_is_surfaced_not_empty_state():
+    """PR #5 review 3: on GitHub a 404 listing runs means the repo is gone or the token lost
+    Actions access, so the drawer shows the error instead of "No recent workflow runs"."""
+
+    def gh_404(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(404, json={"message": "Not Found"})
+
+    async with _client(
+        _github_settings(),
+        repos=[GH_REPO],
+        github_transport=httpx.MockTransport(gh_404),
+    ) as (client, _app):
+        modal = await client.get(f"/partials/repos/{GH_KEY}/logs-modal")
+        assert modal.status_code == 200
+        assert "Failed to load" in modal.text

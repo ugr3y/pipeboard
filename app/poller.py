@@ -12,7 +12,7 @@ from typing import Any
 from app.bitbucket_client import BitbucketClient
 from app.config import Settings
 from app.database import Database, utc_now_iso
-from app.models import PipelineRun, PipelineStatus, ProviderType, Repository
+from app.models import ACTIVE_STATUSES, PipelineRun, PipelineStatus, ProviderType, Repository
 from app.providers.base import (
     CIProvider,
     ProviderAPIError,
@@ -146,10 +146,10 @@ class PipelinePoller:
         # Strong references: asyncio only keeps weak ones, so an unreferenced task could be
         # garbage-collected mid-flight. stop() cancels everything in this set.
         self._trailing_refresh_tasks: set[asyncio.Task[None]] = set()
-        # Bounded in-memory cache of runs returned by fetch_recent_pipelines_readonly so
-        # clicking a non-first run in the logs drawer keeps its summary strip and run link
-        # without writing to SQLite or issuing a second runs listing.
-        self._readonly_runs: dict[tuple[str, str], PipelineRun] = {}
+        # Bounded, TTL'd in-memory cache of runs returned by fetch_recent_pipelines_readonly
+        # so clicking a non-first run in the logs drawer keeps its summary strip and run link
+        # without writing to SQLite. Values are (run, monotonic fetch time).
+        self._readonly_runs: dict[tuple[str, str], tuple[PipelineRun, float]] = {}
         self._max_readonly_runs = 500
 
     def _get_semaphore(self, provider: ProviderType | None) -> asyncio.Semaphore:
@@ -273,23 +273,55 @@ class PipelinePoller:
         until = self._rate_limit_until.get(provider)
         return until is not None and now < until
 
-    async def is_rate_limited(self, provider: ProviderType) -> bool:
-        """Return True if ``provider`` currently has an active rate-limit backoff window."""
-        await self._ensure_rate_limits_restored()
-        return self._is_rate_limited(provider, datetime.now(UTC))
+    def _readonly_run_ttl(self, run: PipelineRun) -> float:
+        """Seconds a read-only cached run stays fresh.
+
+        Unfinished runs change status quickly, so they expire on the active poll cadence.
+        Finished runs expire on the idle cadence because GitHub re-runs reuse the run ID.
+        """
+        if run.status in ACTIVE_STATUSES or run.status == PipelineStatus.UNKNOWN:
+            return float(self.settings.poll_interval_active)
+        return float(self.settings.poll_interval_idle)
 
     def _cache_readonly_runs(self, repo_key: str, runs: list[PipelineRun]) -> None:
+        fetched_at = time.monotonic()
         for run in runs:
             key = (repo_key, run.uuid)
             if key in self._readonly_runs:
                 self._readonly_runs.pop(key)
             elif len(self._readonly_runs) >= self._max_readonly_runs:
                 self._readonly_runs.pop(next(iter(self._readonly_runs)))
-            self._readonly_runs[key] = run
+            self._readonly_runs[key] = (run, fetched_at)
 
-    def get_readonly_run(self, repo_key: str, pipeline_uuid: str) -> PipelineRun | None:
-        """Return a run recently fetched by ``fetch_recent_pipelines_readonly``, if cached."""
-        return self._readonly_runs.get((repo_key, pipeline_uuid))
+    async def get_readonly_run(
+        self,
+        repo: Repository,
+        pipeline_uuid: str,
+    ) -> PipelineRun | None:
+        """Return a run previously shown by the read-only logs fallback, refreshing it if stale.
+
+        Only runs this worker already fetched via ``fetch_recent_pipelines_readonly`` are
+        eligible, so unknown, old or crafted run IDs never trigger an upstream call. A stale
+        entry is refreshed at most once (the entry is dropped first); if the refresh fails or
+        the run is no longer among the most recent runs, ``None`` is returned rather than a
+        run with an outdated status.
+        """
+        key = (repo.repo_key, pipeline_uuid)
+        entry = self._readonly_runs.get(key)
+        if entry is None:
+            return None
+        run, fetched_at = entry
+        if time.monotonic() - fetched_at < self._readonly_run_ttl(run):
+            return run
+
+        self._readonly_runs.pop(key, None)
+        try:
+            await self.fetch_recent_pipelines_readonly(repo, limit=5)
+        except ProviderAPIError as exc:
+            logger.debug("Read-only refresh of run %s failed: %s", pipeline_uuid, exc)
+            return None
+        refreshed = self._readonly_runs.get(key)
+        return refreshed[0] if refreshed is not None else None
 
     async def fetch_recent_pipelines_readonly(
         self,
@@ -300,7 +332,8 @@ class PipelinePoller:
         """Fetch recent runs for UI display without writing pipelines or repo poll state.
 
         Respects the provider's active rate-limit backoff (raising ``ProviderRateLimitError``
-        instead of calling upstream) and its per-provider concurrency semaphore.
+        instead of calling upstream) and its per-provider concurrency semaphore, and records a
+        new backoff window when upstream answers with a rate-limit error.
         """
         await self._ensure_rate_limits_restored()
         provider = self.providers.get(repo.provider)
@@ -327,7 +360,13 @@ class PipelinePoller:
                     retry_after=retry_after,
                     provider=repo.provider,
                 )
-            runs = await provider.list_pipelines(repo, limit=limit)
+            try:
+                runs = await provider.list_pipelines(repo, limit=limit)
+            except ProviderRateLimitError as exc:
+                # Start the shared backoff so the poller and later drawer opens stop
+                # calling upstream for the reset window, like every other upstream path.
+                await self.record_rate_limit(_retry_delay(exc), provider=repo.provider)
+                raise
             self._cache_readonly_runs(repo.repo_key, runs)
             return runs
 

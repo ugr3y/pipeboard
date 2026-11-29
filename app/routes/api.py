@@ -69,6 +69,12 @@ async def _parse_trigger_request(request: Request) -> TriggerPipelineRequest:
             )
         if parsed.custom_pipeline is not None:
             parsed.custom_pipeline = parsed.custom_pipeline.strip() or None
+        # Match the form path: trim variable keys and drop rows whose key is blank.
+        parsed.variables = [
+            var.model_copy(update={"key": var.key.strip()})
+            for var in parsed.variables
+            if var.key.strip()
+        ]
         return parsed
 
     form = await request.form()

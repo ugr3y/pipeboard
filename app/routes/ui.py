@@ -339,9 +339,12 @@ async def logs_modal(
     if not runs and repo.has_pipelines is not False:
         try:
             runs = await poller.fetch_recent_pipelines_readonly(repo, limit=5)
-        except ProviderNotFoundError:
+        except ProviderNotFoundError as exc:
             runs = []
-            runs_error = None
+            # Bitbucket answers 404 when Pipelines is disabled: a genuine empty state. On
+            # GitHub a 404 means the repo moved/was deleted or the token lost Actions access,
+            # so surface it instead of claiming there are no runs.
+            runs_error = None if repo.provider == ProviderType.BITBUCKET else exc.message
         except ProviderAPIError as exc:
             runs = []
             runs_error = exc.message
@@ -447,13 +450,9 @@ async def logs_steps_partial(
 
     selected_run = await db.get_pipeline(repo.repo_key, pipeline_uuid)
     if selected_run is None:
-        selected_run = poller.get_readonly_run(repo.repo_key, pipeline_uuid)
-    if selected_run is None and repo.has_pipelines is not False:
-        try:
-            recent = await poller.fetch_recent_pipelines_readonly(repo, limit=5)
-        except ProviderAPIError:
-            recent = []
-        selected_run = next((r for r in recent if r.uuid == pipeline_uuid), None)
+        # Only runs this worker showed in the read-only drawer fallback are eligible; unknown
+        # run IDs render without a summary strip instead of costing an upstream listing.
+        selected_run = await poller.get_readonly_run(repo, pipeline_uuid)
     steps: list[PipelineStep] = []
     steps_error: str | None = None
     try:

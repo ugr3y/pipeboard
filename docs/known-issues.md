@@ -704,7 +704,9 @@ findings are kept under [Resolved history](#resolved-history).
 - **Resolution (Batch 6):** `_parse_trigger_request` catches invalid JSON
   (`JSONDecodeError`/`ValueError`), rejects non-object JSON payloads and
   whitespace-only branches, and wraps `pydantic.ValidationError` into HTTP
-  `422 Unprocessable Entity`. Regression test:
+  `422 Unprocessable Entity` (without echoing submitted input values). Valid
+  JSON payloads are normalised like the form path: branch, workflow ID and
+  variable keys are trimmed, and blank-key variables are dropped. Regression test:
   `test_trigger_malformed_json_bodies_return_422`.
 
 ### PB-025. Bitbucket webhook: non-object payload returns 500, and the payload workspace is ignored
@@ -947,15 +949,24 @@ findings are kept under [Resolved history](#resolved-history).
   `poller.refresh_repo` when no runs are cached, which makes upstream calls and
   writes to the DB.
   *Fixed (Batch 6): `logs_modal` skips upstream calls when
-  `repo.has_pipelines is False`, treats `ProviderNotFoundError` (e.g. Bitbucket
-  Pipelines disabled) as the empty state, and otherwise falls back to
-  `poller.fetch_recent_pipelines_readonly(repo, limit=5)` — respecting the
-  provider's rate-limit backoff and concurrency semaphore with no pipeline or
-  repo poll-state writes, caching fetched runs in memory so selecting non-first
-  runs in `logs_steps_partial` keeps their summary strip and run link, and
-  surfacing other `ProviderAPIError`s as `runs_error`. Regression tests:
+  `repo.has_pipelines is False`, treats a Bitbucket 404 (Pipelines disabled) as
+  the empty state while surfacing a GitHub 404 (repo gone or token lost Actions
+  access) as an error, and otherwise falls back to
+  `poller.fetch_recent_pipelines_readonly(repo, limit=5)`. That fetch respects
+  the provider's rate-limit backoff and concurrency semaphore, records a new
+  backoff window when upstream rate-limits it, and makes no pipeline or repo
+  poll-state writes. Fetched runs are cached in memory with a TTL (active poll
+  interval for unfinished runs, idle interval for finished ones) so selecting
+  non-first runs in `logs_steps_partial` keeps their summary strip and run link;
+  a stale entry is refreshed at most once, and run IDs this worker never showed
+  render without a summary rather than costing an upstream listing. Other
+  `ProviderAPIError`s surface as `runs_error`. Regression tests:
   `test_logs_modal_is_read_only_without_db_writes_when_cache_empty`,
-  `test_logs_modal_respects_rate_limit_backoff_and_disabled_pipelines`.*
+  `test_logs_modal_respects_rate_limit_backoff_and_disabled_pipelines`,
+  `test_logs_modal_readonly_second_run_keeps_summary_and_run_link`,
+  `test_logs_modal_github_404_is_surfaced_not_empty_state`,
+  `test_readonly_fetch_records_backoff_on_upstream_rate_limit`,
+  `test_get_readonly_run_ttl_refresh_and_unknown_ids`.*
 - **PB-039:** `app/providers/github.py:141-147`, `app/bitbucket_client.py:447`,
   `:480`. `quote(..., safe='')` leaves `..` unchanged. For example,
   `step_uuid=..` builds `/repos/o/r/actions/logs`. This stays inside the same

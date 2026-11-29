@@ -1813,7 +1813,7 @@ async def test_malformed_upstream_200_jobs_payload_returns_502_not_200():
 @pytest.mark.asyncio
 async def test_trigger_malformed_json_bodies_return_422():
     """PB-024: malformed or invalid JSON trigger payloads return HTTP 422, never 500;
-    padded valid JSON branch names are stripped just like form submissions."""
+    padded valid JSON branch names and variable keys are stripped just like form submissions."""
     recorded: dict[str, list[dict[str, object]]] = {}
     settings = make_settings(
         github_enabled=True,
@@ -1881,15 +1881,23 @@ async def test_trigger_malformed_json_bodies_return_422():
             assert secret_resp.status_code == 422
             assert "s3cr3t-value" not in secret_resp.text
 
-            # Padded JSON branch/custom_pipeline values are stripped to match the form path.
+            # Padded JSON branch/custom_pipeline values and variable keys are stripped, and
+            # blank-key variables dropped, to match the form path.
             padded = await client.post(
                 "/api/repos/github%3Aocto-org/svc-api/trigger",
-                json={"branch": " main ", "custom_pipeline": " 101 "},
+                json={
+                    "branch": " main ",
+                    "custom_pipeline": " 101 ",
+                    "variables": [
+                        {"key": " ENVIRONMENT ", "value": "prod"},
+                        {"key": "   ", "value": "ignored"},
+                    ],
+                },
             )
             assert padded.status_code == 202
             assert padded.json()["branch"] == "main"
             assert padded.json()["workflow"] == "101"
-            assert recorded["dispatches"] == [{"ref": "main"}]
+            assert recorded["dispatches"] == [{"ref": "main", "inputs": {"ENVIRONMENT": "prod"}}]
 
 
 @pytest.mark.asyncio

@@ -1801,16 +1801,142 @@ async def test_refresh_repo_excludes_paused_and_stale_pending_from_fast_poll(db:
         assert updated is not None and updated.is_active_run is True
 
 
+_READONLY_GH_REPO = Repository(
+    provider=ProviderType.GITHUB,
+    owner="octo-org",
+    slug="svc-api",
+    name="svc-api",
+    full_name="octo-org/svc-api",
+    has_pipelines=True,
+)
+
+
+def _readonly_run_payload(run_id: int, status: str, conclusion: str | None) -> dict[str, object]:
+    return {
+        "id": run_id,
+        "run_number": run_id - 9000 + 40,
+        "workflow_id": 101,
+        "name": "Deploy Service",
+        "status": status,
+        "conclusion": conclusion,
+        "event": "push",
+        "head_branch": "main",
+        "head_sha": "deadbeef1234",
+        "head_commit": {"message": "Latest commit"},
+        "html_url": f"https://github.com/octo-org/svc-api/actions/runs/{run_id}",
+        "created_at": "2026-11-28T10:00:00Z",
+        "updated_at": "2026-11-28T10:01:00Z",
+    }
+
+
 @pytest.mark.asyncio
-async def test_is_rate_limited_restores_persisted_backoff_from_sqlite(db: Database):
-    """PR #5 review 2: is_rate_limited restores persisted backoff windows before checking."""
+async def test_readonly_fetch_restores_persisted_backoff_without_upstream_call(db: Database):
+    """PR #5 review 2: the read-only fetch restores persisted backoff windows before checking."""
     future_until = (datetime.now(UTC) + timedelta(minutes=10)).isoformat()
     await db.set_state("rate_limit_until:github", future_until)
+    upstream_calls = 0
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal upstream_calls
+        upstream_calls += 1
+        return httpx.Response(200, json={"workflow_runs": []})
 
     async with GitHubProvider(
         _gh_org_settings(),
-        transport=httpx.MockTransport(lambda _: httpx.Response(200)),
+        transport=httpx.MockTransport(handler),
         max_retries=0,
     ) as gh:
         poller = PipelinePoller(_gh_org_settings(), db, {ProviderType.GITHUB: gh})
-        assert await poller.is_rate_limited(ProviderType.GITHUB) is True
+        with pytest.raises(ProviderRateLimitError):
+            await poller.fetch_recent_pipelines_readonly(_READONLY_GH_REPO, limit=5)
+    assert upstream_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_readonly_fetch_records_backoff_on_upstream_rate_limit(db: Database):
+    """PR #5 review 3: a rate-limit response to the read-only fetch starts the shared backoff."""
+    upstream_calls = 0
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal upstream_calls
+        upstream_calls += 1
+        return httpx.Response(429, json={"message": "slow down"}, headers={"Retry-After": "120"})
+
+    async with GitHubProvider(
+        _gh_org_settings(),
+        transport=httpx.MockTransport(handler),
+        max_retries=0,
+        base_backoff=0.0,
+    ) as gh:
+        poller = PipelinePoller(_gh_org_settings(), db, {ProviderType.GITHUB: gh})
+        with pytest.raises(ProviderRateLimitError):
+            await poller.fetch_recent_pipelines_readonly(_READONLY_GH_REPO, limit=5)
+        assert upstream_calls == 1
+        assert await db.get_state("rate_limit_until:github") is not None
+
+        # The next read-only fetch is short-circuited by the recorded backoff.
+        with pytest.raises(ProviderRateLimitError):
+            await poller.fetch_recent_pipelines_readonly(_READONLY_GH_REPO, limit=5)
+        assert upstream_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_get_readonly_run_ttl_refresh_and_unknown_ids(db: Database):
+    """PR #5 review 3: read-only cached runs expire (unfinished on the active cadence) and are
+    refreshed at most once; unknown run IDs never trigger an upstream call."""
+    status: dict[str, tuple[str, str | None] | None] = {"value": ("in_progress", None)}
+    upstream_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal upstream_calls
+        upstream_calls += 1
+        if status["value"] is None:
+            return httpx.Response(200, json={"workflow_runs": []})
+        st, concl = status["value"]
+        return httpx.Response(200, json={"workflow_runs": [_readonly_run_payload(9001, st, concl)]})
+
+    async with GitHubProvider(
+        _gh_org_settings(),
+        transport=httpx.MockTransport(handler),
+        max_retries=0,
+    ) as gh:
+        poller = PipelinePoller(_gh_org_settings(), db, {ProviderType.GITHUB: gh})
+        repo = _READONLY_GH_REPO
+
+        def age_cache(seconds: float) -> None:
+            cache = poller._readonly_runs  # type: ignore[attr-defined]
+            for key, (cached_run, fetched_at) in list(cache.items()):
+                cache[key] = (cached_run, fetched_at - seconds)
+
+        await poller.fetch_recent_pipelines_readonly(repo, limit=5)
+        assert upstream_calls == 1
+
+        # Unknown/crafted ID: no upstream call.
+        assert await poller.get_readonly_run(repo, "gh:12345") is None
+        assert upstream_calls == 1
+
+        # Fresh in-progress entry served from memory.
+        run = await poller.get_readonly_run(repo, "gh:9001")
+        assert run is not None and run.status == PipelineStatus.IN_PROGRESS
+        assert upstream_calls == 1
+
+        # Past the active TTL (15s): refreshed once and the new status is returned.
+        status["value"] = ("completed", "success")
+        age_cache(16)
+        run = await poller.get_readonly_run(repo, "gh:9001")
+        assert run is not None and run.status == PipelineStatus.SUCCESSFUL
+        assert upstream_calls == 2
+
+        # Finished runs stay fresh for the idle TTL (180s).
+        age_cache(100)
+        assert await poller.get_readonly_run(repo, "gh:9001") is not None
+        assert upstream_calls == 2
+
+        # Past the idle TTL, and the run has dropped out of the recent list: one refresh,
+        # then None (no stale status), and no further upstream calls for that ID.
+        status["value"] = None
+        age_cache(200)
+        assert await poller.get_readonly_run(repo, "gh:9001") is None
+        assert upstream_calls == 3
+        assert await poller.get_readonly_run(repo, "gh:9001") is None
+        assert upstream_calls == 3
