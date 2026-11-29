@@ -946,11 +946,14 @@ findings are kept under [Resolved history](#resolved-history).
 - **PB-038:** `app/routes/ui.py:295-297`. `GET .../logs-modal` calls
   `poller.refresh_repo` when no runs are cached, which makes upstream calls and
   writes to the DB.
-  *Fixed (Batch 6): `logs_modal` now falls back to a read-only
-  `provider.list_pipelines(repo, limit=5)` call (catching `ProviderAPIError`
-  and surfacing `runs_error` in `logs_modal.html`) with zero DB writes or
-  poll-state mutations. Regression test:
-  `test_logs_modal_is_read_only_without_db_writes_when_cache_empty`.*
+  *Fixed (Batch 6): `logs_modal` now skips upstream calls when
+  `repo.has_pipelines is False`, and otherwise falls back to
+  `poller.fetch_recent_pipelines_readonly(repo, limit=5)` — respecting the
+  provider's rate-limit backoff and concurrency semaphore with no pipeline or
+  repo poll-state writes, and surfacing `ProviderAPIError` as `runs_error` in
+  `logs_modal.html`. Regression tests:
+  `test_logs_modal_is_read_only_without_db_writes_when_cache_empty`,
+  `test_logs_modal_respects_rate_limit_backoff_and_disabled_pipelines`.*
 - **PB-039:** `app/providers/github.py:141-147`, `app/bitbucket_client.py:447`,
   `:480`. `quote(..., safe='')` leaves `..` unchanged. For example,
   `step_uuid=..` builds `/repos/o/r/actions/logs`. This stays inside the same
@@ -962,12 +965,13 @@ findings are kept under [Resolved history](#resolved-history).
   `test_bitbucket_rejects_path_traversal_in_pipeline_and_step_uuids`.*
 - **PB-040:** `app/routes/api.py:248`. The dispatch toast reads "…(101);
   refreshing shortly." Show the workflow name and branch instead.
-  *Fixed (Batch 6): Added optional `workflow_name` to `TriggerPipelineRequest`,
-  a hidden `#trigger-workflow-name` input synced by `pipeboard.js` from the
-  selected workflow option's `data-workflow-name`, and formatted the HTMX
-  dispatch toast as `Workflow dispatch queued on owner/repo (Workflow · branch); refreshing shortly.`.
-  Regression tests: `test_github_dispatch_toast_shows_workflow_name_and_branch`,
-  `test_pipeboard_js_syncs_workflow_name_hidden_input`.*
+  *Fixed (Batch 6): `GitHubProvider` caches workflow ID/path → canonical name
+  entries whenever `_list_workflows` runs and exposes `resolve_workflow_name`
+  so the HTMX dispatch toast resolves the dispatched workflow's name server-side
+  and formats it as `Workflow dispatch queued on owner/repo (Workflow · branch); refreshing shortly.`
+  (falling back to the workflow ID if unavailable, never trusting client-supplied
+  labels). Regression test:
+  `test_github_dispatch_toast_shows_workflow_name_and_branch`.*
 - **PB-041:** `app/models.py:137-141`. The `PipelineRun` validator calls
   `make_repo_key(provider, repo_slug)` without `full_name`, so a GitHub run
   built without `repo_key` gets `github:web`. This is latent today because

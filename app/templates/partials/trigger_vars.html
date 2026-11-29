@@ -4,11 +4,11 @@
 {%- set supports_secured = caps.supports_secured_vars if caps else true -%}
 {%- set is_gh = repo.provider == "github" -%}
 {%- set customs = parsed_yaml.custom or [] -%}
-{%- set ns = namespace(selected="", selected_name="") -%}
+{%- set ns = namespace(selected="") -%}
 {%- for custom in customs -%}
-  {%- if selected_custom and selected_custom in [custom.id, custom.name, custom.path] -%}{%- set ns.selected = custom.id -%}{%- set ns.selected_name = custom.name -%}{%- endif -%}
+  {%- if selected_custom and selected_custom in [custom.id, custom.name, custom.path] -%}{%- set ns.selected = custom.id -%}{%- endif -%}
 {%- endfor -%}
-{%- if not ns.selected and not supports_default and customs | length == 1 -%}{%- set ns.selected = customs[0].id -%}{%- set ns.selected_name = customs[0].name -%}{%- endif -%}
+{%- if not ns.selected and not supports_default and customs | length == 1 -%}{%- set ns.selected = customs[0].id -%}{%- endif -%}
 <div
   id="trigger-vars-section"
   class="space-y-4"
@@ -41,7 +41,7 @@
       {% if customs %}
       <optgroup label="Custom Pipelines (bitbucket-pipelines.yml)">
         {% for custom in customs %}
-        <option value="{{ custom.id }}" data-workflow-name="{{ custom.name }}" {% if ns.selected == custom.id %}selected{% endif %}>
+        <option value="{{ custom.id }}" {% if ns.selected == custom.id %}selected{% endif %}>
           custom: {{ custom.name }}{% if custom.variables %} ({{ custom.variables | length }} var{{ "s" if custom.variables | length != 1 }}){% endif %}
         </option>
         {% endfor %}
@@ -52,18 +52,12 @@
         {% if customs %}Select a workflow…{% elif metadata_unavailable %}Unable to load workflows{% else %}No manually triggerable workflows on this branch{% endif %}
       </option>
       {% for custom in customs %}
-      <option value="{{ custom.id }}" data-workflow-name="{{ custom.name }}" {% if ns.selected == custom.id %}selected{% endif %}>
+      <option value="{{ custom.id }}" {% if ns.selected == custom.id %}selected{% endif %}>
         {{ custom.name }}{% if custom.path %} · {{ custom.path.rsplit('/', 1)[-1] }}{% endif %}{% if custom.variables %} ({{ custom.variables | length }} input{{ "s" if custom.variables | length != 1 }}){% endif %}
       </option>
       {% endfor %}
       {% endif %}
     </select>
-    <input
-      type="hidden"
-      id="trigger-workflow-name"
-      name="workflow_name"
-      value="{{ ns.selected_name }}"
-    />
     {% if is_gh and not customs and not metadata_unavailable %}
     <p class="mt-1.5 text-[11px] text-amber-300/90" data-no-dispatch-workflows>
       No active workflows on this branch declare an

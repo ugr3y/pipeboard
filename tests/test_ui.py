@@ -1155,114 +1155,72 @@ async def test_logs_modal_is_read_only_without_db_writes_when_cache_empty(monkey
         assert "No recent workflow runs found" not in err_resp.text
 
 
-def test_pipeboard_js_syncs_workflow_name_hidden_input():
-    """PB-040: pipeboard.js keeps #trigger-workflow-name in sync with the selected option."""
-    import shutil
-    import subprocess
-    from pathlib import Path
+@pytest.mark.asyncio
+async def test_logs_modal_respects_rate_limit_backoff_and_disabled_pipelines():
+    """PR #5 review: logs-modal fallback skips rate-limited providers, obeys concurrency,
+    and skips upstream calls when repo.has_pipelines is False."""
+    import asyncio
 
-    node_bin = shutil.which("node")
-    if node_bin is None:
-        pytest.skip("node not available; JS workflow_name check not run")
+    upstream_calls: list[str] = []
 
-    js_path = Path(__file__).resolve().parent.parent / "app" / "static" / "pipeboard.js"
-    runner = r"""
-const fs = require("fs");
-const vm = require("vm");
+    def recording_handler(request: httpx.Request) -> httpx.Response:
+        upstream_calls.append(request.url.path)
+        return _mock_github_transport().handle_request(request)
 
-function makeEl(tag) {
-  const el = {
-    tagName: tag.toUpperCase(),
-    id: "",
-    name: "",
-    type: "",
-    value: "",
-    textContent: "",
-    className: "",
-    selected: false,
-    required: false,
-    dataset: {},
-    attrs: {},
-    children: [],
-    options: [],
-    selectedIndex: 0,
-    classList: { toggle() {}, replace() {} },
-    setAttribute(k, v) { this.attrs[k] = String(v); },
-    getAttribute(k) { return this.attrs[k] ?? null; },
-    addEventListener() {},
-    appendChild(child) { this.children.push(child); return child; },
-    append(...nodes) { this.children.push(...nodes); },
-    querySelector(sel) {
-      if (sel === "#custom-pipeline-select") return selectEl;
-      if (sel === "#custom-vars-data") return dataEl;
-      if (sel === "#trigger-variables-list") return listEl;
-      if (sel === "#trigger-workflow-name") return workflowNameInput;
-      return null;
-    },
-    querySelectorAll() { return []; },
-  };
-  Object.defineProperty(el, "innerHTML", {
-    get() { return ""; },
-    set() { el.children = []; },
-  });
-  return el;
-}
+    # 1. Rate-limited provider: zero upstream calls, clear rate-limit message in drawer.
+    async with _client(
+        _github_settings(),
+        repos=[GH_REPO],
+        github_transport=httpx.MockTransport(recording_handler),
+    ) as (client, app):
+        await app.state.poller.record_rate_limit(300.0, provider=ProviderType.GITHUB)  # type: ignore[attr-defined]
+        resp = await client.get(f"/partials/repos/{GH_KEY}/logs-modal")
+        assert resp.status_code == 200
+        assert upstream_calls == []
+        assert "rate limit" in resp.text.lower()
+        assert "No recent workflow runs found" not in resp.text
 
-const optPlaceholder = makeEl("option");
-optPlaceholder.value = "";
-const optDeploy = makeEl("option");
-optDeploy.value = "101";
-optDeploy.dataset.workflowName = "Deploy Service";
-const optSmoke = makeEl("option");
-optSmoke.value = "202";
-optSmoke.dataset.workflowName = "Smoke Tests";
+    # 2. Repo with has_pipelines=False: skip upstream fallback, render normal empty state.
+    disabled_bb = BB_REPO.model_copy(update={"has_pipelines": False})
+    bb_calls: list[str] = []
 
-const selectEl = makeEl("select");
-selectEl.options = [optPlaceholder, optDeploy, optSmoke];
-selectEl.selectedIndex = 1;
-selectEl.value = "101";
+    def bb_fail_if_called(request: httpx.Request) -> httpx.Response:
+        bb_calls.append(request.url.path)
+        return httpx.Response(404, json={"error": {"message": "Pipelines not enabled"}})
 
-const workflowNameInput = makeEl("input");
-workflowNameInput.id = "trigger-workflow-name";
-workflowNameInput.name = "workflow_name";
+    async with _client(
+        make_settings(),
+        repos=[disabled_bb],
+        bitbucket_transport=httpx.MockTransport(bb_fail_if_called),
+    ) as (client, _):
+        resp = await client.get(f"/partials/repos/{BB_KEY}/logs-modal")
+        assert resp.status_code == 200
+        assert bb_calls == []
+        assert "No recent pipeline runs found" in resp.text
+        assert "Failed to load recent pipeline runs" not in resp.text
 
-const dataEl = makeEl("script");
-dataEl.textContent = JSON.stringify({ "101": [], "202": [] });
-const listEl = makeEl("div");
-const sectionEl = makeEl("div");
-sectionEl.dataset = { supportsAdhoc: "false", supportsSecured: "false" };
-
-const bodyEl = makeEl("body");
-const document = {
-  body: bodyEl,
-  createElement: makeEl,
-  getElementById(id) { return id === "trigger-vars-section" ? sectionEl : null; },
-  querySelectorAll() { return []; },
-};
-const window = { document, setTimeout() {} };
-const ctx = vm.createContext({ window, document, JSON, Array, Boolean, String });
-vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), ctx);
-
-const observed = [];
-window.PipeBoard.renderSelectedPipelineVariables();
-observed.push(workflowNameInput.value);
-
-selectEl.selectedIndex = 2;
-selectEl.value = "202";
-window.PipeBoard.renderSelectedPipelineVariables();
-observed.push(workflowNameInput.value);
-
-selectEl.selectedIndex = 0;
-selectEl.value = "";
-window.PipeBoard.renderSelectedPipelineVariables();
-observed.push(workflowNameInput.value);
-
-process.stdout.write(JSON.stringify(observed));
-"""
-    proc = subprocess.run(
-        [node_bin, "-e", runner, str(js_path)],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    assert json.loads(proc.stdout) == ["Deploy Service", "Smoke Tests", ""]
+    # 3. Concurrency semaphore: fallback waits while all provider slots are held.
+    async with _client(
+        _github_settings(),
+        repos=[GH_REPO],
+        github_transport=httpx.MockTransport(recording_handler),
+    ) as (client, app):
+        upstream_calls.clear()
+        poller = app.state.poller  # type: ignore[attr-defined]
+        sem = poller._get_semaphore(ProviderType.GITHUB)
+        # Drain every slot in the provider semaphore.
+        acquired = 0
+        while not sem.locked():
+            await sem.acquire()
+            acquired += 1
+        try:
+            task = asyncio.create_task(client.get(f"/partials/repos/{GH_KEY}/logs-modal"))
+            await asyncio.sleep(0.05)
+            assert not task.done()
+            assert upstream_calls == []
+        finally:
+            for _ in range(acquired):
+                sem.release()
+        resp = await task
+        assert resp.status_code == 200
+        assert "/repos/octo-org/svc-api/actions/runs" in upstream_calls

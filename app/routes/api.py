@@ -46,34 +46,35 @@ async def _parse_trigger_request(request: Request) -> TriggerPipelineRequest:
             payload = await request.json()
         except (json.JSONDecodeError, ValueError) as exc:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                status_code=422,
                 detail=f"Invalid JSON body: {exc}",
             ) from exc
         if not isinstance(payload, dict):
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                status_code=422,
                 detail="JSON trigger body must be an object.",
             )
         try:
             parsed = TriggerPipelineRequest.model_validate(payload)
         except ValidationError as exc:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                status_code=422,
                 detail=json.loads(exc.json(include_url=False)),
             ) from exc
-        if not parsed.branch.strip():
+        parsed.branch = parsed.branch.strip()
+        if not parsed.branch:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                status_code=422,
                 detail="Branch is required to trigger a pipeline.",
             )
+        if parsed.custom_pipeline is not None:
+            parsed.custom_pipeline = parsed.custom_pipeline.strip() or None
         return parsed
 
     form = await request.form()
     branch = str(form.get("branch") or "").strip()
     raw_custom = str(form.get("custom_pipeline") or "").strip()
     custom_pipeline = raw_custom or None
-    raw_workflow_name = str(form.get("workflow_name") or "").strip()
-    workflow_name = raw_workflow_name or None
 
     keys = form.getlist("var_key")
     values = form.getlist("var_value")
@@ -91,14 +92,13 @@ async def _parse_trigger_request(request: Request) -> TriggerPipelineRequest:
 
     if not branch:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            status_code=422,
             detail="Branch is required to trigger a pipeline.",
         )
 
     return TriggerPipelineRequest(
         branch=branch,
         custom_pipeline=custom_pipeline,
-        workflow_name=workflow_name,
         variables=variables,
     )
 
@@ -273,10 +273,16 @@ async def trigger_pipeline(
 
     if _is_htmx(request):
         display_repo = repo.full_name or repo.slug
-        workflow_label = (
-            (trigger_req.workflow_name or "").strip()
-            or (trigger_req.custom_pipeline or "").strip()
-        )
+        workflow_id = (trigger_req.custom_pipeline or "").strip()
+        resolved_name: str | None = None
+        resolve_fn = getattr(provider, "resolve_workflow_name", None)
+        if workflow_id and callable(resolve_fn):
+            resolved_name = await resolve_fn(
+                repo,
+                workflow_id,
+                fetch_if_missing=not poller.is_rate_limited(repo.provider),
+            )
+        workflow_label = resolved_name or workflow_id
         branch_label = trigger_req.branch.strip()
         if workflow_label and branch_label:
             label = f"{workflow_label} · {branch_label}"

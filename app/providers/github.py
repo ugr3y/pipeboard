@@ -370,6 +370,11 @@ class GitHubProvider:
             follow_redirects=False,
             transport=blob_transport or transport,
         )
+        # Bounded in-memory cache of workflow identifiers -> canonical display names,
+        # populated whenever _list_workflows runs so dispatch toasts can resolve names
+        # server-side without trusting client-submitted labels or adding extra API calls.
+        self._workflow_names: dict[str, dict[str, str]] = {}
+        self._max_workflow_name_cache_repos = 1000
 
     async def aclose(self) -> None:
         """Close underlying HTTPX clients."""
@@ -792,7 +797,57 @@ class GitHubProvider:
                 len(workflows),
             )
 
+        self._cache_workflow_names(repo.repo_key, workflows)
         return workflows
+
+    def _cache_workflow_names(
+        self,
+        repo_key: str,
+        workflows: list[dict[str, Any]],
+    ) -> None:
+        names: dict[str, str] = {}
+        for wf in workflows:
+            raw_name = wf.get("name")
+            if not isinstance(raw_name, str) or not raw_name.strip():
+                continue
+            name = raw_name.strip()
+            wf_id = wf.get("id")
+            if wf_id is not None:
+                names[str(wf_id)] = name
+            wf_path = wf.get("path")
+            if isinstance(wf_path, str) and wf_path.strip():
+                cleaned_path = wf_path.strip()
+                names[cleaned_path] = name
+                basename = cleaned_path.rsplit("/", 1)[-1]
+                if basename:
+                    names[basename] = name
+        if repo_key in self._workflow_names:
+            self._workflow_names.pop(repo_key)
+        elif len(self._workflow_names) >= self._max_workflow_name_cache_repos:
+            self._workflow_names.pop(next(iter(self._workflow_names)))
+        self._workflow_names[repo_key] = names
+
+    async def resolve_workflow_name(
+        self,
+        repo: Repository,
+        workflow_id: str,
+        *,
+        fetch_if_missing: bool = True,
+    ) -> str | None:
+        """Resolve the canonical display name for a dispatched workflow identifier."""
+        cleaned = workflow_id.strip()
+        if not cleaned:
+            return None
+        cached = self._workflow_names.get(repo.repo_key)
+        if cached is not None and cleaned in cached:
+            return cached[cleaned]
+        if not fetch_if_missing:
+            return None
+        try:
+            await self._list_workflows(repo)
+        except ProviderAPIError:
+            return None
+        return self._workflow_names.get(repo.repo_key, {}).get(cleaned)
 
     async def probe_has_pipelines(self, repo: Repository) -> bool:
         """Return True if the repository has at least one active GitHub Actions workflow."""

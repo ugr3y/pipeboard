@@ -1812,7 +1812,9 @@ async def test_malformed_upstream_200_jobs_payload_returns_502_not_200():
 
 @pytest.mark.asyncio
 async def test_trigger_malformed_json_bodies_return_422():
-    """PB-024: malformed or invalid JSON trigger payloads return HTTP 422, never 500."""
+    """PB-024: malformed or invalid JSON trigger payloads return HTTP 422, never 500;
+    padded valid JSON branch names are stripped just like form submissions."""
+    recorded: dict[str, list[dict[str, object]]] = {}
     settings = make_settings(
         github_enabled=True,
         github_token="ghp_test",
@@ -1822,9 +1824,10 @@ async def test_trigger_malformed_json_bodies_return_422():
         settings=settings,
         start_poller=False,
         bitbucket_transport=_mock_bitbucket_transport(),
-        github_transport=_mock_github_transport(),
+        github_transport=_mock_github_transport(recorded),
     )
     async with app.router.lifespan_context(app):
+        app.state.poller.async_refresh_delay = 0.0
         await app.state.db.upsert_repositories(
             [
                 Repository(
@@ -1867,10 +1870,53 @@ async def test_trigger_malformed_json_bodies_return_422():
                     )
                     assert resp.status_code == 422, (path, raw, resp.text)
 
+            # Padded JSON branch/custom_pipeline values are stripped to match the form path.
+            padded = await client.post(
+                "/api/repos/github%3Aocto-org/svc-api/trigger",
+                json={"branch": " main ", "custom_pipeline": " 101 "},
+            )
+            assert padded.status_code == 202
+            assert padded.json()["branch"] == "main"
+            assert padded.json()["workflow"] == "101"
+            assert recorded["dispatches"] == [{"ref": "main"}]
+
 
 @pytest.mark.asyncio
 async def test_github_dispatch_toast_shows_workflow_name_and_branch():
-    """PB-040: HTMX workflow_dispatch toast shows workflow name + branch instead of raw ID."""
+    """PB-040: HTMX workflow_dispatch toast resolves workflow name server-side (never
+    trusting client-supplied labels) and shows workflow name + branch."""
+    workflow_list_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal workflow_list_calls
+        path = request.url.path
+        if path == "/repos/octo-org/svc-api/actions/workflows":
+            workflow_list_calls += 1
+            return httpx.Response(
+                200,
+                json={
+                    "workflows": [
+                        {
+                            "id": 101,
+                            "name": "Deploy Service",
+                            "path": ".github/workflows/deploy.yml",
+                            "state": "active",
+                        },
+                        {
+                            "id": 202,
+                            "name": "Smoke Tests",
+                            "path": ".github/workflows/smoke.yml",
+                            "state": "active",
+                        },
+                    ]
+                },
+            )
+        if request.method == "POST" and path.startswith(
+            "/repos/octo-org/svc-api/actions/workflows/"
+        ):
+            return httpx.Response(204)
+        return _mock_github_transport().handle_request(request)
+
     settings = make_settings(
         bitbucket_workspace="",
         bitbucket_token="",
@@ -1881,7 +1927,7 @@ async def test_github_dispatch_toast_shows_workflow_name_and_branch():
     app = create_app(
         settings=settings,
         start_poller=False,
-        github_transport=_mock_github_transport(),
+        github_transport=httpx.MockTransport(handler),
     )
     async with app.router.lifespan_context(app):
         app.state.poller.async_refresh_delay = 0.0
@@ -1899,42 +1945,52 @@ async def test_github_dispatch_toast_shows_workflow_name_and_branch():
         )
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            named = await client.post(
+            # Cold cache: server resolves workflow 101 -> "Deploy Service" automatically.
+            first = await client.post(
+                "/api/repos/github%3Aocto-org/svc-api/trigger",
+                headers={"HX-Request": "true"},
+                data={"branch": "main", "custom_pipeline": "101"},
+            )
+            assert first.status_code == 204
+            first_toast = json.loads(first.headers["HX-Trigger"])["show-toast"]["message"]
+            assert first_toast == (
+                "Workflow dispatch queued on octo-org/svc-api (Deploy Service · main); "
+                "refreshing shortly."
+            )
+            assert workflow_list_calls == 1
+
+            # Warm cache + stale/spoofed client workflow_name: server resolves actual ID 202
+            # without an extra API call and ignores the mismatched client field.
+            second = await client.post(
+                "/api/repos/github%3Aocto-org/svc-api/trigger",
+                headers={"HX-Request": "true"},
+                data={
+                    "branch": "release",
+                    "custom_pipeline": "202",
+                    "workflow_name": "Deploy Service",
+                },
+            )
+            assert second.status_code == 204
+            second_toast = json.loads(second.headers["HX-Trigger"])["show-toast"]["message"]
+            assert second_toast == (
+                "Workflow dispatch queued on octo-org/svc-api (Smoke Tests · release); "
+                "refreshing shortly."
+            )
+            assert workflow_list_calls == 1
+
+            # Unknown workflow ID falls back to the ID (never echoes an untrusted client label).
+            unknown = await client.post(
                 "/api/repos/github%3Aocto-org/svc-api/trigger",
                 headers={"HX-Request": "true"},
                 data={
                     "branch": "main",
-                    "custom_pipeline": "101",
-                    "workflow_name": "Deploy",
+                    "custom_pipeline": "999",
+                    "workflow_name": "Spoofed Name",
                 },
             )
-            assert named.status_code == 204
-            named_toast = json.loads(named.headers["HX-Trigger"])["show-toast"]["message"]
-            assert named_toast == (
-                "Workflow dispatch queued on octo-org/svc-api (Deploy · main); "
+            assert unknown.status_code == 204
+            unknown_toast = json.loads(unknown.headers["HX-Trigger"])["show-toast"]["message"]
+            assert unknown_toast == (
+                "Workflow dispatch queued on octo-org/svc-api (999 · main); "
                 "refreshing shortly."
             )
-
-            # Without workflow_name (e.g. older client), fall back to custom_pipeline + branch.
-            fallback = await client.post(
-                "/api/repos/github%3Aocto-org/svc-api/trigger",
-                headers={"HX-Request": "true"},
-                data={"branch": "release", "custom_pipeline": "101"},
-            )
-            assert fallback.status_code == 204
-            fallback_toast = json.loads(fallback.headers["HX-Trigger"])["show-toast"]["message"]
-            assert fallback_toast == (
-                "Workflow dispatch queued on octo-org/svc-api (101 · release); "
-                "refreshing shortly."
-            )
-
-            # JSON callers can pass optional workflow_name without breaking dispatch.
-            json_resp = await client.post(
-                "/api/repos/github%3Aocto-org/svc-api/trigger",
-                json={
-                    "branch": "main",
-                    "custom_pipeline": "101",
-                    "workflow_name": "Deploy",
-                },
-            )
-            assert json_resp.status_code == 202

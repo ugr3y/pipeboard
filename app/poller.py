@@ -268,6 +268,48 @@ class PipelinePoller:
         until = self._rate_limit_until.get(provider)
         return until is not None and now < until
 
+    def is_rate_limited(self, provider: ProviderType) -> bool:
+        """Return True if ``provider`` currently has an active rate-limit backoff window."""
+        return self._is_rate_limited(provider, datetime.now(UTC))
+
+    async def fetch_recent_pipelines_readonly(
+        self,
+        repo: Repository,
+        *,
+        limit: int = 5,
+    ) -> list[PipelineRun]:
+        """Fetch recent runs for UI display without writing pipelines or repo poll state.
+
+        Respects the provider's active rate-limit backoff (raising ``ProviderRateLimitError``
+        instead of calling upstream) and its per-provider concurrency semaphore.
+        """
+        await self._ensure_rate_limits_restored()
+        provider = self.providers.get(repo.provider)
+        if provider is None:
+            return []
+
+        now = datetime.now(UTC)
+        if self._is_rate_limited(repo.provider, now):
+            until = self._rate_limit_until.get(repo.provider)
+            retry_after = max(1.0, (until - now).total_seconds()) if until else None
+            raise ProviderRateLimitError(
+                f"{provider.display_name} API rate limit active; try again shortly.",
+                retry_after=retry_after,
+                provider=repo.provider,
+            )
+
+        async with self._get_semaphore(repo.provider):
+            now = datetime.now(UTC)
+            if self._is_rate_limited(repo.provider, now):
+                until = self._rate_limit_until.get(repo.provider)
+                retry_after = max(1.0, (until - now).total_seconds()) if until else None
+                raise ProviderRateLimitError(
+                    f"{provider.display_name} API rate limit active; try again shortly.",
+                    retry_after=retry_after,
+                    provider=repo.provider,
+                )
+            return await provider.list_pipelines(repo, limit=limit)
+
     def start(self) -> None:
         """Start the background polling loop task."""
         if self._task is not None and not self._task.done():

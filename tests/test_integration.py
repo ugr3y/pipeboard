@@ -403,8 +403,6 @@ async def test_github_workflow_dispatch_end_to_end():
         assert modal.status_code == 200
         assert "Run Workflow" in modal.text
         assert re.search(r'<option value="101"[^>]*\bselected\b', modal.text)
-        assert 'name="workflow_name"' in modal.text
-        assert 'value="Deploy Service"' in modal.text
 
         # 2. Switch branch: workflow YAML is re-read at that ref.
         upstream.clear()
@@ -426,7 +424,6 @@ async def test_github_workflow_dispatch_end_to_end():
             data={
                 "branch": "release",
                 "custom_pipeline": "101",
-                "workflow_name": "Deploy Service",
                 "var_key": ["environment", "dry_run"],
                 "var_value": ["production", "true"],
             },
