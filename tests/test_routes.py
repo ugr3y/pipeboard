@@ -502,6 +502,7 @@ async def test_github_only_routes_async_trigger_rerun_and_logs():
     settings = Settings(
         _env_file=None,
         allowed_hosts="test",
+        github_enabled=True,
         github_token="ghp_only_test",
         github_owner="octo-org",
         github_owner_type="org",
@@ -600,6 +601,7 @@ async def test_github_only_routes_async_trigger_rerun_and_logs():
 async def test_github_webhook_ping_signature_filtering_and_refresh():
     gh_secret = "gh_whsec_999"
     settings = make_settings(
+        github_enabled=True,
         github_token="ghp_hybrid",
         github_owner="octo-org",
         github_owner_type="org",
@@ -841,6 +843,7 @@ async def test_csrf_blocks_cross_origin_and_allows_same_origin_api_and_webhooks(
 async def test_ambiguous_bare_slug_rejected_on_action_routes():
     recorded: dict[str, list[dict[str, object]]] = {}
     settings = make_settings(
+        github_enabled=True,
         github_token="ghp_hybrid",
         github_owner="octo-org",
         github_owner_type="org",
@@ -858,9 +861,10 @@ async def test_ambiguous_bare_slug_rejected_on_action_routes():
             [
                 Repository(
                     provider=ProviderType.BITBUCKET,
+                    owner="acme-workspace",
                     slug="svc-api",
                     name="BB Service",
-                    full_name="acme/svc-api",
+                    full_name="acme-workspace/svc-api",
                     has_pipelines=True,
                 ),
                 Repository(
@@ -907,6 +911,7 @@ async def test_direct_actions_enforce_github_owner_and_repo_filter():
         return httpx.Response(404)
 
     settings = make_settings(
+        github_enabled=True,
         github_token="ghp_scoped",
         github_owner="octo-org",
         github_owner_type="org",
@@ -976,6 +981,7 @@ async def test_cached_repositories_enforce_current_owner_and_regex_scope():
         return await base_bb_transport.handle_async_request(request)
 
     settings = make_settings(
+        github_enabled=True,
         github_token="ghp_scoped",
         github_owner="octo-org",
         github_owner_type="org",
@@ -1135,6 +1141,7 @@ async def test_sync_route_surfaces_all_and_partial_rate_limit_backoff():
     gh_only_settings = Settings(
         _env_file=None,
         allowed_hosts="test",
+        github_enabled=True,
         github_token="ghp_only",
         github_owner="octo-org",
         github_owner_type="org",
@@ -1165,6 +1172,7 @@ async def test_sync_route_surfaces_all_and_partial_rate_limit_backoff():
 
     # 2) Partial-provider backoff (Bitbucket rate-limited, GitHub active)
     hybrid_settings = make_settings(
+        github_enabled=True,
         github_token="ghp_hybrid",
         github_owner="octo-org",
         github_owner_type="org",
@@ -1201,6 +1209,7 @@ async def test_sync_route_surfaces_all_and_partial_rate_limit_backoff():
 @pytest.mark.asyncio
 async def test_dashboard_and_partials_enforce_repository_scope():
     settings = make_settings(
+        github_enabled=True,
         github_token="ghp_scoped",
         github_owner="octo-org",
         github_owner_type="org",
@@ -1413,6 +1422,7 @@ async def test_sync_route_surfaces_incomplete_discovery_for_fallback_and_paginat
         return httpx.Response(404)
 
     hybrid_settings = make_settings(
+        github_enabled=True,
         github_token="ghp_hybrid",
         github_owner="alice",
         github_owner_type="auto",
@@ -1486,6 +1496,7 @@ async def test_sync_route_surfaces_incomplete_discovery_for_fallback_and_paginat
     gh_settings = Settings(
         _env_file=None,
         allowed_hosts="test",
+        github_enabled=True,
         github_token="ghp_only",
         github_owner="octo-org",
         github_owner_type="org",
@@ -1560,6 +1571,7 @@ async def test_rerun_with_unknown_pipeline_uuid_returns_404_without_triggering_d
         return httpx.Response(201)
 
     settings = make_settings(
+        github_enabled=True,
         github_token="ghp_test",
         github_owner="octo-org",
         github_owner_type="org",
@@ -1616,3 +1628,113 @@ async def test_rerun_with_unknown_pipeline_uuid_returns_404_without_triggering_d
             assert bb_fallback.status_code == 201
             assert len(triggered_calls) == 1
 
+
+
+@pytest.mark.asyncio
+async def test_stale_disabled_provider_repo_does_not_cause_409_on_bare_slug():
+    """PB-029: a leftover GitHub row on a Bitbucket-only instance must not block bare slugs."""
+    settings = make_settings()
+    app = create_app(
+        settings=settings,
+        start_poller=False,
+        bitbucket_transport=_mock_bitbucket_transport(),
+    )
+    async with app.router.lifespan_context(app):
+        await app.state.db.upsert_repositories(
+            [
+                Repository(
+                    provider=ProviderType.BITBUCKET,
+                    owner="acme-workspace",
+                    slug="api-service",
+                    name="BB API",
+                    full_name="acme-workspace/api-service",
+                    has_pipelines=True,
+                ),
+                Repository(
+                    provider=ProviderType.GITHUB,
+                    owner="octo-org",
+                    slug="api-service",
+                    name="GH API (stale)",
+                    full_name="octo-org/api-service",
+                    has_pipelines=True,
+                ),
+            ]
+        )
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            steps = await client.get("/api/repos/api-service/pipelines/%7Bp1%7D/steps")
+            assert steps.status_code == 200
+            logs_modal = await client.get(
+                "/partials/repos/api-service/logs-modal",
+            )
+            assert logs_modal.status_code == 200
+            trigger = await client.post(
+                "/api/repos/api-service/trigger", json={"branch": "main"}
+            )
+            assert trigger.status_code == 201
+            # The stale row itself is still reported as disabled when addressed by key.
+            stale = await client.get(
+                "/api/repos/github%3Aocto-org%2Fapi-service/pipelines/gh%3A1/steps"
+            )
+            assert stale.status_code == 503
+
+
+@pytest.mark.asyncio
+async def test_uncached_github_repo_returns_404_when_github_owner_is_empty():
+    """PB-034: without GITHUB_OWNER only discovered (cached) repositories are served."""
+    upstream_calls: list[str] = []
+
+    def gh_handler(request: httpx.Request) -> httpx.Response:
+        upstream_calls.append(request.url.path)
+        if request.url.path.endswith("/jobs"):
+            return httpx.Response(200, json={"total_count": 0, "jobs": []})
+        if request.url.path.endswith("/branches"):
+            return httpx.Response(200, json=[{"name": "main"}])
+        if request.url.path.endswith("/actions/workflows"):
+            return httpx.Response(200, json={"total_count": 0, "workflows": []})
+        return httpx.Response(404, json={"message": "Not Found"})
+
+    settings = Settings(
+        _env_file=None,
+        allowed_hosts="test",
+        github_enabled=True,
+        github_token="ghp_no_owner",
+        database_path=":memory:",
+    )  # type: ignore[call-arg]
+    app = create_app(
+        settings=settings,
+        start_poller=False,
+        github_transport=httpx.MockTransport(gh_handler),
+    )
+    async with app.router.lifespan_context(app):
+        await app.state.db.upsert_repositories(
+            [
+                Repository(
+                    provider=ProviderType.GITHUB,
+                    owner="me",
+                    slug="mine",
+                    name="mine",
+                    full_name="me/mine",
+                    has_pipelines=True,
+                ),
+            ]
+        )
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            for identifier in ("github%3Athird-party%2Fpublic-repo", "third-party/public-repo"):
+                steps = await client.get(f"/api/repos/{identifier}/pipelines/gh%3A1/steps")
+                assert steps.status_code == 404, identifier
+                modal = await client.get(f"/partials/repos/{identifier}/trigger-modal")
+                assert modal.status_code == 404, identifier
+                trigger = await client.post(
+                    f"/api/repos/{identifier}/trigger",
+                    json={"branch": "main", "custom_pipeline": "101"},
+                )
+                assert trigger.status_code == 404, identifier
+            assert upstream_calls == []
+
+            # Discovered repositories still work, by key and by full_name.
+            for identifier in ("github%3Ame%2Fmine", "me/mine"):
+                cached = await client.get(f"/api/repos/{identifier}/pipelines/gh%3A1/steps")
+                assert cached.status_code == 200, identifier
+            assert upstream_calls == ["/repos/me/mine/actions/runs/1/jobs"] * 2

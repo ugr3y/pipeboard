@@ -36,6 +36,7 @@ HTMX = {**SAME_ORIGIN, "HX-Request": "true"}
 
 def _github_settings(**overrides: object) -> Settings:
     data: dict[str, object] = {
+        "github_enabled": True,
         "github_token": "ghp_e2e",
         "github_owner": "octo-org",
         "github_owner_type": "org",
@@ -48,6 +49,7 @@ def _github_settings(**overrides: object) -> Settings:
 
 def _hybrid_settings(**overrides: object) -> Settings:
     return make_settings(
+        github_enabled=True,
         github_token="ghp_e2e",
         github_owner="octo-org",
         github_owner_type="org",
@@ -118,6 +120,7 @@ async def test_github_only_startup_from_environment(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)  # make sure no developer .env is picked up
     for name in ("BITBUCKET_WORKSPACE", "BITBUCKET_TOKEN", "DASHBOARD_PASSWORD"):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("GITHUB_ENABLED", "true")
     monkeypatch.setenv("GITHUB_TOKEN", "ghp_from_env")
     monkeypatch.setenv("GITHUB_OWNER", "octo-org")
     monkeypatch.setenv("GITHUB_OWNER_TYPE", "ORG")
@@ -827,11 +830,14 @@ def test_env_example_loads_cleanly_for_unconfigured_github_only_and_hybrid(monke
         "BITBUCKET_WORKSPACE",
         "BITBUCKET_TOKEN",
         "BITBUCKET_AUTH_TYPE",
+        "BITBUCKET_API_BASE",
+        "GITHUB_ENABLED",
         "GITHUB_TOKEN",
         "GITHUB_OWNER",
         "GITHUB_OWNER_TYPE",
         "GITHUB_API_BASE",
         "GITHUB_WEBHOOK_SECRET",
+        "ALLOW_INSECURE_API_BASE",
         "DASHBOARD_PASSWORD",
         "WEBHOOK_SECRET",
         "DATABASE_PATH",
@@ -843,12 +849,18 @@ def test_env_example_loads_cleanly_for_unconfigured_github_only_and_hybrid(monke
     with pytest.raises(ValidationError, match="At least one CI provider"):
         Settings(_env_file=env_example)  # type: ignore[call-arg]
 
-    # GitHub-only configuration loads cleanly.
+    # A token alone does not enable GitHub (GITHUB_ENABLED=false in the example).
     monkeypatch.setenv("GITHUB_TOKEN", "ghp_from_example")
+    with pytest.raises(ValidationError, match="set GITHUB_ENABLED=true"):
+        Settings(_env_file=env_example)  # type: ignore[call-arg]
+
+    # GitHub-only configuration loads cleanly.
+    monkeypatch.setenv("GITHUB_ENABLED", "true")
     gh_only = Settings(_env_file=env_example)  # type: ignore[call-arg]
     assert [p.value for p in gh_only.enabled_providers] == ["github"]
     assert gh_only.github_owner_type == "auto"
     assert gh_only.github_api_base == "https://api.github.com"
+    assert gh_only.bitbucket_api_base == "https://api.bitbucket.org/2.0"
 
     # Hybrid configuration loads both providers.
     monkeypatch.setenv("BITBUCKET_WORKSPACE", "acme")

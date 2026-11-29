@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -112,6 +113,29 @@ def _parse_provider(value: str | None) -> ProviderType:
         return ProviderType((value or ProviderType.BITBUCKET.value).lower())
     except ValueError:
         return ProviderType.BITBUCKET
+
+
+def _bare_identifier_candidates(
+    repos: Iterable[Repository], settings: Settings
+) -> list[Repository]:
+    """Narrow the cached matches for a bare full_name / slug to the ones that count.
+
+    Rows from disabled providers are ignored, and so are out-of-scope rows when an in-scope
+    match exists: pruning only covers enabled, in-scope repositories, so these leftovers would
+    otherwise cause a permanent 409. When every enabled match is out of scope, the first is
+    kept so the route still answers 403. Bitbucket keys contain only the slug, so dropping it
+    would let the bare slug reach an uncached repository with the stale row's key.
+    """
+    enabled = set(settings.enabled_providers)
+    candidates = [repo for repo in repos if repo.provider in enabled]
+    in_scope = [
+        repo
+        for repo in candidates
+        if settings.is_repo_in_scope(
+            repo.provider, repo.slug, owner=repo.owner, full_name=repo.full_name
+        )
+    ]
+    return in_scope or candidates[:1]
 
 
 class AmbiguousRepositoryError(ValueError):
@@ -508,8 +532,14 @@ class Database:
         identifier: str,
         *,
         provider: ProviderType | None = None,
+        settings: Settings | None = None,
     ) -> Repository | None:
-        """Fetch a single repository by repo_key, or unambiguous full_name / legacy slug."""
+        """Fetch a single repository by repo_key, or unambiguous full_name / legacy slug.
+
+        With ``settings``, a bare full_name / slug ignores rows from disabled providers and
+        prefers in-scope rows (see ``_bare_identifier_candidates``). An exact repo_key always
+        matches.
+        """
         if provider is not None:
             async with self.conn.execute(
                 "SELECT * FROM repositories WHERE provider = ? AND repo_key = ?",
@@ -548,17 +578,25 @@ class Database:
             return self._row_to_repo(row)
 
         for column in ("full_name", "slug"):
-            async with self.conn.execute(
-                f"SELECT * FROM repositories WHERE {column} = ? ORDER BY repo_key ASC LIMIT 2",
-                (identifier,),
-            ) as cursor:
-                rows = await cursor.fetchall()
-            if len(rows) == 1:
-                return self._row_to_repo(rows[0])
-            if len(rows) > 1:
+            if settings is None:
+                async with self.conn.execute(
+                    f"SELECT * FROM repositories WHERE {column} = ? ORDER BY repo_key ASC LIMIT 2",
+                    (identifier,),
+                ) as cursor:
+                    candidates = [self._row_to_repo(r) for r in await cursor.fetchall()]
+            else:
+                async with self.conn.execute(
+                    f"SELECT * FROM repositories WHERE {column} = ? ORDER BY repo_key ASC",
+                    (identifier,),
+                ) as cursor:
+                    rows = await cursor.fetchall()
+                candidates = _bare_identifier_candidates(map(self._row_to_repo, rows), settings)
+            if len(candidates) == 1:
+                return candidates[0]
+            if len(candidates) > 1:
                 raise AmbiguousRepositoryError(
                     identifier,
-                    [str(r["repo_key"]) for r in rows],
+                    [c.repo_key for c in candidates],
                 )
         return None
 

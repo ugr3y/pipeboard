@@ -226,6 +226,7 @@ async def test_multi_provider_isolation_and_per_provider_pruning(db: Database):
         return httpx.Response(404)
 
     settings = make_settings(
+        github_enabled=True,
         github_token="ghp_test",
         github_owner="octo-org",
         github_owner_type="org",
@@ -332,6 +333,7 @@ async def test_github_user_rate_limit_preserves_cached_private_repo(db: Database
     settings = make_settings(
         bitbucket_workspace="",
         bitbucket_token="",
+        github_enabled=True,
         github_token="ghp_test",
         github_owner="alice",
         github_owner_type="auto",
@@ -388,6 +390,7 @@ async def test_slow_provider_does_not_block_other_provider_polling(db: Database)
         return httpx.Response(404)
 
     settings = make_settings(
+        github_enabled=True,
         github_token="ghp_test",
         github_owner="octo-org",
         github_owner_type="org",
@@ -536,6 +539,7 @@ async def test_persisted_rate_limit_windows_restored_on_restart(db: Database):
     assert "github" not in summary_before.rate_limits
 
     settings = make_settings(
+        github_enabled=True,
         github_token="ghp_test",
         github_owner="octo-org",
         github_owner_type="org",
@@ -645,6 +649,7 @@ async def test_concurrent_discovery_serialized_per_provider_and_preserves_latest
         return httpx.Response(404)
 
     settings = make_settings(
+        github_enabled=True,
         github_token="ghp_test",
         github_owner="octo-org",
         github_owner_type="org",
@@ -741,6 +746,7 @@ async def test_github_user_403_public_fallback_preserves_cached_private_repo(db:
     settings = make_settings(
         bitbucket_workspace="",
         bitbucket_token="",
+        github_enabled=True,
         github_token="ghp_test",
         github_owner="alice",
         github_owner_type="auto",
@@ -810,6 +816,7 @@ async def test_sync_all_all_provider_and_partial_provider_backoff(db: Database):
     await db.set_state("rate_limit_until:bitbucket", future_ts)
 
     settings = make_settings(
+        github_enabled=True,
         github_token="ghp_test",
         github_owner="octo-org",
         github_owner_type="org",
@@ -911,6 +918,7 @@ async def test_malformed_discovery_response_preserves_cached_data(
         return httpx.Response(200, json=bb_payload)
 
     settings = make_settings(
+        github_enabled=True,
         github_token="ghp_test",
         github_owner="octo-org",
         github_owner_type="org",
@@ -995,6 +1003,7 @@ async def test_github_user_403_recovers_and_clears_warning(db: Database):
     settings = make_settings(
         bitbucket_workspace="",
         bitbucket_token="",
+        github_enabled=True,
         github_token="ghp_test",
         github_owner="alice",
         github_owner_type="auto",
@@ -1073,6 +1082,7 @@ async def test_invalid_github_owner_type_preserves_cached_repositories(
     settings = make_settings(
         bitbucket_workspace="",
         bitbucket_token="",
+        github_enabled=True,
         github_token="ghp_test",
         github_owner="octo-org",
         github_owner_type="auto",
@@ -1184,6 +1194,7 @@ async def test_overlapping_discovery_rechecks_backoff_after_lock(db: Database):
         return httpx.Response(404)
 
     settings = make_settings(
+        github_enabled=True,
         github_token="ghp_test",
         github_owner="octo-org",
         github_owner_type="org",
@@ -1287,6 +1298,7 @@ async def test_discovery_failure_backs_off_to_idle_and_polls_cached_repos(db: Da
     settings = make_settings(
         bitbucket_workspace="",
         bitbucket_token="",
+        github_enabled=True,
         github_token="ghp_test",
         github_owner="octo-org",
         github_owner_type="org",
@@ -1356,6 +1368,7 @@ async def test_raising_error_handler_does_not_kill_poll_loop_or_hang_shutdown(db
     settings = make_settings(
         bitbucket_workspace="",
         bitbucket_token="",
+        github_enabled=True,
         github_token="ghp_test",
         github_owner="octo-org",
         github_owner_type="org",
@@ -1392,6 +1405,7 @@ async def test_raising_error_handler_does_not_kill_poll_loop_or_hang_shutdown(db
 
     app = create_app(
         settings=make_settings(
+            github_enabled=True,
             github_token="ghp_test",
             github_owner="octo-org",
             github_owner_type="org",
@@ -1446,6 +1460,7 @@ async def test_initial_sync_401_logged_as_warning_without_traceback(
     settings = make_settings(
         bitbucket_workspace="",
         bitbucket_token="",
+        github_enabled=True,
         github_token="ghp_invalid",
         github_owner="octo-org",
         github_owner_type="org",
@@ -1474,6 +1489,7 @@ def _gh_org_settings():
     return make_settings(
         bitbucket_workspace="",
         bitbucket_token="",
+        github_enabled=True,
         github_token="ghp_test",
         github_owner="octo-org",
         github_owner_type="org",

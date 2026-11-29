@@ -36,7 +36,9 @@ def _sign(secret: str, body: bytes, algo: str = "sha256") -> str:
 @asynccontextmanager
 async def _app(**overrides: object) -> AsyncIterator[tuple[FastAPI, httpx.AsyncClient, list]]:
     """App with Bitbucket + GitHub enabled; handle_webhook calls are recorded, not executed."""
-    settings = make_settings(github_token="ghp_test", github_owner="octo-org", **overrides)
+    settings = make_settings(
+        github_enabled=True, github_token="ghp_test", github_owner="octo-org", **overrides
+    )
     app = create_app(
         settings=settings,
         start_poller=False,
