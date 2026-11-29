@@ -12,7 +12,7 @@ from typing import Any
 from app.bitbucket_client import BitbucketClient
 from app.config import Settings
 from app.database import Database, utc_now_iso
-from app.models import PipelineRun, PipelineStatus, ProviderType, Repository
+from app.models import ACTIVE_STATUSES, PipelineRun, PipelineStatus, ProviderType, Repository
 from app.providers.base import (
     CIProvider,
     ProviderAPIError,
@@ -146,6 +146,17 @@ class PipelinePoller:
         # Strong references: asyncio only keeps weak ones, so an unreferenced task could be
         # garbage-collected mid-flight. stop() cancels everything in this set.
         self._trailing_refresh_tasks: set[asyncio.Task[None]] = set()
+        # Bounded, TTL'd in-memory cache of runs returned by fetch_recent_pipelines_readonly
+        # so clicking a non-first run in the logs drawer keeps its summary strip and run link
+        # without writing to SQLite. Values are (run, monotonic fetch time).
+        self._readonly_runs: dict[tuple[str, str], tuple[PipelineRun, float]] = {}
+        self._max_readonly_runs = 500
+        # One in-flight read-only refresh per repo, shared by concurrent stale lookups.
+        self._readonly_refreshes: dict[str, asyncio.Task[list[PipelineRun]]] = {}
+        # Short-lived memory of read-only fetches that answered 404 (Bitbucket Pipelines
+        # disabled, GitHub repo gone or Actions access lost): repo_key -> (message, expiry).
+        # Avoids re-calling upstream on every drawer open without writing repo state.
+        self._readonly_not_found: dict[str, tuple[str, float]] = {}
 
     def _get_semaphore(self, provider: ProviderType | None) -> asyncio.Semaphore:
         if provider is None:
@@ -268,6 +279,172 @@ class PipelinePoller:
         until = self._rate_limit_until.get(provider)
         return until is not None and now < until
 
+    def _readonly_run_ttl(self, run: PipelineRun) -> float:
+        """Seconds a read-only cached run stays fresh.
+
+        Unfinished runs change status quickly, so they expire on the active poll cadence.
+        Finished runs expire on the idle cadence because GitHub re-runs reuse the run ID.
+        """
+        if run.status in ACTIVE_STATUSES or run.status == PipelineStatus.UNKNOWN:
+            return float(self.settings.poll_interval_active)
+        return float(self.settings.poll_interval_idle)
+
+    def _cache_readonly_runs(self, repo_key: str, runs: list[PipelineRun]) -> None:
+        fetched_at = time.monotonic()
+        for run in runs:
+            key = (repo_key, run.uuid)
+            if key in self._readonly_runs:
+                self._readonly_runs.pop(key)
+            elif len(self._readonly_runs) >= self._max_readonly_runs:
+                self._readonly_runs.pop(next(iter(self._readonly_runs)))
+            self._readonly_runs[key] = (run, fetched_at)
+
+    async def get_readonly_run(
+        self,
+        repo: Repository,
+        pipeline_uuid: str,
+    ) -> PipelineRun | None:
+        """Return a run previously shown by the read-only logs fallback, refreshing it if stale.
+
+        Only runs this worker already fetched via ``fetch_recent_pipelines_readonly`` are
+        eligible, so unknown, old or crafted run IDs never trigger an upstream call. Stale
+        entries are refreshed with one listing per repo shared by concurrent callers; the old
+        entry stays visible to them until that refresh finishes. If the refresh fails or the
+        run is no longer among the most recent runs, the entry is dropped and ``None`` is
+        returned rather than a run with an outdated status.
+        """
+        key = (repo.repo_key, pipeline_uuid)
+        entry = self._readonly_runs.get(key)
+        if entry is None:
+            return None
+        run, fetched_at = entry
+        if time.monotonic() - fetched_at < self._readonly_run_ttl(run):
+            return run
+
+        refresh = self._shared_readonly_refresh(repo)
+        if refresh is None:
+            # Shutting down: don't start new background work or serve a stale status.
+            return None
+        try:
+            await asyncio.shield(refresh)
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if refresh.cancelled() and (current is None or current.cancelling() == 0):
+                # stop() cancelled the shared refresh; this request itself was not cancelled,
+                # so render without a summary instead of failing with CancelledError.
+                return None
+            raise
+        except ProviderAPIError as exc:
+            logger.debug("Read-only refresh of run %s failed: %s", pipeline_uuid, exc)
+            if self._readonly_runs.get(key) is entry:
+                self._readonly_runs.pop(key, None)
+            return None
+        refreshed = self._readonly_runs.get(key)
+        if refreshed is None or refreshed is entry:
+            # The run dropped out of the recent listing; never serve its stale status again.
+            self._readonly_runs.pop(key, None)
+            return None
+        return refreshed[0]
+
+    def _shared_readonly_refresh(
+        self,
+        repo: Repository,
+    ) -> asyncio.Task[list[PipelineRun]] | None:
+        """Return the in-flight read-only refresh for ``repo``, starting one if needed.
+
+        Returns ``None`` once ``stop()`` has begun, so no refresh task outlives shutdown.
+        """
+        task = self._readonly_refreshes.get(repo.repo_key)
+        if task is not None and not task.done():
+            return task
+        if self._stop_event.is_set():
+            return None
+        task = asyncio.create_task(
+            self.fetch_recent_pipelines_readonly(repo, limit=5),
+            name=f"pipeboard-readonly-refresh:{repo.repo_key}",
+        )
+        self._readonly_refreshes[repo.repo_key] = task
+
+        def _done(finished: asyncio.Task[list[PipelineRun]], repo_key: str = repo.repo_key) -> None:
+            if self._readonly_refreshes.get(repo_key) is finished:
+                self._readonly_refreshes.pop(repo_key, None)
+            # Mark the result retrieved so an abandoned refresh never logs
+            # "Task exception was never retrieved".
+            if not finished.cancelled():
+                finished.exception()
+
+        task.add_done_callback(_done)
+        return task
+
+    def _remember_readonly_not_found(self, repo_key: str, message: str) -> None:
+        if (
+            repo_key not in self._readonly_not_found
+            and len(self._readonly_not_found) >= self._max_readonly_runs
+        ):
+            self._readonly_not_found.pop(next(iter(self._readonly_not_found)))
+        expires_at = time.monotonic() + float(self.settings.poll_interval_idle)
+        self._readonly_not_found[repo_key] = (message, expires_at)
+
+    async def fetch_recent_pipelines_readonly(
+        self,
+        repo: Repository,
+        *,
+        limit: int = 5,
+    ) -> list[PipelineRun]:
+        """Fetch recent runs for UI display without writing pipelines or repo poll state.
+
+        Respects the provider's active rate-limit backoff (raising ``ProviderRateLimitError``
+        instead of calling upstream) and its per-provider concurrency semaphore, and records a
+        new backoff window when upstream answers with a rate-limit error. A 404 is remembered
+        in memory for ``poll_interval_idle`` seconds and re-raised without calling upstream.
+        """
+        await self._ensure_rate_limits_restored()
+        provider = self.providers.get(repo.provider)
+        if provider is None:
+            return []
+
+        not_found = self._readonly_not_found.get(repo.repo_key)
+        if not_found is not None:
+            message, expires_at = not_found
+            if time.monotonic() < expires_at:
+                raise ProviderNotFoundError(message, status_code=404, provider=repo.provider)
+            self._readonly_not_found.pop(repo.repo_key, None)
+
+        now = datetime.now(UTC)
+        if self._is_rate_limited(repo.provider, now):
+            until = self._rate_limit_until.get(repo.provider)
+            retry_after = max(1.0, (until - now).total_seconds()) if until else None
+            raise ProviderRateLimitError(
+                f"{provider.display_name} API rate limit active; try again shortly.",
+                retry_after=retry_after,
+                provider=repo.provider,
+            )
+
+        async with self._get_semaphore(repo.provider):
+            now = datetime.now(UTC)
+            if self._is_rate_limited(repo.provider, now):
+                until = self._rate_limit_until.get(repo.provider)
+                retry_after = max(1.0, (until - now).total_seconds()) if until else None
+                raise ProviderRateLimitError(
+                    f"{provider.display_name} API rate limit active; try again shortly.",
+                    retry_after=retry_after,
+                    provider=repo.provider,
+                )
+            try:
+                runs = await provider.list_pipelines(repo, limit=limit)
+            except ProviderRateLimitError as exc:
+                # Start the shared backoff so the poller and later drawer opens stop
+                # calling upstream for the reset window, like every other upstream path.
+                await self.record_rate_limit(_retry_delay(exc), provider=repo.provider)
+                raise
+            except ProviderNotFoundError as exc:
+                # Remember the 404 for the idle interval so repeated drawer opens don't
+                # re-call upstream (the poller's refresh_repo still updates has_pipelines).
+                self._remember_readonly_not_found(repo.repo_key, exc.message)
+                raise
+            self._cache_readonly_runs(repo.repo_key, runs)
+            return runs
+
     def start(self) -> None:
         """Start the background polling loop task."""
         if self._task is not None and not self._task.done():
@@ -296,6 +473,13 @@ class PipelinePoller:
             await asyncio.gather(*trailing, return_exceptions=True)
         self._trailing_refresh_tasks.clear()
         self._webhook_pending_probe.clear()
+
+        readonly_refreshes = list(self._readonly_refreshes.values())
+        for task in readonly_refreshes:
+            task.cancel()
+        if readonly_refreshes:
+            await asyncio.gather(*readonly_refreshes, return_exceptions=True)
+        self._readonly_refreshes.clear()
 
     async def _run_loop(self) -> None:
         """Restore persisted backoff windows and run independent per-provider polling loops."""

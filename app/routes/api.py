@@ -10,6 +10,7 @@ from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse, PlainTextResponse
+from pydantic import ValidationError
 
 from app.config import Settings
 from app.database import Database
@@ -41,8 +42,46 @@ async def _parse_trigger_request(request: Request) -> TriggerPipelineRequest:
     """Accept either JSON body or HTMX form-encoded trigger submissions."""
     content_type = request.headers.get("content-type", "").lower()
     if "application/json" in content_type:
-        payload = await request.json()
-        return TriggerPipelineRequest.model_validate(payload)
+        try:
+            payload = await request.json()
+        except RecursionError as exc:
+            # json.loads raises RecursionError (not JSONDecodeError) on very deep nesting.
+            raise HTTPException(
+                status_code=422,
+                detail="Invalid JSON body: nesting too deep.",
+            ) from exc
+        except (json.JSONDecodeError, ValueError) as exc:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Invalid JSON body: {exc}",
+            ) from exc
+        if not isinstance(payload, dict):
+            raise HTTPException(
+                status_code=422,
+                detail="JSON trigger body must be an object.",
+            )
+        try:
+            parsed = TriggerPipelineRequest.model_validate(payload)
+        except ValidationError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail=json.loads(exc.json(include_url=False, include_input=False)),
+            ) from exc
+        parsed.branch = parsed.branch.strip()
+        if not parsed.branch:
+            raise HTTPException(
+                status_code=422,
+                detail="Branch is required to trigger a pipeline.",
+            )
+        if parsed.custom_pipeline is not None:
+            parsed.custom_pipeline = parsed.custom_pipeline.strip() or None
+        # Match the form path: trim variable keys and drop rows whose key is blank.
+        parsed.variables = [
+            var.model_copy(update={"key": var.key.strip()})
+            for var in parsed.variables
+            if var.key.strip()
+        ]
+        return parsed
 
     form = await request.form()
     branch = str(form.get("branch") or "").strip()
@@ -65,7 +104,7 @@ async def _parse_trigger_request(request: Request) -> TriggerPipelineRequest:
 
     if not branch:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=422,
             detail="Branch is required to trigger a pipeline.",
         )
 
@@ -246,7 +285,34 @@ async def trigger_pipeline(
 
     if _is_htmx(request):
         display_repo = repo.full_name or repo.slug
-        label = trigger_req.custom_pipeline or trigger_req.branch
+        workflow_id = (trigger_req.custom_pipeline or "").strip()
+        resolved_name: str | None = None
+        if workflow_id:
+            cached_fn = getattr(provider, "get_cached_workflow_name", None)
+            if callable(cached_fn):
+                resolved_name = cached_fn(
+                    repo.repo_key, workflow_id, branch=trigger_req.branch.strip()
+                )
+            if not resolved_name:
+                # The dispatch already succeeded: a failing name lookup (e.g. SQLite busy or
+                # closing) must only degrade the toast label, never turn this into a 500 that
+                # leaves the modal open and invites a duplicate dispatch.
+                try:
+                    resolved_name = await db.get_workflow_name(repo.repo_key, workflow_id)
+                except Exception as exc:
+                    logger.warning(
+                        "Workflow name lookup for %s/%s failed after dispatch: %s",
+                        repo.repo_key,
+                        workflow_id,
+                        exc,
+                    )
+                    resolved_name = None
+        workflow_label = resolved_name or workflow_id
+        branch_label = trigger_req.branch.strip()
+        if workflow_label and branch_label:
+            label = f"{workflow_label} · {branch_label}"
+        else:
+            label = workflow_label or branch_label
         return Response(
             status_code=status.HTTP_204_NO_CONTENT,
             headers={

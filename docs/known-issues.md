@@ -77,14 +77,14 @@ findings are kept under [Resolved history](#resolved-history).
 | PB-021 | Job logs are fully buffered in memory, and the output exceeds `max_bytes` | GitHub provider | Fixed (Batch 5) |
 | PB-022 | Unvalidated JSON/base64 raise non-`ProviderAPIError` exceptions | GitHub provider | Fixed (Batch 5) |
 | PB-023 | YAML 1.1 coercion corrupts choice options and defaults (`yes` → `true`) | Workflow parser | Fixed (Batch 1) |
-| PB-024 | Malformed JSON trigger body returns 500 | Routes | Open |
+| PB-024 | Malformed JSON trigger body returns 500 | Routes | Fixed (Batch 6) |
 | PB-025 | Bitbucket webhook: non-object payload returns 500, and the payload workspace is ignored | Webhooks | Fixed (Batch 3) |
 | PB-026 | Webhook request body size is unbounded | Webhooks / Security | Fixed (Batch 3) |
 | PB-027 ✔︎ | GitHub webhook accepts `sha1=` inside `X-Hub-Signature-256` | Webhooks / Security | Fixed (Batch 3) |
 | PB-028 | `/docs`, `/redoc` and `/openapi.json` bypass Basic Auth | Security | Fixed (Batch 3) |
 | PB-029 | A stale cached repo from a disabled provider causes a permanent 409 on bare slugs | Routes / Database | Fixed (Batch 4) |
 | PB-030 | CSRF check returns 403 behind reverse proxies that rewrite `Host` | Security / Deployment | Fixed (Batch 3) |
-| PB-031 | `%2F` in GitHub repo URLs returns 404 behind Apache's default config | Deployment | Open |
+| PB-031 | `%2F` in GitHub repo URLs returns 404 behind Apache's default config | Deployment | Fixed (Batch 6) |
 | PB-032 | `upsert_pipelines` does not roll back on failure | Database | Fixed (Batch 5) |
 | PB-033 | Migration check runs outside the write transaction (multi-worker race) | Database | Fixed (Batch 5) |
 | PB-034 | Uncached GitHub routes can read any public repo when `GITHUB_OWNER` is empty | Routes / Scope | Fixed (Batch 4) |
@@ -97,9 +97,9 @@ findings are kept under [Resolved history](#resolved-history).
 | ID | Finding | Area | Status |
 |----|---------|------|--------|
 | PB-037 | `ref_type` is always `branch`, even for tag-push runs | GitHub provider | Fixed (Batch 5) |
-| PB-038 | `GET .../logs-modal` changes state (refresh + DB write) | Routes | Open |
+| PB-038 | `GET .../logs-modal` changes state (refresh + DB write) | Routes | Fixed (Batch 6) |
 | PB-039 | Run/job/step IDs in paths are not validated (`..` is accepted) | Providers | Fixed (Batch 5) |
-| PB-040 | The dispatch toast shows the workflow ID instead of its name | Routes / UI | Open |
+| PB-040 | The dispatch toast shows the workflow ID instead of its name | Routes / UI | Fixed (Batch 6) |
 | PB-041 | The `PipelineRun` validator builds `github:<slug>` without the owner when `repo_key` is omitted | Models | Fixed (Batch 5) |
 | PB-042 | `list_branches` / `probe_has_pipelines` silently cap pagination (400 branches) | GitHub provider | Fixed (Batch 5) |
 
@@ -109,14 +109,14 @@ findings are kept under [Resolved history](#resolved-history).
 |----|-----------|------|--------|
 | DOC-01 | "Verifies `X-Hub-Signature-256` on every delivery" is false without a secret | `README.md:181` | Fixed (Batch 3) |
 | DOC-02 | "All UI/API routes protected, only `/health` open" is false | `README.md:17`, `README.md:146` | Fixed (Batch 3) |
-| DOC-03 | The API budget paragraph understates the cost and says webhooks reduce polling | `README.md:125` | Open |
-| DOC-04 | The poller is described as "three-tier" | `README.md:15` | Open |
-| DOC-05 | The Repository Access Token 403 is stated as fact but was never verified | `README.md:84` | Open |
+| DOC-03 | The API budget paragraph understates the cost and says webhooks reduce polling | `README.md:125` | Fixed (Batch 6) |
+| DOC-04 | The poller is described as "three-tier" | `README.md:15` | Fixed (Batch 6) |
+| DOC-05 | The Repository Access Token 403 is stated as fact but was never verified | `README.md:84` | Fixed (Batch 6) |
 | DOC-06 | `BITBUCKET_API_BASE` is undocumented | `README.md`, `.env.example` | Fixed (Batch 4) |
 | DOC-07 | "Leave a provider's variables empty to disable it" breaks startup | `.env.example:7`, `README.md:34` | Fixed (Batch 4) |
 | DOC-08 | The upgrade note says no configuration changes are required | `README.md:44` | Fixed (Batch 4) |
 | DOC-09 | The plan says "SHA-1-only signatures → 401" | `docs/github-actions-plan.md` (Phase 5) | Fixed (Batch 3) |
-| DOC-10 | The plan says `docker compose build` was not run (now verified) | `docs/github-actions-plan.md` (Phase 5 follow-ups) | Open |
+| DOC-10 | The plan says `docker compose build` was not run (now verified) | `docs/github-actions-plan.md` (Phase 5 follow-ups) | Fixed (Batch 6) |
 | DOC-11 | Phase 1/2 spec claims overstate the pagination, redirect and truncation behaviour | `docs/github-actions-plan.md` (Phases 1–2) | Fixed (Batch 5) |
 
 ---
@@ -701,6 +701,13 @@ findings are kept under [Resolved history](#resolved-history).
   return 500, while the form path returns 422.
 - **Fix direction:** Catch `JSONDecodeError` / `ValidationError` and return
   422.
+- **Resolution (Batch 6):** `_parse_trigger_request` catches invalid JSON
+  (`JSONDecodeError`/`ValueError`), rejects non-object JSON payloads and
+  whitespace-only branches, and wraps `pydantic.ValidationError` into HTTP
+  `422 Unprocessable Entity` (without echoing submitted input values). Valid
+  JSON payloads are normalised like the form path: branch, workflow ID and
+  variable keys are trimmed, and blank-key variables are dropped. Regression test:
+  `test_trigger_malformed_json_bodies_return_422`.
 
 ### PB-025. Bitbucket webhook: non-object payload returns 500, and the payload workspace is ignored
 
@@ -816,6 +823,16 @@ findings are kept under [Resolved history](#resolved-history).
   use `{repo_key:path}`, so a raw `/` would work.
 - **Fix direction:** Leave `/` unencoded in `urlencode_path` for repo keys, or
   document `AllowEncodedSlashes NoDecode`.
+- **Resolution (Batch 6):** Added the `urlencode_repo_key` Jinja filter
+  (`quote(..., safe="/")`) and applied it to all `{repo_key:path}` template
+  URLs (`pipeline_rows.html`, `trigger_modal.html`, `logs_modal.html`,
+  `logs_steps.html`, `step_log.html`) so GitHub URLs render as
+  `github%3Aowner/repo` without `%2F`, while keeping `urlencode_path`
+  (`safe=""`) for query params and UUID segments. Removed
+  `AllowEncodedSlashes NoDecode` and `nocanon` from the README's Apache
+  example. Regression tests:
+  `test_urlencode_repo_key_preserves_slash_and_encodes_colon`,
+  `test_github_rendered_action_urls_preserve_slash_without_percent_2f`.
 
 ### PB-032. `upsert_pipelines` does not roll back on failure
 
@@ -931,6 +948,36 @@ findings are kept under [Resolved history](#resolved-history).
 - **PB-038:** `app/routes/ui.py:295-297`. `GET .../logs-modal` calls
   `poller.refresh_repo` when no runs are cached, which makes upstream calls and
   writes to the DB.
+  *Fixed (Batch 6): `logs_modal` skips upstream calls when
+  `repo.has_pipelines is False`, treats a Bitbucket 404 (Pipelines disabled) as
+  the empty state while surfacing a GitHub 404 (repo gone or token lost Actions
+  access) as an error, and otherwise falls back to
+  `poller.fetch_recent_pipelines_readonly(repo, limit=5)`. That fetch respects
+  the provider's rate-limit backoff and concurrency semaphore, records a new
+  backoff window when upstream rate-limits it, and makes no pipeline or repo
+  poll-state writes. A 404 from that fetch is remembered in memory for
+  `poll_interval_idle` seconds, so repeated drawer opens cost one upstream call
+  per interval; the background poller's `refresh_repo` still records
+  `has_pipelines` as before. Fetched runs are cached in memory with a TTL
+  (active poll interval for unfinished runs, idle interval for finished ones) so
+  selecting non-first runs in `logs_steps_partial` keeps their summary strip and
+  run link. Stale entries are refreshed with one listing per repo shared by
+  concurrent requests, and stay visible until that refresh finishes; run IDs
+  this worker never showed render without a summary rather than costing an
+  upstream listing. Other `ProviderAPIError`s surface as `runs_error`.
+  **Known limitation:** the run cache and 404 memory are per process. With
+  several workers (`uvicorn --workers N`) and no runs in SQLite yet, a run
+  click served by a different worker than the drawer shows the steps without
+  the summary strip or external run link until the poller has stored the runs.
+  Regression tests:
+  `test_logs_modal_is_read_only_without_db_writes_when_cache_empty`,
+  `test_logs_modal_respects_rate_limit_backoff_and_disabled_pipelines`,
+  `test_logs_modal_readonly_second_run_keeps_summary_and_run_link`,
+  `test_logs_modal_github_404_is_surfaced_not_empty_state`,
+  `test_readonly_fetch_records_backoff_on_upstream_rate_limit`,
+  `test_readonly_fetch_remembers_404_for_idle_interval`,
+  `test_get_readonly_run_ttl_refresh_and_unknown_ids`,
+  `test_get_readonly_run_shares_one_refresh_and_keeps_entry_until_done`.*
 - **PB-039:** `app/providers/github.py:141-147`, `app/bitbucket_client.py:447`,
   `:480`. `quote(..., safe='')` leaves `..` unchanged. For example,
   `step_uuid=..` builds `/repos/o/r/actions/logs`. This stays inside the same
@@ -942,6 +989,18 @@ findings are kept under [Resolved history](#resolved-history).
   `test_bitbucket_rejects_path_traversal_in_pipeline_and_step_uuids`.*
 - **PB-040:** `app/routes/api.py:248`. The dispatch toast reads "…(101);
   refreshing shortly." Show the workflow name and branch instead.
+  *Fixed (Batch 6): `GitHubProvider` caches workflow ID/path → canonical name
+  entries whenever `_list_workflows` runs (merging on truncated probe pages so
+  repos with >200 workflows keep earlier entries), and also caches the
+  branch-specific name the trigger modal showed (the workflow file's `name:` on
+  the selected ref). The HTMX dispatch toast resolves the name locally — the
+  branch-specific name first, then the canonical name, then SQLite's `pipelines` table —
+  without blocking the `204` response on upstream calls — formatting it as
+  `Workflow dispatch queued on owner/repo (Workflow · branch); refreshing shortly.`
+  (falling back to the workflow ID on a miss, never trusting client-supplied
+  labels). Regression tests:
+  `test_github_dispatch_toast_shows_workflow_name_and_branch`,
+  `test_cached_workflow_name_prefers_branch_specific_modal_name`.*
 - **PB-041:** `app/models.py:137-141`. The `PipelineRun` validator calls
   `make_repo_key(provider, repo_slug)` without `full_name`, so a GitHub run
   built without `repo_key` gets `github:web`. This is latent today because
@@ -972,10 +1031,21 @@ findings are kept under [Resolved history](#resolved-history).
     exceed 5,000/h, and each active repo adds about 240/h.
   - Webhooks add requests rather than reducing polling (PB-009, PB-010).
   - "Backs off automatically" is weakened by PB-003.
+  *Fixed (Batch 6): rewrote the README API Budget paragraph with accurate
+  measured request rates (`~1 + N` per idle interval, ~2,000/h for 100 idle
+  repos, ~250 idle repos approaching 5,000/h, ~240/h per active repo), full
+  reset-window backoff, and noted that webhooks deliver faster updates rather
+  than eliminating polling.*
 - **DOC-04** (`README.md:15`): The poller has two tiers plus an hourly
   re-probe, not three.
+  *Fixed (Batch 6): updated README feature bullet to describe the two-tier
+  (active/idle) poller with hourly re-probing and primary/secondary rate-limit
+  backoff.*
 - **DOC-05** (`README.md:84`): The plan's follow-ups mark the Repository Access
   Token discovery 403 as unverified. Verify it or soften the wording.
+  *Fixed (Batch 6): softened the README Repository Access Token note to explain
+  that workspace repository enumeration requires workspace/user-level access
+  without stating an unverified `403 Forbidden` status code as tested fact.*
 - **DOC-06:** `BITBUCKET_API_BASE` (`app/config.py:43`) is missing from the
   README configuration table and `.env.example`. It was also missing on
   `main`.
@@ -996,6 +1066,8 @@ findings are kept under [Resolved history](#resolved-history).
   rejected.*
 - **DOC-10** (`docs/github-actions-plan.md`, "Not covered / follow-ups"):
   `docker compose build` now succeeds and the container starts (2026-11-28).
+  *Fixed (Batch 6): marked `docker compose build` as verified in
+  `docs/github-actions-plan.md`.*
 - **DOC-11** (`docs/github-actions-plan.md`, Phases 1–2):
   - Pagination validates only netloc (PB-019).
   - Log redirects cover 301/303/308 too, and auth is stripped even on
@@ -1013,7 +1085,7 @@ findings are kept under [Resolved history](#resolved-history).
 ## Test gaps
 
 All recorded test gaps from the 2026-11-28 review have been covered with
-regression tests across Batches 1–5.
+regression tests across Batches 1–6.
 
 ## Verified sound (2026-11-28)
 

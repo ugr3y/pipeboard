@@ -17,7 +17,7 @@ from app.models import PipelineRun, PipelineStatus, ProviderType, Repository
 from tests.conftest import make_settings
 from tests.test_routes import _mock_bitbucket_transport, _mock_github_transport
 
-GH_KEY = "github%3Aocto-org%2Fsvc-api"
+GH_KEY = "github%3Aocto-org/svc-api"
 BB_KEY = "bitbucket%3Aapi-service"
 
 BB_REPO = Repository(
@@ -338,7 +338,7 @@ async def test_github_trigger_modal_requires_workflow_and_renders_typed_inputs()
         assert 'data-supports-secured="false"' in html
         assert re.search(r'<select\s+id="custom-pipeline-select"[^>]*required', html, re.DOTALL)
         # Single dispatchable workflow is preselected by ID
-        assert re.search(r'<option value="101"\s+selected>', html)
+        assert re.search(r'<option value="101"[^>]*\bselected\b', html)
         assert "deploy.yml" in html
 
         match = re.search(
@@ -389,7 +389,7 @@ async def test_bitbucket_trigger_modal_keeps_existing_ux():
             f"/partials/repos/{BB_KEY}/trigger-modal",
             params={"branch": "main", "custom_pipeline": "deploy"},
         )
-        assert re.search(r'<option value="deploy"\s+selected>', preselected.text)
+        assert re.search(r'<option value="deploy"[^>]*\bselected\b', preselected.text)
 
 
 # ---------------------------------------------------------------------------
@@ -1068,3 +1068,301 @@ process.stdout.write(JSON.stringify(prefilled));
         "tag": {"tag": "INPUT", "type": "text", "value": "v1.0.0"},
         "note": {"tag": "INPUT", "type": "text", "value": ""},
     }
+
+
+def test_urlencode_repo_key_preserves_slash_and_encodes_colon():
+    """PB-031: urlencode_repo_key leaves / unencoded while encoding : and special chars."""
+    from app.templating import urlencode_path, urlencode_repo_key
+
+    assert urlencode_repo_key("github:octo-org/svc-api") == "github%3Aocto-org/svc-api"
+    assert urlencode_repo_key("bitbucket:api-service") == "bitbucket%3Aapi-service"
+    assert urlencode_repo_key("github:octo-org/my repo#1") == "github%3Aocto-org/my%20repo%231"
+    # urlencode_path still encodes slashes for query params and single path segments.
+    assert urlencode_path("github:octo-org/svc-api") == "github%3Aocto-org%2Fsvc-api"
+
+
+@pytest.mark.asyncio
+async def test_github_rendered_action_urls_preserve_slash_without_percent_2f():
+    """PB-031: rendered GitHub HTMX URLs use github%3Aowner/repo (no %2F) and route cleanly."""
+    running_transport = _github_job_transport(
+        job_status="in_progress", completed_at=None, log_status=404
+    )
+    async with _client(
+        _github_settings(),
+        repos=[GH_REPO],
+        runs=[_gh_run()],
+        github_transport=running_transport,
+    ) as (client, _):
+        dashboard = (await client.get("/")).text
+        logs_modal = (await client.get(f"/partials/repos/{GH_KEY}/logs-modal")).text
+        logs_steps = (await client.get(f"/partials/repos/{GH_KEY}/pipelines/gh%3A9001/steps")).text
+        step_log = (
+            await client.get(
+                f"/partials/repos/{GH_KEY}/pipelines/gh%3A9001/steps/7001/log",
+                params={"step_name": "build-and-test", "active": "true"},
+            )
+        ).text
+
+    async with _client(_github_settings(), repos=[GH_REPO], runs=[_gh_run()]) as (client, _):
+        trigger_modal = (await client.get(f"/partials/repos/{GH_KEY}/trigger-modal")).text
+        # Legacy %2F-encoded URLs still resolve cleanly alongside raw /.
+        legacy_modal = await client.get(
+            "/partials/repos/github%3Aocto-org%2Fsvc-api/logs-modal"
+        )
+        assert legacy_modal.status_code == 200
+
+    for html in (dashboard, trigger_modal, logs_modal, logs_steps, step_log):
+        assert "github%3Aocto-org/svc-api" in html
+        assert "github%3Aocto-org%2Fsvc-api" not in html
+
+
+@pytest.mark.asyncio
+async def test_logs_modal_is_read_only_without_db_writes_when_cache_empty(monkeypatch):
+    """PB-038: GET .../logs-modal performs a read-only upstream fetch and zero DB writes."""
+    async with _client(_github_settings(), repos=[GH_REPO]) as (client, app):
+        async def _forbid_refresh(*args: object, **kwargs: object) -> object:
+            raise AssertionError("GET logs-modal must not call poller.refresh_repo")
+
+        monkeypatch.setattr(app.state.poller, "refresh_repo", _forbid_refresh)  # type: ignore[attr-defined]
+
+        resp = await client.get(f"/partials/repos/{GH_KEY}/logs-modal")
+        assert resp.status_code == 200
+        assert "Run #42" in resp.text
+        assert "build-and-test" in resp.text
+
+        # Zero DB writes: pipelines table remains empty and repo poll state is untouched.
+        cached_runs = await app.state.db.get_recent_pipelines(GH_REPO.repo_key, limit=5)  # type: ignore[attr-defined]
+        assert cached_runs == []
+        cached_repo = await app.state.db.get_repository(GH_REPO.repo_key)  # type: ignore[attr-defined]
+        assert cached_repo is not None
+        assert cached_repo.last_polled_at is None
+        assert cached_repo.is_active_run is False
+
+    # Upstream error while listing runs is surfaced cleanly instead of 500 or misleading empty copy.
+    def failing_runs(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/repos/octo-org/svc-api/actions/runs":
+            return httpx.Response(503, json={"message": "GitHub temporarily unavailable"})
+        return httpx.Response(404)
+
+    async with _client(
+        _github_settings(),
+        repos=[GH_REPO],
+        github_transport=httpx.MockTransport(failing_runs),
+    ) as (client, _):
+        err_resp = await client.get(f"/partials/repos/{GH_KEY}/logs-modal")
+        assert err_resp.status_code == 200
+        assert "Failed to load recent workflow runs:" in err_resp.text
+        assert "No recent workflow runs found" not in err_resp.text
+
+
+@pytest.mark.asyncio
+async def test_logs_modal_respects_rate_limit_backoff_and_disabled_pipelines():
+    """PR #5 review: logs-modal fallback skips rate-limited providers, obeys concurrency,
+    and skips upstream calls when repo.has_pipelines is False."""
+    import asyncio
+
+    upstream_calls: list[str] = []
+
+    def recording_handler(request: httpx.Request) -> httpx.Response:
+        upstream_calls.append(request.url.path)
+        return _mock_github_transport().handle_request(request)
+
+    # 1. Rate-limited provider: zero upstream calls, clear rate-limit message in drawer.
+    async with _client(
+        _github_settings(),
+        repos=[GH_REPO],
+        github_transport=httpx.MockTransport(recording_handler),
+    ) as (client, app):
+        await app.state.poller.record_rate_limit(300.0, provider=ProviderType.GITHUB)  # type: ignore[attr-defined]
+        resp = await client.get(f"/partials/repos/{GH_KEY}/logs-modal")
+        assert resp.status_code == 200
+        assert upstream_calls == []
+        assert "rate limit" in resp.text.lower()
+        assert "No recent workflow runs found" not in resp.text
+
+    # 2. Repo with has_pipelines=False: skip upstream fallback, render normal empty state.
+    disabled_bb = BB_REPO.model_copy(update={"has_pipelines": False})
+    bb_calls: list[str] = []
+
+    def bb_fail_if_called(request: httpx.Request) -> httpx.Response:
+        bb_calls.append(request.url.path)
+        return httpx.Response(404, json={"error": {"message": "Pipelines not enabled"}})
+
+    async with _client(
+        make_settings(),
+        repos=[disabled_bb],
+        bitbucket_transport=httpx.MockTransport(bb_fail_if_called),
+    ) as (client, _):
+        resp = await client.get(f"/partials/repos/{BB_KEY}/logs-modal")
+        assert resp.status_code == 200
+        assert bb_calls == []
+        assert "No recent pipeline runs found" in resp.text
+        assert "Failed to load recent pipeline runs" not in resp.text
+
+    # 2b. Unprobed Bitbucket repo (has_pipelines=None) returning 404 renders empty state, not error.
+    unprobed_bb = BB_REPO.model_copy(update={"has_pipelines": None})
+    bb_calls.clear()
+    async with _client(
+        make_settings(),
+        repos=[unprobed_bb],
+        bitbucket_transport=httpx.MockTransport(bb_fail_if_called),
+    ) as (client, _):
+        resp = await client.get(f"/partials/repos/{BB_KEY}/logs-modal")
+        assert resp.status_code == 200
+        assert bb_calls  # attempted once since unprobed
+        assert "No recent pipeline runs found" in resp.text
+        assert "Failed to load recent pipeline runs" not in resp.text
+
+    # 3. Concurrency semaphore: fallback waits while all provider slots are held.
+    async with _client(
+        _github_settings(),
+        repos=[GH_REPO],
+        github_transport=httpx.MockTransport(recording_handler),
+    ) as (client, app):
+        upstream_calls.clear()
+        poller = app.state.poller  # type: ignore[attr-defined]
+        sem = poller._get_semaphore(ProviderType.GITHUB)
+        # Drain every slot in the provider semaphore.
+        acquired = 0
+        while not sem.locked():
+            await sem.acquire()
+            acquired += 1
+        try:
+            task = asyncio.create_task(client.get(f"/partials/repos/{GH_KEY}/logs-modal"))
+            await asyncio.sleep(0.05)
+            assert not task.done()
+            assert upstream_calls == []
+        finally:
+            for _ in range(acquired):
+                sem.release()
+        resp = await task
+        assert resp.status_code == 200
+        assert "/repos/octo-org/svc-api/actions/runs" in upstream_calls
+
+
+@pytest.mark.asyncio
+async def test_logs_modal_readonly_second_run_keeps_summary_and_run_link():
+    """PR #5 review 2: selecting a non-first run from the read-only logs fallback preserves
+    its summary strip and external run link without writing to SQLite."""
+    run_list_calls = 0
+
+    def two_runs_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal run_list_calls
+        if request.url.path == "/repos/octo-org/svc-api/actions/runs":
+            run_list_calls += 1
+            return httpx.Response(
+                200,
+                json={
+                    "workflow_runs": [
+                        {
+                            "id": 9001,
+                            "run_number": 42,
+                            "workflow_id": 101,
+                            "name": "Deploy Service",
+                            "status": "completed",
+                            "conclusion": "success",
+                            "event": "push",
+                            "head_branch": "main",
+                            "head_sha": "deadbeef1234",
+                            "head_commit": {"message": "Latest commit"},
+                            "html_url": "https://github.com/octo-org/svc-api/actions/runs/9001",
+                            "created_at": "2026-11-28T10:00:00Z",
+                            "updated_at": "2026-11-28T10:01:00Z",
+                        },
+                        {
+                            "id": 9000,
+                            "run_number": 41,
+                            "workflow_id": 101,
+                            "name": "Deploy Service",
+                            "status": "completed",
+                            "conclusion": "failure",
+                            "event": "push",
+                            "head_branch": "release",
+                            "head_sha": "cafebabe5678",
+                            "head_commit": {"message": "Fix release"},
+                            "html_url": "https://github.com/octo-org/svc-api/actions/runs/9000",
+                            "created_at": "2026-11-28T09:00:00Z",
+                            "updated_at": "2026-11-28T09:01:00Z",
+                        },
+                    ]
+                },
+            )
+        if request.url.path in (
+            "/repos/octo-org/svc-api/actions/runs/9001/jobs",
+            "/repos/octo-org/svc-api/actions/runs/9000/jobs",
+        ):
+            return httpx.Response(
+                200,
+                json={
+                    "jobs": [
+                        {
+                            "id": 7001,
+                            "name": "build-and-test",
+                            "status": "completed",
+                            "conclusion": "success",
+                            "started_at": "2026-11-28T09:00:05Z",
+                            "completed_at": "2026-11-28T09:00:55Z",
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
+    async with _client(
+        _github_settings(),
+        repos=[GH_REPO],
+        github_transport=httpx.MockTransport(two_runs_handler),
+    ) as (client, app):
+        modal = await client.get(f"/partials/repos/{GH_KEY}/logs-modal")
+        assert modal.status_code == 200
+        assert run_list_calls == 1
+        assert await app.state.db.get_recent_pipelines(GH_REPO.repo_key, limit=5) == []  # type: ignore[attr-defined]
+
+        # Clicking the 2nd run serves its summary + run link from the readonly cache
+        # (0 extra runs calls).
+        steps = await client.get(f"/partials/repos/{GH_KEY}/pipelines/gh%3A9000/steps")
+        assert steps.status_code == 200
+        assert run_list_calls == 1
+        assert "Run #41" in steps.text
+        assert "release" in steps.text
+        assert "Fix release" in steps.text
+        assert 'href="https://github.com/octo-org/svc-api/actions/runs/9000"' in steps.text
+
+        # PR #5 review 3: run IDs this worker never showed (another worker, older runs,
+        # crafted IDs) cost no runs listing; steps still render, without a summary strip.
+        app.state.poller._readonly_runs.clear()  # type: ignore[attr-defined]
+        cold_steps = await client.get(f"/partials/repos/{GH_KEY}/pipelines/gh%3A9000/steps")
+        assert cold_steps.status_code == 200
+        assert run_list_calls == 1
+        assert "build-and-test" in cold_steps.text
+        assert "Run #41" not in cold_steps.text
+        unknown = await client.get(f"/partials/repos/{GH_KEY}/pipelines/gh%3A123456/steps")
+        assert unknown.status_code == 200
+        assert run_list_calls == 1
+        assert await app.state.db.get_recent_pipelines(GH_REPO.repo_key, limit=5) == []  # type: ignore[attr-defined]
+
+
+@pytest.mark.asyncio
+async def test_logs_modal_github_404_is_surfaced_not_empty_state():
+    """PR #5 review 3: on GitHub a 404 listing runs means the repo is gone or the token lost
+    Actions access, so the drawer shows the error instead of "No recent workflow runs"."""
+
+    runs_calls = 0
+
+    def gh_404(request: httpx.Request) -> httpx.Response:
+        nonlocal runs_calls
+        if request.url.path == "/repos/octo-org/svc-api/actions/runs":
+            runs_calls += 1
+        return httpx.Response(404, json={"message": "Not Found"})
+
+    async with _client(
+        _github_settings(),
+        repos=[GH_REPO],
+        github_transport=httpx.MockTransport(gh_404),
+    ) as (client, _app):
+        for _ in range(3):
+            modal = await client.get(f"/partials/repos/{GH_KEY}/logs-modal")
+            assert modal.status_code == 200
+            assert "Failed to load" in modal.text
+        # PR #5 review 4: the 404 is remembered, so repeated opens cost one upstream call.
+        assert runs_calls == 1

@@ -1696,3 +1696,141 @@ async def test_malformed_run_and_job_fields_and_non_error_statuses_normalize_to_
             with pytest.raises(GitHubAPIError) as exc_info:
                 await prov.list_steps(repo, "gh:10")
             assert exc_info.value.status_code == 502
+
+
+@pytest.mark.asyncio
+async def test_truncated_workflow_probe_preserves_previously_cached_workflow_names():
+    """PR #5 review 2: truncated 2-page probe_has_pipelines merges into the workflow-name
+    cache instead of dropping workflows cached earlier from page 3+."""
+    repo = make_repo()
+
+    base_url = "https://api.github.com/repos/octo-org/web-app/actions/workflows"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        page = request.url.params.get("page", "1")
+        if page == "1":
+            return httpx.Response(
+                200,
+                json={
+                    "workflows": [
+                        {
+                            "id": 101,
+                            "name": "CI",
+                            "path": ".github/workflows/ci.yml",
+                            "state": "active",
+                        }
+                    ]
+                },
+                headers={"Link": f'<{base_url}?per_page=100&page=2>; rel="next"'},
+            )
+        if page == "2":
+            return httpx.Response(
+                200,
+                json={
+                    "workflows": [
+                        {
+                            "id": 202,
+                            "name": "Deploy",
+                            "path": ".github/workflows/deploy.yml",
+                            "state": "active",
+                        }
+                    ]
+                },
+                headers={"Link": f'<{base_url}?per_page=100&page=3>; rel="next"'},
+            )
+        return httpx.Response(
+            200,
+            json={
+                "workflows": [
+                    {
+                        "id": 303,
+                        "name": "Release",
+                        "path": ".github/workflows/release.yml",
+                        "state": "active",
+                    }
+                ]
+            },
+        )
+
+    async with GitHubProvider(
+        token="ghp_test", transport=httpx.MockTransport(handler), max_retries=0
+    ) as prov:
+        # Full listing caches all 3 pages including workflow 303.
+        await prov._list_workflows(repo, max_pages=10)
+        assert prov.get_cached_workflow_name(repo.repo_key, "303") == "Release"
+
+        # Truncated probe (max_pages=2) must not drop page-3 workflow 303 from the cache.
+        assert await prov.probe_has_pipelines(repo) is True
+        assert prov.get_cached_workflow_name(repo.repo_key, "101") == "CI"
+        assert prov.get_cached_workflow_name(repo.repo_key, "202") == "Deploy"
+        assert prov.get_cached_workflow_name(repo.repo_key, "303") == "Release"
+
+
+@pytest.mark.asyncio
+async def test_cached_workflow_name_prefers_branch_specific_modal_name():
+    """PR #5 review 4: the dispatch toast uses the workflow name the trigger modal showed for
+    the selected branch (the YAML `name:` on that ref), not the default-branch API name."""
+    repo = make_repo()
+    feature_yaml = "name: Deploy (beta)\non:\n  workflow_dispatch: {}\njobs: {}\n"
+    fail_contents = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/repos/octo-org/svc-api/actions/workflows":
+            return httpx.Response(
+                200,
+                json={
+                    "workflows": [
+                        {
+                            "id": 101,
+                            "name": "Deploy",
+                            "path": ".github/workflows/deploy.yml",
+                            "state": "active",
+                        }
+                    ]
+                },
+            )
+        if request.url.path == "/repos/octo-org/svc-api/contents/.github/workflows/deploy.yml":
+            if fail_contents:
+                return httpx.Response(503, json={"message": "Service unavailable"})
+            assert request.url.params.get("ref") == "feature"
+            return httpx.Response(
+                200,
+                json={
+                    "encoding": "base64",
+                    "content": base64.b64encode(feature_yaml.encode()).decode(),
+                },
+            )
+        return httpx.Response(404)
+
+    async with GitHubProvider(
+        token="ghp_test", transport=httpx.MockTransport(handler), max_retries=0
+    ) as prov:
+        parsed, _ = await prov.get_trigger_metadata(repo, "feature")
+        assert [c.name for c in parsed.custom] == ["Deploy (beta)"]
+
+        assert (
+            prov.get_cached_workflow_name(repo.repo_key, "101", branch="feature")
+            == "Deploy (beta)"
+        )
+        assert (
+            prov.get_cached_workflow_name(
+                repo.repo_key, ".github/workflows/deploy.yml", branch="feature"
+            )
+            == "Deploy (beta)"
+        )
+        assert (
+            prov.get_cached_workflow_name(repo.repo_key, "deploy.yml", branch="feature")
+            == "Deploy (beta)"
+        )
+        # Branches the modal never loaded, or no branch, fall back to the canonical API name.
+        assert prov.get_cached_workflow_name(repo.repo_key, "101", branch="main") == "Deploy"
+        assert prov.get_cached_workflow_name(repo.repo_key, "101") == "Deploy"
+
+        # A transient failure affecting all workflow fetches must not wipe cached branch names.
+        fail_contents = True
+        with pytest.raises(GitHubAPIError):
+            await prov.get_trigger_metadata(repo, "feature")
+        assert (
+            prov.get_cached_workflow_name(repo.repo_key, "101", branch="feature")
+            == "Deploy (beta)"
+        )

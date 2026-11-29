@@ -12,7 +12,7 @@ from app.bitbucket_client import BitbucketClient
 from app.database import Database
 from app.models import PipelineRun, PipelineStatus, ProviderType, Repository
 from app.poller import PipelinePoller
-from app.providers.base import ProviderAPIError, ProviderRateLimitError
+from app.providers.base import ProviderAPIError, ProviderNotFoundError, ProviderRateLimitError
 from app.providers.bitbucket import BitbucketProvider
 from app.providers.github import GitHubProvider
 from tests.conftest import make_settings
@@ -1799,3 +1799,325 @@ async def test_refresh_repo_excludes_paused_and_stale_pending_from_fast_poll(db:
         assert await poller.refresh_repo(repo.repo_key) is True
         updated = await db.get_repository(repo.repo_key)
         assert updated is not None and updated.is_active_run is True
+
+
+_READONLY_GH_REPO = Repository(
+    provider=ProviderType.GITHUB,
+    owner="octo-org",
+    slug="svc-api",
+    name="svc-api",
+    full_name="octo-org/svc-api",
+    has_pipelines=True,
+)
+
+
+def _readonly_run_payload(run_id: int, status: str, conclusion: str | None) -> dict[str, object]:
+    return {
+        "id": run_id,
+        "run_number": run_id - 9000 + 40,
+        "workflow_id": 101,
+        "name": "Deploy Service",
+        "status": status,
+        "conclusion": conclusion,
+        "event": "push",
+        "head_branch": "main",
+        "head_sha": "deadbeef1234",
+        "head_commit": {"message": "Latest commit"},
+        "html_url": f"https://github.com/octo-org/svc-api/actions/runs/{run_id}",
+        "created_at": "2026-11-28T10:00:00Z",
+        "updated_at": "2026-11-28T10:01:00Z",
+    }
+
+
+@pytest.mark.asyncio
+async def test_readonly_fetch_restores_persisted_backoff_without_upstream_call(db: Database):
+    """PR #5 review 2: the read-only fetch restores persisted backoff windows before checking."""
+    future_until = (datetime.now(UTC) + timedelta(minutes=10)).isoformat()
+    await db.set_state("rate_limit_until:github", future_until)
+    upstream_calls = 0
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal upstream_calls
+        upstream_calls += 1
+        return httpx.Response(200, json={"workflow_runs": []})
+
+    async with GitHubProvider(
+        _gh_org_settings(),
+        transport=httpx.MockTransport(handler),
+        max_retries=0,
+    ) as gh:
+        poller = PipelinePoller(_gh_org_settings(), db, {ProviderType.GITHUB: gh})
+        with pytest.raises(ProviderRateLimitError):
+            await poller.fetch_recent_pipelines_readonly(_READONLY_GH_REPO, limit=5)
+    assert upstream_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_readonly_fetch_records_backoff_on_upstream_rate_limit(db: Database):
+    """PR #5 review 3: a rate-limit response to the read-only fetch starts the shared backoff."""
+    upstream_calls = 0
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal upstream_calls
+        upstream_calls += 1
+        return httpx.Response(429, json={"message": "slow down"}, headers={"Retry-After": "120"})
+
+    async with GitHubProvider(
+        _gh_org_settings(),
+        transport=httpx.MockTransport(handler),
+        max_retries=0,
+        base_backoff=0.0,
+    ) as gh:
+        poller = PipelinePoller(_gh_org_settings(), db, {ProviderType.GITHUB: gh})
+        with pytest.raises(ProviderRateLimitError):
+            await poller.fetch_recent_pipelines_readonly(_READONLY_GH_REPO, limit=5)
+        assert upstream_calls == 1
+        assert await db.get_state("rate_limit_until:github") is not None
+
+        # The next read-only fetch is short-circuited by the recorded backoff.
+        with pytest.raises(ProviderRateLimitError):
+            await poller.fetch_recent_pipelines_readonly(_READONLY_GH_REPO, limit=5)
+        assert upstream_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_get_readonly_run_ttl_refresh_and_unknown_ids(db: Database):
+    """PR #5 review 3: read-only cached runs expire (unfinished on the active cadence) and are
+    refreshed at most once; unknown run IDs never trigger an upstream call."""
+    status: dict[str, tuple[str, str | None] | None] = {"value": ("in_progress", None)}
+    upstream_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal upstream_calls
+        upstream_calls += 1
+        if status["value"] is None:
+            return httpx.Response(200, json={"workflow_runs": []})
+        st, concl = status["value"]
+        return httpx.Response(200, json={"workflow_runs": [_readonly_run_payload(9001, st, concl)]})
+
+    async with GitHubProvider(
+        _gh_org_settings(),
+        transport=httpx.MockTransport(handler),
+        max_retries=0,
+    ) as gh:
+        poller = PipelinePoller(_gh_org_settings(), db, {ProviderType.GITHUB: gh})
+        repo = _READONLY_GH_REPO
+
+        def age_cache(seconds: float) -> None:
+            cache = poller._readonly_runs  # type: ignore[attr-defined]
+            for key, (cached_run, fetched_at) in list(cache.items()):
+                cache[key] = (cached_run, fetched_at - seconds)
+
+        await poller.fetch_recent_pipelines_readonly(repo, limit=5)
+        assert upstream_calls == 1
+
+        # Unknown/crafted ID: no upstream call.
+        assert await poller.get_readonly_run(repo, "gh:12345") is None
+        assert upstream_calls == 1
+
+        # Fresh in-progress entry served from memory.
+        run = await poller.get_readonly_run(repo, "gh:9001")
+        assert run is not None and run.status == PipelineStatus.IN_PROGRESS
+        assert upstream_calls == 1
+
+        # Past the active TTL (15s): refreshed once and the new status is returned.
+        status["value"] = ("completed", "success")
+        age_cache(16)
+        run = await poller.get_readonly_run(repo, "gh:9001")
+        assert run is not None and run.status == PipelineStatus.SUCCESSFUL
+        assert upstream_calls == 2
+
+        # Finished runs stay fresh for the idle TTL (180s).
+        age_cache(100)
+        assert await poller.get_readonly_run(repo, "gh:9001") is not None
+        assert upstream_calls == 2
+
+        # Past the idle TTL, and the run has dropped out of the recent list: one refresh,
+        # then None (no stale status), and no further upstream calls for that ID.
+        status["value"] = None
+        age_cache(200)
+        assert await poller.get_readonly_run(repo, "gh:9001") is None
+        assert upstream_calls == 3
+        assert await poller.get_readonly_run(repo, "gh:9001") is None
+        assert upstream_calls == 3
+
+
+@pytest.mark.asyncio
+async def test_readonly_fetch_remembers_404_for_idle_interval(db: Database):
+    """PR #5 review 4: a 404 from the read-only fetch is remembered in memory for the idle
+    interval, so repeated drawer opens don't re-call upstream, without writing repo state."""
+    upstream_calls = 0
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal upstream_calls
+        upstream_calls += 1
+        return httpx.Response(404, json={"message": "Not Found"})
+
+    async with GitHubProvider(
+        _gh_org_settings(),
+        transport=httpx.MockTransport(handler),
+        max_retries=0,
+    ) as gh:
+        poller = PipelinePoller(_gh_org_settings(), db, {ProviderType.GITHUB: gh})
+        repo = _READONLY_GH_REPO
+
+        for _ in range(3):
+            with pytest.raises(ProviderNotFoundError):
+                await poller.fetch_recent_pipelines_readonly(repo, limit=5)
+        assert upstream_calls == 1
+
+        # After the idle interval expires, upstream is asked again.
+        message, expires_at = poller._readonly_not_found[repo.repo_key]  # type: ignore[attr-defined]
+        poller._readonly_not_found[repo.repo_key] = (message, expires_at - 181)  # type: ignore[attr-defined]
+        with pytest.raises(ProviderNotFoundError):
+            await poller.fetch_recent_pipelines_readonly(repo, limit=5)
+        assert upstream_calls == 2
+
+
+@pytest.mark.asyncio
+async def test_get_readonly_run_shares_one_refresh_and_keeps_entry_until_done(db: Database):
+    """PR #5 review 4: concurrent stale lookups for the same repo share one listing, and a
+    second request during the refresh still gets the run (not a missing summary)."""
+    upstream_calls = 0
+    gate = asyncio.Event()
+
+    async def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal upstream_calls
+        upstream_calls += 1
+        if upstream_calls > 1:
+            await gate.wait()
+        return httpx.Response(
+            200,
+            json={
+                "workflow_runs": [
+                    _readonly_run_payload(9001, "completed", "success"),
+                    _readonly_run_payload(9000, "completed", "failure"),
+                ]
+            },
+        )
+
+    async with GitHubProvider(
+        _gh_org_settings(),
+        transport=httpx.MockTransport(handler),
+        max_retries=0,
+    ) as gh:
+        poller = PipelinePoller(_gh_org_settings(), db, {ProviderType.GITHUB: gh})
+        repo = _READONLY_GH_REPO
+        await poller.fetch_recent_pipelines_readonly(repo, limit=5)
+        assert upstream_calls == 1
+
+        cache = poller._readonly_runs  # type: ignore[attr-defined]
+        for key, (cached_run, fetched_at) in list(cache.items()):
+            cache[key] = (cached_run, fetched_at - 181)
+
+        lookups = [
+            asyncio.create_task(poller.get_readonly_run(repo, "gh:9001")),
+            asyncio.create_task(poller.get_readonly_run(repo, "gh:9001")),
+            asyncio.create_task(poller.get_readonly_run(repo, "gh:9000")),
+        ]
+        await asyncio.sleep(0.05)
+        # The stale entries stay in place while the shared refresh is in flight.
+        assert (repo.repo_key, "gh:9001") in cache
+        gate.set()
+        results = await asyncio.gather(*lookups)
+
+        assert upstream_calls == 2
+        assert [r.uuid if r else None for r in results] == ["gh:9001", "gh:9001", "gh:9000"]
+
+
+@pytest.mark.asyncio
+async def test_stop_cancels_in_flight_readonly_refreshes(db: Database):
+    """PipelinePoller.stop() cancels shielded read-only refreshes before resources close."""
+    refresh_started = asyncio.Event()
+    gate = asyncio.Event()
+    calls = 0
+
+    async def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            refresh_started.set()
+            await gate.wait()
+        return httpx.Response(
+            200,
+            json={"workflow_runs": [_readonly_run_payload(9001, "completed", "success")]},
+        )
+
+    async with GitHubProvider(
+        _gh_org_settings(),
+        transport=httpx.MockTransport(handler),
+        max_retries=0,
+    ) as gh:
+        poller = PipelinePoller(_gh_org_settings(), db, {ProviderType.GITHUB: gh})
+        repo = _READONLY_GH_REPO
+        await poller.fetch_recent_pipelines_readonly(repo, limit=5)
+
+        cache = poller._readonly_runs  # type: ignore[attr-defined]
+        cached_run, fetched_at = cache[(repo.repo_key, "gh:9001")]
+        cache[(repo.repo_key, "gh:9001")] = (cached_run, fetched_at - 181)
+
+        caller = asyncio.create_task(poller.get_readonly_run(repo, "gh:9001"))
+        await asyncio.wait_for(refresh_started.wait(), timeout=2.0)
+        # Even if the HTTP caller disconnects, the shielded refresh stays tracked and is
+        # cancelled cleanly by poller.stop().
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+
+        shared_task = poller._readonly_refreshes.get(repo.repo_key)  # type: ignore[attr-defined]
+        assert shared_task is not None and not shared_task.done()
+
+        await poller.stop()
+        assert shared_task.cancelled()
+        assert poller._readonly_refreshes == {}  # type: ignore[attr-defined]
+
+
+@pytest.mark.asyncio
+async def test_readonly_lookup_during_and_after_stop_returns_none(db: Database):
+    """PR #5 review 5: a request waiting on a shared refresh that stop() cancels gets None
+    (no CancelledError), and stale lookups after stop() start no new refresh task."""
+    refresh_started = asyncio.Event()
+    gate = asyncio.Event()
+    calls = 0
+
+    async def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            refresh_started.set()
+            await gate.wait()
+        return httpx.Response(
+            200,
+            json={"workflow_runs": [_readonly_run_payload(9001, "completed", "success")]},
+        )
+
+    async with GitHubProvider(
+        _gh_org_settings(),
+        transport=httpx.MockTransport(handler),
+        max_retries=0,
+    ) as gh:
+        poller = PipelinePoller(_gh_org_settings(), db, {ProviderType.GITHUB: gh})
+        repo = _READONLY_GH_REPO
+        await poller.fetch_recent_pipelines_readonly(repo, limit=5)
+
+        def age_cache() -> None:
+            cache = poller._readonly_runs  # type: ignore[attr-defined]
+            for key, (cached_run, fetched_at) in list(cache.items()):
+                cache[key] = (cached_run, fetched_at - 181)
+
+        age_cache()
+        waiter = asyncio.create_task(poller.get_readonly_run(repo, "gh:9001"))
+        await asyncio.wait_for(refresh_started.wait(), timeout=2.0)
+
+        await poller.stop()
+        assert await waiter is None
+        assert calls == 2
+
+        # After stop(): a stale entry starts no new background refresh or upstream call.
+        gate.set()
+        await poller.fetch_recent_pipelines_readonly(repo, limit=5)
+        assert calls == 3
+        age_cache()
+        assert await poller.get_readonly_run(repo, "gh:9001") is None
+        assert poller._readonly_refreshes == {}  # type: ignore[attr-defined]
+        assert calls == 3

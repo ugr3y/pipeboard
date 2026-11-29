@@ -40,7 +40,7 @@
           {% for run in runs %}
           <button
             type="button"
-            hx-get="/partials/repos/{{ repo_key | urlencode_path }}/pipelines/{{ run.uuid | urlencode_path }}/steps"
+            hx-get="/partials/repos/{{ repo_key | urlencode_repo_key }}/pipelines/{{ run.uuid | urlencode_path }}/steps"
             data-run-button
             aria-current="{{ 'true' if selected_run and run.uuid == selected_run.uuid else 'false' }}"
             onclick="PipeBoard.markSelectedRun(this)"
@@ -73,6 +73,10 @@
         {% set pipeline_uuid = selected_run.uuid if selected_run else '' %}
         {% include "partials/logs_steps.html" %}
       </div>
+    </div>
+    {% elif runs_error %}
+    <div class="m-4 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+      Failed to load recent {% if is_gh %}workflow{% else %}pipeline{% endif %} runs: {{ runs_error }}
     </div>
     {% else %}
     <div class="p-10 text-center text-sm text-slate-400">
