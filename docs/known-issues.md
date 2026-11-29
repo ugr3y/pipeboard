@@ -946,12 +946,14 @@ findings are kept under [Resolved history](#resolved-history).
 - **PB-038:** `app/routes/ui.py:295-297`. `GET .../logs-modal` calls
   `poller.refresh_repo` when no runs are cached, which makes upstream calls and
   writes to the DB.
-  *Fixed (Batch 6): `logs_modal` now skips upstream calls when
-  `repo.has_pipelines is False`, and otherwise falls back to
+  *Fixed (Batch 6): `logs_modal` skips upstream calls when
+  `repo.has_pipelines is False`, treats `ProviderNotFoundError` (e.g. Bitbucket
+  Pipelines disabled) as the empty state, and otherwise falls back to
   `poller.fetch_recent_pipelines_readonly(repo, limit=5)` — respecting the
   provider's rate-limit backoff and concurrency semaphore with no pipeline or
-  repo poll-state writes, and surfacing `ProviderAPIError` as `runs_error` in
-  `logs_modal.html`. Regression tests:
+  repo poll-state writes, caching fetched runs in memory so selecting non-first
+  runs in `logs_steps_partial` keeps their summary strip and run link, and
+  surfacing other `ProviderAPIError`s as `runs_error`. Regression tests:
   `test_logs_modal_is_read_only_without_db_writes_when_cache_empty`,
   `test_logs_modal_respects_rate_limit_backoff_and_disabled_pipelines`.*
 - **PB-039:** `app/providers/github.py:141-147`, `app/bitbucket_client.py:447`,
@@ -966,10 +968,12 @@ findings are kept under [Resolved history](#resolved-history).
 - **PB-040:** `app/routes/api.py:248`. The dispatch toast reads "…(101);
   refreshing shortly." Show the workflow name and branch instead.
   *Fixed (Batch 6): `GitHubProvider` caches workflow ID/path → canonical name
-  entries whenever `_list_workflows` runs and exposes `resolve_workflow_name`
-  so the HTMX dispatch toast resolves the dispatched workflow's name server-side
-  and formats it as `Workflow dispatch queued on owner/repo (Workflow · branch); refreshing shortly.`
-  (falling back to the workflow ID if unavailable, never trusting client-supplied
+  entries whenever `_list_workflows` runs (merging on truncated probe pages so
+  repos with >200 workflows keep earlier entries), and the HTMX dispatch toast
+  resolves the name locally from that cache or SQLite's `pipelines` table
+  without blocking the `204` response on upstream calls — formatting it as
+  `Workflow dispatch queued on owner/repo (Workflow · branch); refreshing shortly.`
+  (falling back to the workflow ID on a miss, never trusting client-supplied
   labels). Regression test:
   `test_github_dispatch_toast_shows_workflow_name_and_branch`.*
 - **PB-041:** `app/models.py:137-141`. The `PipelineRun` validator calls

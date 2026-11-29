@@ -1199,6 +1199,20 @@ async def test_logs_modal_respects_rate_limit_backoff_and_disabled_pipelines():
         assert "No recent pipeline runs found" in resp.text
         assert "Failed to load recent pipeline runs" not in resp.text
 
+    # 2b. Unprobed Bitbucket repo (has_pipelines=None) returning 404 renders empty state, not error.
+    unprobed_bb = BB_REPO.model_copy(update={"has_pipelines": None})
+    bb_calls.clear()
+    async with _client(
+        make_settings(),
+        repos=[unprobed_bb],
+        bitbucket_transport=httpx.MockTransport(bb_fail_if_called),
+    ) as (client, _):
+        resp = await client.get(f"/partials/repos/{BB_KEY}/logs-modal")
+        assert resp.status_code == 200
+        assert bb_calls  # attempted once since unprobed
+        assert "No recent pipeline runs found" in resp.text
+        assert "Failed to load recent pipeline runs" not in resp.text
+
     # 3. Concurrency semaphore: fallback waits while all provider slots are held.
     async with _client(
         _github_settings(),
@@ -1224,3 +1238,101 @@ async def test_logs_modal_respects_rate_limit_backoff_and_disabled_pipelines():
         resp = await task
         assert resp.status_code == 200
         assert "/repos/octo-org/svc-api/actions/runs" in upstream_calls
+
+
+@pytest.mark.asyncio
+async def test_logs_modal_readonly_second_run_keeps_summary_and_run_link():
+    """PR #5 review 2: selecting a non-first run from the read-only logs fallback preserves
+    its summary strip and external run link without writing to SQLite."""
+    run_list_calls = 0
+
+    def two_runs_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal run_list_calls
+        if request.url.path == "/repos/octo-org/svc-api/actions/runs":
+            run_list_calls += 1
+            return httpx.Response(
+                200,
+                json={
+                    "workflow_runs": [
+                        {
+                            "id": 9001,
+                            "run_number": 42,
+                            "workflow_id": 101,
+                            "name": "Deploy Service",
+                            "status": "completed",
+                            "conclusion": "success",
+                            "event": "push",
+                            "head_branch": "main",
+                            "head_sha": "deadbeef1234",
+                            "head_commit": {"message": "Latest commit"},
+                            "html_url": "https://github.com/octo-org/svc-api/actions/runs/9001",
+                            "created_at": "2026-11-28T10:00:00Z",
+                            "updated_at": "2026-11-28T10:01:00Z",
+                        },
+                        {
+                            "id": 9000,
+                            "run_number": 41,
+                            "workflow_id": 101,
+                            "name": "Deploy Service",
+                            "status": "completed",
+                            "conclusion": "failure",
+                            "event": "push",
+                            "head_branch": "release",
+                            "head_sha": "cafebabe5678",
+                            "head_commit": {"message": "Fix release"},
+                            "html_url": "https://github.com/octo-org/svc-api/actions/runs/9000",
+                            "created_at": "2026-11-28T09:00:00Z",
+                            "updated_at": "2026-11-28T09:01:00Z",
+                        },
+                    ]
+                },
+            )
+        if request.url.path in (
+            "/repos/octo-org/svc-api/actions/runs/9001/jobs",
+            "/repos/octo-org/svc-api/actions/runs/9000/jobs",
+        ):
+            return httpx.Response(
+                200,
+                json={
+                    "jobs": [
+                        {
+                            "id": 7001,
+                            "name": "build-and-test",
+                            "status": "completed",
+                            "conclusion": "success",
+                            "started_at": "2026-11-28T09:00:05Z",
+                            "completed_at": "2026-11-28T09:00:55Z",
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
+    async with _client(
+        _github_settings(),
+        repos=[GH_REPO],
+        github_transport=httpx.MockTransport(two_runs_handler),
+    ) as (client, app):
+        modal = await client.get(f"/partials/repos/{GH_KEY}/logs-modal")
+        assert modal.status_code == 200
+        assert run_list_calls == 1
+        assert await app.state.db.get_recent_pipelines(GH_REPO.repo_key, limit=5) == []  # type: ignore[attr-defined]
+
+        # Clicking the 2nd run serves its summary + run link from the readonly cache
+        # (0 extra runs calls).
+        steps = await client.get(f"/partials/repos/{GH_KEY}/pipelines/gh%3A9000/steps")
+        assert steps.status_code == 200
+        assert run_list_calls == 1
+        assert "Run #41" in steps.text
+        assert "release" in steps.text
+        assert "Fix release" in steps.text
+        assert 'href="https://github.com/octo-org/svc-api/actions/runs/9000"' in steps.text
+
+        # Cold readonly memory (e.g. another worker) falls back read-only and still finds run #41.
+        app.state.poller._readonly_runs.clear()  # type: ignore[attr-defined]
+        cold_steps = await client.get(f"/partials/repos/{GH_KEY}/pipelines/gh%3A9000/steps")
+        assert cold_steps.status_code == 200
+        assert run_list_calls == 2
+        assert "Run #41" in cold_steps.text
+        assert 'href="https://github.com/octo-org/svc-api/actions/runs/9000"' in cold_steps.text
+        assert await app.state.db.get_recent_pipelines(GH_REPO.repo_key, limit=5) == []  # type: ignore[attr-defined]

@@ -797,13 +797,15 @@ class GitHubProvider:
                 len(workflows),
             )
 
-        self._cache_workflow_names(repo.repo_key, workflows)
+        self._cache_workflow_names(repo.repo_key, workflows, replace=next_url is None)
         return workflows
 
     def _cache_workflow_names(
         self,
         repo_key: str,
         workflows: list[dict[str, Any]],
+        *,
+        replace: bool = True,
     ) -> None:
         names: dict[str, str] = {}
         for wf in workflows:
@@ -821,33 +823,22 @@ class GitHubProvider:
                 basename = cleaned_path.rsplit("/", 1)[-1]
                 if basename:
                     names[basename] = name
-        if repo_key in self._workflow_names:
-            self._workflow_names.pop(repo_key)
-        elif len(self._workflow_names) >= self._max_workflow_name_cache_repos:
+        existing = self._workflow_names.pop(repo_key, None)
+        if existing is None and len(self._workflow_names) >= self._max_workflow_name_cache_repos:
             self._workflow_names.pop(next(iter(self._workflow_names)))
-        self._workflow_names[repo_key] = names
+        if not replace and existing is not None:
+            merged = dict(existing)
+            merged.update(names)
+            self._workflow_names[repo_key] = merged
+        else:
+            self._workflow_names[repo_key] = names
 
-    async def resolve_workflow_name(
-        self,
-        repo: Repository,
-        workflow_id: str,
-        *,
-        fetch_if_missing: bool = True,
-    ) -> str | None:
-        """Resolve the canonical display name for a dispatched workflow identifier."""
+    def get_cached_workflow_name(self, repo_key: str, workflow_id: str) -> str | None:
+        """Return a cached canonical display name for ``workflow_id`` without network I/O."""
         cleaned = workflow_id.strip()
         if not cleaned:
             return None
-        cached = self._workflow_names.get(repo.repo_key)
-        if cached is not None and cleaned in cached:
-            return cached[cleaned]
-        if not fetch_if_missing:
-            return None
-        try:
-            await self._list_workflows(repo)
-        except ProviderAPIError:
-            return None
-        return self._workflow_names.get(repo.repo_key, {}).get(cleaned)
+        return self._workflow_names.get(repo_key, {}).get(cleaned)
 
     async def probe_has_pipelines(self, repo: Repository) -> bool:
         """Return True if the repository has at least one active GitHub Actions workflow."""

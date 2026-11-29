@@ -1696,3 +1696,71 @@ async def test_malformed_run_and_job_fields_and_non_error_statuses_normalize_to_
             with pytest.raises(GitHubAPIError) as exc_info:
                 await prov.list_steps(repo, "gh:10")
             assert exc_info.value.status_code == 502
+
+
+@pytest.mark.asyncio
+async def test_truncated_workflow_probe_preserves_previously_cached_workflow_names():
+    """PR #5 review 2: truncated 2-page probe_has_pipelines merges into the workflow-name
+    cache instead of dropping workflows cached earlier from page 3+."""
+    repo = make_repo()
+
+    base_url = "https://api.github.com/repos/octo-org/web-app/actions/workflows"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        page = request.url.params.get("page", "1")
+        if page == "1":
+            return httpx.Response(
+                200,
+                json={
+                    "workflows": [
+                        {
+                            "id": 101,
+                            "name": "CI",
+                            "path": ".github/workflows/ci.yml",
+                            "state": "active",
+                        }
+                    ]
+                },
+                headers={"Link": f'<{base_url}?per_page=100&page=2>; rel="next"'},
+            )
+        if page == "2":
+            return httpx.Response(
+                200,
+                json={
+                    "workflows": [
+                        {
+                            "id": 202,
+                            "name": "Deploy",
+                            "path": ".github/workflows/deploy.yml",
+                            "state": "active",
+                        }
+                    ]
+                },
+                headers={"Link": f'<{base_url}?per_page=100&page=3>; rel="next"'},
+            )
+        return httpx.Response(
+            200,
+            json={
+                "workflows": [
+                    {
+                        "id": 303,
+                        "name": "Release",
+                        "path": ".github/workflows/release.yml",
+                        "state": "active",
+                    }
+                ]
+            },
+        )
+
+    async with GitHubProvider(
+        token="ghp_test", transport=httpx.MockTransport(handler), max_retries=0
+    ) as prov:
+        # Full listing caches all 3 pages including workflow 303.
+        await prov._list_workflows(repo, max_pages=10)
+        assert prov.get_cached_workflow_name(repo.repo_key, "303") == "Release"
+
+        # Truncated probe (max_pages=2) must not drop page-3 workflow 303 from the cache.
+        assert await prov.probe_has_pipelines(repo) is True
+        assert prov.get_cached_workflow_name(repo.repo_key, "101") == "CI"
+        assert prov.get_cached_workflow_name(repo.repo_key, "202") == "Deploy"
+        assert prov.get_cached_workflow_name(repo.repo_key, "303") == "Release"

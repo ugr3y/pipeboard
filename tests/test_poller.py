@@ -1799,3 +1799,18 @@ async def test_refresh_repo_excludes_paused_and_stale_pending_from_fast_poll(db:
         assert await poller.refresh_repo(repo.repo_key) is True
         updated = await db.get_repository(repo.repo_key)
         assert updated is not None and updated.is_active_run is True
+
+
+@pytest.mark.asyncio
+async def test_is_rate_limited_restores_persisted_backoff_from_sqlite(db: Database):
+    """PR #5 review 2: is_rate_limited restores persisted backoff windows before checking."""
+    future_until = (datetime.now(UTC) + timedelta(minutes=10)).isoformat()
+    await db.set_state("rate_limit_until:github", future_until)
+
+    async with GitHubProvider(
+        _gh_org_settings(),
+        transport=httpx.MockTransport(lambda _: httpx.Response(200)),
+        max_retries=0,
+    ) as gh:
+        poller = PipelinePoller(_gh_org_settings(), db, {ProviderType.GITHUB: gh})
+        assert await poller.is_rate_limited(ProviderType.GITHUB) is True

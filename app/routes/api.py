@@ -59,7 +59,7 @@ async def _parse_trigger_request(request: Request) -> TriggerPipelineRequest:
         except ValidationError as exc:
             raise HTTPException(
                 status_code=422,
-                detail=json.loads(exc.json(include_url=False)),
+                detail=json.loads(exc.json(include_url=False, include_input=False)),
             ) from exc
         parsed.branch = parsed.branch.strip()
         if not parsed.branch:
@@ -275,13 +275,12 @@ async def trigger_pipeline(
         display_repo = repo.full_name or repo.slug
         workflow_id = (trigger_req.custom_pipeline or "").strip()
         resolved_name: str | None = None
-        resolve_fn = getattr(provider, "resolve_workflow_name", None)
-        if workflow_id and callable(resolve_fn):
-            resolved_name = await resolve_fn(
-                repo,
-                workflow_id,
-                fetch_if_missing=not poller.is_rate_limited(repo.provider),
-            )
+        if workflow_id:
+            cached_fn = getattr(provider, "get_cached_workflow_name", None)
+            if callable(cached_fn):
+                resolved_name = cached_fn(repo.repo_key, workflow_id)
+            if not resolved_name:
+                resolved_name = await db.get_workflow_name(repo.repo_key, workflow_id)
         workflow_label = resolved_name or workflow_id
         branch_label = trigger_req.branch.strip()
         if workflow_label and branch_label:

@@ -13,7 +13,12 @@ from app.config import Settings
 from app.database import Database
 from app.models import ParsedPipelinesYaml, PipelineStep, ProviderType, Repository
 from app.poller import PipelinePoller
-from app.providers.base import CIProvider, ProviderAPIError, ProviderRateLimitError
+from app.providers.base import (
+    CIProvider,
+    ProviderAPIError,
+    ProviderNotFoundError,
+    ProviderRateLimitError,
+)
 from app.routes._helpers import resolve_repo_and_provider
 from app.security import require_dashboard_auth, require_writable
 from app.templating import templates
@@ -334,6 +339,9 @@ async def logs_modal(
     if not runs and repo.has_pipelines is not False:
         try:
             runs = await poller.fetch_recent_pipelines_readonly(repo, limit=5)
+        except ProviderNotFoundError:
+            runs = []
+            runs_error = None
         except ProviderAPIError as exc:
             runs = []
             runs_error = exc.message
@@ -434,9 +442,18 @@ async def logs_steps_partial(
 ) -> HTMLResponse:
     """Render the step/job list panel when switching between recent builds in the logs drawer."""
     db: Database = request.app.state.db
+    poller: PipelinePoller = request.app.state.poller
     repo, provider, _ = await resolve_repo_and_provider(request, repo_key)
 
     selected_run = await db.get_pipeline(repo.repo_key, pipeline_uuid)
+    if selected_run is None:
+        selected_run = poller.get_readonly_run(repo.repo_key, pipeline_uuid)
+    if selected_run is None and repo.has_pipelines is not False:
+        try:
+            recent = await poller.fetch_recent_pipelines_readonly(repo, limit=5)
+        except ProviderAPIError:
+            recent = []
+        selected_run = next((r for r in recent if r.uuid == pipeline_uuid), None)
     steps: list[PipelineStep] = []
     steps_error: str | None = None
     try:

@@ -146,6 +146,11 @@ class PipelinePoller:
         # Strong references: asyncio only keeps weak ones, so an unreferenced task could be
         # garbage-collected mid-flight. stop() cancels everything in this set.
         self._trailing_refresh_tasks: set[asyncio.Task[None]] = set()
+        # Bounded in-memory cache of runs returned by fetch_recent_pipelines_readonly so
+        # clicking a non-first run in the logs drawer keeps its summary strip and run link
+        # without writing to SQLite or issuing a second runs listing.
+        self._readonly_runs: dict[tuple[str, str], PipelineRun] = {}
+        self._max_readonly_runs = 500
 
     def _get_semaphore(self, provider: ProviderType | None) -> asyncio.Semaphore:
         if provider is None:
@@ -268,9 +273,23 @@ class PipelinePoller:
         until = self._rate_limit_until.get(provider)
         return until is not None and now < until
 
-    def is_rate_limited(self, provider: ProviderType) -> bool:
+    async def is_rate_limited(self, provider: ProviderType) -> bool:
         """Return True if ``provider`` currently has an active rate-limit backoff window."""
+        await self._ensure_rate_limits_restored()
         return self._is_rate_limited(provider, datetime.now(UTC))
+
+    def _cache_readonly_runs(self, repo_key: str, runs: list[PipelineRun]) -> None:
+        for run in runs:
+            key = (repo_key, run.uuid)
+            if key in self._readonly_runs:
+                self._readonly_runs.pop(key)
+            elif len(self._readonly_runs) >= self._max_readonly_runs:
+                self._readonly_runs.pop(next(iter(self._readonly_runs)))
+            self._readonly_runs[key] = run
+
+    def get_readonly_run(self, repo_key: str, pipeline_uuid: str) -> PipelineRun | None:
+        """Return a run recently fetched by ``fetch_recent_pipelines_readonly``, if cached."""
+        return self._readonly_runs.get((repo_key, pipeline_uuid))
 
     async def fetch_recent_pipelines_readonly(
         self,
@@ -308,7 +327,9 @@ class PipelinePoller:
                     retry_after=retry_after,
                     provider=repo.provider,
                 )
-            return await provider.list_pipelines(repo, limit=limit)
+            runs = await provider.list_pipelines(repo, limit=limit)
+            self._cache_readonly_runs(repo.repo_key, runs)
+            return runs
 
     def start(self) -> None:
         """Start the background polling loop task."""

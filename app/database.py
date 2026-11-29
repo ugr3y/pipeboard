@@ -777,6 +777,22 @@ class Database:
             rows = await cursor.fetchall()
         return [self._row_to_pipeline(row) for row in rows]
 
+    async def get_workflow_name(self, repo_key: str, workflow_id: str) -> str | None:
+        """Return the most recent cached workflow display name for a workflow ID."""
+        cleaned = workflow_id.strip()
+        if not cleaned:
+            return None
+        query = f"""
+            SELECT workflow_name FROM pipelines
+            WHERE repo_key = ? AND workflow_id = ?
+              AND workflow_name IS NOT NULL AND workflow_name != ''
+            ORDER BY {_RECENT_RUN_ORDER_SQL}
+            LIMIT 1
+        """
+        async with self.conn.execute(query, (repo_key, cleaned)) as cursor:
+            row = await cursor.fetchone()
+        return str(row["workflow_name"]) if row and row["workflow_name"] else None
+
     async def get_dashboard_items(
         self,
         search: str = "",
