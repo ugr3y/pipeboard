@@ -501,6 +501,7 @@ async def test_github_only_routes_async_trigger_rerun_and_logs():
     recorded: dict[str, list[dict[str, object]]] = {}
     settings = Settings(
         _env_file=None,
+        allowed_hosts="test",
         github_token="ghp_only_test",
         github_owner="octo-org",
         github_owner_type="org",
@@ -1133,6 +1134,7 @@ async def test_sync_route_surfaces_all_and_partial_rate_limit_backoff():
     # 1) All-provider backoff (GitHub-only with restored backoff window)
     gh_only_settings = Settings(
         _env_file=None,
+        allowed_hosts="test",
         github_token="ghp_only",
         github_owner="octo-org",
         github_owner_type="org",
@@ -1483,6 +1485,7 @@ async def test_sync_route_surfaces_incomplete_discovery_for_fallback_and_paginat
 
     gh_settings = Settings(
         _env_file=None,
+        allowed_hosts="test",
         github_token="ghp_only",
         github_owner="octo-org",
         github_owner_type="org",

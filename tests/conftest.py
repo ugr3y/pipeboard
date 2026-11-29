@@ -28,6 +28,8 @@ def make_settings(**overrides: object) -> Settings:
         "database_path": ":memory:",
         "poll_interval_active": 15,
         "poll_interval_idle": 180,
+        # httpx test clients use base_url="http://test"; production defaults to loopback only.
+        "allowed_hosts": "test",
     }
     defaults.update(overrides)
     return Settings(_env_file=None, **defaults)  # type: ignore[arg-type]

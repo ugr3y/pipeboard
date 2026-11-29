@@ -3,14 +3,54 @@
 from __future__ import annotations
 
 import base64
+import ipaddress
 import re
 from functools import cached_property
 from typing import Literal
+from urllib.parse import urlparse
 
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.models import ProviderType
+
+# Always accepted by the Host allowlist: the Docker HEALTHCHECK calls 127.0.0.1, and a
+# DNS-rebinding browser sends the attacker's domain as Host, never a loopback name.
+LOOPBACK_HOSTS: tuple[str, ...] = ("localhost", "127.0.0.1", "[::1]")
+
+
+def _normalize_allowed_host(entry: str) -> str:
+    """Validate one ALLOWED_HOSTS entry and return it in Starlette's host format."""
+    host = entry.strip().lower()
+    if host == "*":
+        return host
+    if "*" in host:
+        if not host.startswith("*.") or "*" in host[1:] or len(host) <= 2:
+            raise ValueError(
+                f"Invalid ALLOWED_HOSTS entry {entry!r}: wildcards must look like '*.example.com'."
+            )
+        return host
+    if "://" in host or "/" in host:
+        raise ValueError(
+            f"Invalid ALLOWED_HOSTS entry {entry!r}: use a bare hostname without scheme or path "
+            "(set PUBLIC_ORIGIN for a full URL)."
+        )
+    bare = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    try:
+        if isinstance(ipaddress.ip_address(bare), ipaddress.IPv6Address):
+            return f"[{bare}]"
+    except ValueError:
+        pass
+    if ":" in host:
+        raise ValueError(
+            f"Invalid ALLOWED_HOSTS entry {entry!r}: omit the port (hosts are matched by name)."
+        )
+    return host
+
+
+def _host_for_allowlist(hostname: str) -> str:
+    """Return a URL hostname in Starlette's Host format (IPv6 literals keep brackets)."""
+    return f"[{hostname}]" if ":" in hostname else hostname
 
 
 class Settings(BaseSettings):
@@ -77,6 +117,18 @@ class Settings(BaseSettings):
         description="Seconds between polls for idle repos and repo discovery.",
     )
 
+    allowed_hosts: str = Field(
+        default="localhost,127.0.0.1",
+        description=(
+            "Comma-separated hostnames PipeBoard answers to (Host header allowlist). "
+            "Loopback hosts and the PUBLIC_ORIGIN host are always included."
+        ),
+    )
+    public_origin: str = Field(
+        default="",
+        description="Public URL browsers use to reach PipeBoard, e.g. https://pipeboard.example.com.",
+    )
+
     dashboard_username: str = Field(default="admin")
     dashboard_password: str = Field(default="")
     webhook_secret: str = Field(default="")
@@ -104,6 +156,39 @@ class Settings(BaseSettings):
         if isinstance(value, str):
             return value.strip().lower()
         return value
+
+    @field_validator("allowed_hosts")
+    @classmethod
+    def _validate_allowed_hosts(cls, value: str) -> str:
+        entries = [_normalize_allowed_host(part) for part in value.split(",") if part.strip()]
+        return ",".join(dict.fromkeys(entries))
+
+    @field_validator("public_origin")
+    @classmethod
+    def _validate_public_origin(cls, value: str) -> str:
+        cleaned = value.strip().rstrip("/")
+        if not cleaned:
+            return ""
+        parsed = urlparse(cleaned)
+        error = (
+            f"Invalid PUBLIC_ORIGIN {value!r}: expected http(s)://host[:port] "
+            "with no path, query or credentials."
+        )
+        if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+            raise ValueError(error)
+        if parsed.path or parsed.params or parsed.query or parsed.fragment:
+            raise ValueError(error)
+        if parsed.username is not None or parsed.password is not None:
+            raise ValueError(error)
+        try:
+            port = parsed.port
+        except ValueError as exc:
+            raise ValueError(error) from exc
+        scheme = parsed.scheme.lower()
+        host = _host_for_allowlist(parsed.hostname.lower())
+        default_port = 443 if scheme == "https" else 80
+        netloc = host if port in (None, default_port) else f"{host}:{port}"
+        return f"{scheme}://{netloc}"
 
     @field_validator("repo_filter_regex")
     @classmethod
@@ -165,6 +250,19 @@ class Settings(BaseSettings):
     def effective_github_webhook_secret(self) -> str:
         """Return GITHUB_WEBHOOK_SECRET if configured, else fall back to WEBHOOK_SECRET."""
         return self.github_webhook_secret or self.webhook_secret
+
+    @cached_property
+    def parsed_allowed_hosts(self) -> list[str]:
+        """Host allowlist for TrustedHostMiddleware, including loopback and PUBLIC_ORIGIN."""
+        hosts = [h for h in self.allowed_hosts.split(",") if h]
+        if "*" in hosts:
+            return ["*"]
+        hosts.extend(LOOPBACK_HOSTS)
+        if self.public_origin:
+            hostname = urlparse(self.public_origin).hostname
+            if hostname:
+                hosts.append(_host_for_allowlist(hostname))
+        return list(dict.fromkeys(hosts))
 
     @property
     def auth_enabled(self) -> bool:
