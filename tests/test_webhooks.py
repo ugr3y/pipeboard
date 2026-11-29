@@ -19,7 +19,7 @@ from starlette.requests import Request
 from app.bitbucket_client import BitbucketClient
 from app.database import Database
 from app.main import create_app
-from app.models import Repository
+from app.models import ProviderType, Repository
 from app.poller import PipelinePoller
 from app.routes.api import _github_push_touches_workflows, _read_bounded_body
 from tests.conftest import make_settings
@@ -96,6 +96,39 @@ async def test_webhook_secret_or_password_enables_webhooks():
     assert [key for key, _ in calls] == [BB_KEY]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "headers"),
+    [
+        ("/api/webhooks/bitbucket", {}),
+        ("/api/webhooks/bitbucket", {"X-Hub-Signature-256": "sha1=abc"}),
+        ("/api/webhooks/bitbucket", {"X-Hub-Signature": "md5=abc"}),
+        ("/api/webhooks/bitbucket", {"X-Hub-Signature-256": "no-equals-sign"}),
+        ("/api/webhooks/github", {}),
+        ("/api/webhooks/github", {"X-Hub-Signature-256": "sha1=abc"}),
+        ("/api/webhooks/github", {"X-Hub-Signature": "sha256=abc"}),
+    ],
+)
+async def test_unusable_signature_rejected_before_reading_body(
+    path: str, headers: dict[str, str]
+):
+    body_read = False
+
+    async def body() -> AsyncIterator[bytes]:
+        nonlocal body_read
+        body_read = True
+        yield b"{}"
+
+    async with _app(webhook_secret="bb", github_webhook_secret="gh") as (_, client, calls):
+        resp = await client.post(
+            path, content=body(), headers={"X-GitHub-Event": "push", **headers}
+        )
+
+    assert resp.status_code == 401
+    assert not body_read
+    assert calls == []
+
+
 # ---------------------------------------------------------------------------
 # PB-026: bounded body
 # ---------------------------------------------------------------------------
@@ -112,7 +145,11 @@ async def test_oversized_streamed_webhook_body_returns_413():
             yield b"x" * (1024 * 1024)
 
     async with _app(webhook_secret="bb") as (_, client, calls):
-        resp = await client.post("/api/webhooks/bitbucket", content=huge())
+        resp = await client.post(
+            "/api/webhooks/bitbucket",
+            content=huge(),
+            headers={"X-Hub-Signature-256": "sha256=" + "0" * 64},
+        )
 
     assert resp.status_code == 413
     assert chunks_sent < 40  # stopped reading once over 25 MB
@@ -145,9 +182,15 @@ async def test_read_bounded_body_checks_content_length_before_reading():
         await _read_bounded_body(_request({"Content-Length": "2000"}, []), max_bytes=1000)
     assert exc.value.status_code == 413
 
+    for bad in ("abc", "-1"):
+        with pytest.raises(HTTPException) as exc:
+            await _read_bounded_body(_request({"Content-Length": bad}, []), max_bytes=1000)
+        assert exc.value.status_code == 400, bad
+
+    # A single chunk larger than the limit is rejected before it is copied.
     with pytest.raises(HTTPException) as exc:
-        await _read_bounded_body(_request({"Content-Length": "abc"}, []), max_bytes=1000)
-    assert exc.value.status_code == 400
+        await _read_bounded_body(_request({}, [b"abcdef"]), max_bytes=4)
+    assert exc.value.status_code == 413
 
     body = await _read_bounded_body(_request({}, [b"ab", b"cd"]), max_bytes=4)
     assert body == b"abcd"
@@ -312,9 +355,15 @@ class _RefreshRecorder:
         self.duration = duration
         self.calls: list[tuple[str, bool]] = []
         self.skipped_in_flight = 0
+        self.unclaimed_reserved_calls = 0
 
-    async def __call__(self, repo_key: str, *, force_probe: bool = False, **_: Any) -> bool:
-        if repo_key in self.poller._in_flight_repos:
+    async def __call__(
+        self, repo_key: str, *, force_probe: bool = False, reserved: bool = False, **_: Any
+    ) -> bool:
+        in_flight = repo_key in self.poller._in_flight_repos
+        if reserved and not in_flight:
+            self.unclaimed_reserved_calls += 1
+        if in_flight and not reserved:
             self.skipped_in_flight += 1
             return False
         self.calls.append((repo_key, force_probe))
@@ -477,6 +526,83 @@ async def test_unknown_repo_webhooks_debounce_discovery(db: Database):
         poller._unknown_webhook_repos = dict.fromkeys(poller._unknown_webhook_repos, past)
         await poller.handle_webhook("bitbucket:also-unknown")
         assert recorder.calls[-1] == ("bitbucket:also-unknown", False)
+
+
+@pytest.mark.asyncio
+async def test_recent_scheduled_discovery_suppresses_unknown_repo_webhook_discovery(db: Database):
+    async with _poller(db) as poller:
+        recorder = _RefreshRecorder(poller)
+        poller.refresh_repo = recorder  # type: ignore[method-assign]
+
+        # The poller's own discovery ran (successfully or not) 10 s ago.
+        poller._last_discovery_attempt[ProviderType.BITBUCKET] = datetime.now(UTC) - timedelta(
+            seconds=10
+        )
+        await poller.handle_webhook("bitbucket:not-selected")
+        assert recorder.calls == []
+        assert "bitbucket:not-selected" in poller._unknown_webhook_repos
+
+        # An attempt older than POLL_INTERVAL_IDLE no longer suppresses it.
+        poller._last_discovery_attempt[ProviderType.BITBUCKET] = datetime.now(UTC) - timedelta(
+            seconds=181
+        )
+        poller._unknown_webhook_repos.clear()
+        await poller.handle_webhook("bitbucket:not-selected")
+        assert recorder.calls == [("bitbucket:not-selected", False)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("discovery_finds_repo", [True, False])
+async def test_unknown_repo_webhook_waits_for_in_progress_discovery(
+    db: Database, discovery_finds_repo: bool
+):
+    async with _poller(db) as poller:
+        recorder = _RefreshRecorder(poller)
+        poller.refresh_repo = recorder  # type: ignore[method-assign]
+
+        lock = poller._get_discovery_lock(ProviderType.BITBUCKET)
+        await lock.acquire()  # a scheduled discovery is running
+        webhook = asyncio.create_task(poller.handle_webhook(BB_KEY))
+        await asyncio.sleep(0.02)
+        assert not webhook.done()
+
+        if discovery_finds_repo:
+            await _seed(db)
+        poller._last_discovery_attempt[ProviderType.BITBUCKET] = datetime.now(UTC)
+        lock.release()
+        await asyncio.wait_for(webhook, timeout=1)
+
+    if discovery_finds_repo:
+        # Refreshed as a known repo; no second discovery was queued.
+        assert recorder.calls == [(BB_KEY, False)]
+    else:
+        assert recorder.calls == []
+        assert BB_KEY in poller._unknown_webhook_repos
+
+
+@pytest.mark.asyncio
+async def test_webhook_refreshes_claim_in_flight_slot_before_refreshing(db: Database):
+    """A regular poll must not grab the slot during refresh_repo's lookup and drop the probe."""
+    await _seed(db)
+    async with _poller(db) as poller:
+        recorder = _RefreshRecorder(poller)
+        poller.refresh_repo = recorder  # type: ignore[method-assign]
+
+        await poller.handle_webhook(BB_KEY)
+        await poller.handle_webhook(BB_KEY, force_probe=True)
+        recorder.duration = 0.3
+        trailing = asyncio.gather(*poller._trailing_refresh_tasks)
+        for _ in range(200):  # wait until the trailing refresh is running
+            if len(recorder.calls) == 2:
+                break
+            await asyncio.sleep(0.005)
+        assert await poller.refresh_repo(BB_KEY) is False  # competing regular poll is skipped
+        await trailing
+
+    assert recorder.calls == [(BB_KEY, False), (BB_KEY, True)]
+    assert recorder.unclaimed_reserved_calls == 0
+    assert recorder.skipped_in_flight == 1
+    assert BB_KEY not in poller._in_flight_repos
 
 
 @pytest.mark.asyncio

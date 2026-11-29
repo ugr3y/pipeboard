@@ -1077,3 +1077,35 @@ async def test_get_trigger_metadata_reraises_rate_limit_and_surfaces_per_workflo
     assert ".github/workflows/bad.yml" in err
     assert parsed.parse_error == err
 
+
+
+def _workflows_all_fetches_fail_handler(request: httpx.Request) -> httpx.Response:
+    if request.url.path == "/repos/octo-org/svc-api/actions/workflows":
+        return httpx.Response(
+            200,
+            json={
+                "workflows": [
+                    {"id": 1, "name": "A", "path": ".github/workflows/a.yml", "state": "active"},
+                    {"id": 2, "name": "B", "path": ".github/workflows/b.yml", "state": "active"},
+                ]
+            },
+        )
+    if request.url.path.endswith((".github/workflows/a.yml", ".github/workflows/b.yml")):
+        return httpx.Response(500, json={"message": "contents endpoint down"})
+    return httpx.Response(404)
+
+
+@pytest.mark.asyncio
+async def test_get_trigger_metadata_raises_when_every_workflow_fetch_fails():
+    """No workflow could be inspected, so this is unavailable metadata, not 'no workflows'."""
+    async with GitHubProvider(
+        token="ghp_test",
+        transport=httpx.MockTransport(_workflows_all_fetches_fail_handler),
+        max_retries=0,
+    ) as prov:
+        with pytest.raises(GitHubAPIError) as exc_info:
+            await prov.get_trigger_metadata(make_repo(), "main")
+
+    assert "Unable to load any workflow file" in exc_info.value.message
+    assert ".github/workflows/a.yml" in exc_info.value.message
+    assert ".github/workflows/b.yml" in exc_info.value.message

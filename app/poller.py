@@ -490,8 +490,14 @@ class PipelinePoller:
         *,
         force_probe: bool = False,
         delay_seconds: float = 0.0,
+        reserved: bool = False,
     ) -> bool:
-        """Refresh pipeline history with optional delay and per-provider concurrency limits."""
+        """Refresh pipeline history with optional delay and per-provider concurrency limits.
+
+        ``reserved`` means the caller already claimed ``repo_key`` in the in-flight set
+        (synchronously, so no other refresh could slip in), so the in-flight check is skipped.
+        The slot is still released when the refresh ends.
+        """
         await self._ensure_rate_limits_restored()
 
         if delay_seconds > 0:
@@ -504,7 +510,7 @@ class PipelinePoller:
         repo = await self.db.get_repository(repo_key)
         flight_key = repo.repo_key if repo is not None else repo_key
 
-        if flight_key in self._in_flight_repos:
+        if not reserved and flight_key in self._in_flight_repos:
             return False
 
         self._last_repo_errors.pop(repo_key, None)
@@ -655,6 +661,14 @@ class PipelinePoller:
 
         repo = await self.db.get_repository(repo_key)
         if repo is None:
+            ptype = _infer_provider_from_key(repo_key)
+            if ptype in self.providers and self._get_discovery_lock(ptype).locked():
+                # A discovery is already running: wait for its result instead of queueing a
+                # second full listing behind it.
+                async with self._get_discovery_lock(ptype):
+                    pass
+                repo = await self.db.get_repository(repo_key)
+        if repo is None:
             await self._handle_unknown_repo_webhook(repo_key, force_probe=force_probe)
             return
 
@@ -678,7 +692,20 @@ class PipelinePoller:
             return
 
         self._webhook_last_refresh[key] = now
-        await self.refresh_repo(key, force_probe=force_probe)
+        await self._refresh_claimed(key, force_probe=force_probe)
+
+    async def _refresh_claimed(self, key: str, *, force_probe: bool) -> None:
+        """Claim ``key``'s in-flight slot synchronously, then refresh it.
+
+        Callers have just checked the slot is free with no ``await`` since, so the claim is
+        atomic: a regular poll cannot take the slot while ``refresh_repo`` looks the repo up,
+        which would make this refresh return early and drop the event's ``force_probe``.
+        """
+        self._in_flight_repos.add(key)
+        try:
+            await self.refresh_repo(key, force_probe=force_probe, reserved=True)
+        finally:
+            self._in_flight_repos.discard(key)
 
     async def _wait_for_stop(self, timeout: float) -> bool:
         """Sleep up to ``timeout`` seconds; return True if the poller was stopped meanwhile."""
@@ -699,7 +726,7 @@ class PipelinePoller:
             # Pop before refreshing so events arriving during the refresh schedule a new one.
             force_probe = self._webhook_pending_probe.pop(key, False)
             self._webhook_last_refresh[key] = time.monotonic()
-            await self.refresh_repo(key, force_probe=force_probe)
+            await self._refresh_claimed(key, force_probe=force_probe)
         except asyncio.CancelledError:
             raise
         except Exception:

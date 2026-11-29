@@ -133,6 +133,9 @@ def test_allowed_hosts_normalizes_and_always_adds_loopback_and_public_origin():
         ("https://dash.example.com", "without scheme or path"),
         ("dash.example.com/app", "without scheme or path"),
         ("dash.example.com:8000", "omit the port"),
+        ("*.corp.example:8000", "omit the port"),
+        ("*.corp.example/app", "without scheme or path"),
+        ("https://*.corp.example", "without scheme or path"),
     ],
 )
 def test_allowed_hosts_rejects_malformed_entries_cleanly(value: str, message: str):
@@ -163,6 +166,9 @@ def test_public_origin_is_normalized(value: str, expected: str):
         "https://pipeboard.example.com?x=1",
         "https://user:pw@pipeboard.example.com",
         "https://pipeboard.example.com:99999",
+        # Wildcards would widen the Host allowlist (`https://*` disables it).
+        "https://*",
+        "https://*.example.com",
     ],
 )
 def test_public_origin_rejects_non_origin_values(value: str):

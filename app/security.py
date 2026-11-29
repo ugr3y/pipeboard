@@ -120,7 +120,8 @@ def _origin_matches(
 
     Accepted origins:
     - ``PUBLIC_ORIGIN`` exactly, when configured (scheme included);
-    - the request's own ``Host`` (already checked by ``TrustedHostMiddleware``). Behind a
+    - the request's own ``Host`` (already checked by ``TrustedHostMiddleware``) when it is not
+      the ``PUBLIC_ORIGIN`` host, e.g. direct access via ``localhost:8000``. Behind a
       TLS-terminating proxy the app sees ``http`` while the browser used ``https``, so a
       browser-verified ``Sec-Fetch-Site: same-origin`` only needs the host to match.
 
@@ -128,15 +129,19 @@ def _origin_matches(
     ``Host`` should set ``PUBLIC_ORIGIN`` instead.
     """
     settings: Settings = request.app.state.settings
-    if settings.public_origin:
-        public = urlparse(settings.public_origin)
-        if (candidate_scheme, candidate_host) == _normalize_origin_parts(
-            public.scheme, public.netloc
-        ):
-            return True
-
     request_host = (request.headers.get("Host") or request.url.netloc).strip()
     expected_scheme, expected_host = _normalize_origin_parts(request.url.scheme, request_host)
+
+    if settings.public_origin:
+        public = urlparse(settings.public_origin)
+        public_scheme, public_host = _normalize_origin_parts(public.scheme, public.netloc)
+        if (candidate_scheme, candidate_host) == (public_scheme, public_host):
+            return True
+        if expected_host == public_host:
+            # The proxy forwarded the public Host but PipeBoard sees plain http, so the Host
+            # fallback below would accept an http:// downgrade of PUBLIC_ORIGIN.
+            return False
+
     if sec_fetch_site == "same-origin":
         return candidate_host == expected_host
     return (candidate_scheme, candidate_host) == (expected_scheme, expected_host)

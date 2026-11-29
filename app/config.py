@@ -24,17 +24,21 @@ def _normalize_allowed_host(entry: str) -> str:
     host = entry.strip().lower()
     if host == "*":
         return host
-    if "*" in host:
-        if not host.startswith("*.") or "*" in host[1:] or len(host) <= 2:
-            raise ValueError(
-                f"Invalid ALLOWED_HOSTS entry {entry!r}: wildcards must look like '*.example.com'."
-            )
-        return host
     if "://" in host or "/" in host:
         raise ValueError(
             f"Invalid ALLOWED_HOSTS entry {entry!r}: use a bare hostname without scheme or path "
             "(set PUBLIC_ORIGIN for a full URL)."
         )
+    if "*" in host:
+        if not host.startswith("*.") or "*" in host[1:] or len(host) <= 2:
+            raise ValueError(
+                f"Invalid ALLOWED_HOSTS entry {entry!r}: wildcards must look like '*.example.com'."
+            )
+        if ":" in host:
+            raise ValueError(
+                f"Invalid ALLOWED_HOSTS entry {entry!r}: omit the port (hosts are matched by name)."
+            )
+        return host
     bare = host[1:-1] if host.startswith("[") and host.endswith("]") else host
     try:
         if isinstance(ipaddress.ip_address(bare), ipaddress.IPv6Address):
@@ -176,6 +180,13 @@ class Settings(BaseSettings):
         )
         if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
             raise ValueError(error)
+        if "*" in parsed.hostname:
+            # A wildcard would widen the Host allowlist (``https://*`` disables it entirely);
+            # wildcards belong in ALLOWED_HOSTS, PUBLIC_ORIGIN names one concrete origin.
+            raise ValueError(
+                f"Invalid PUBLIC_ORIGIN {value!r}: wildcards are not allowed; "
+                "use ALLOWED_HOSTS for wildcard hosts."
+            )
         if parsed.path or parsed.params or parsed.query or parsed.fragment:
             raise ValueError(error)
         if parsed.username is not None or parsed.password is not None:

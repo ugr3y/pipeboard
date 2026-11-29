@@ -18,6 +18,7 @@ from app.poller import PipelinePoller
 from app.providers.base import ProviderAPIError, ProviderRateLimitError
 from app.routes._helpers import resolve_repo_and_provider
 from app.security import (
+    SHA256_ONLY,
     require_dashboard_auth,
     require_same_origin,
     require_writable,
@@ -490,15 +491,28 @@ async def _read_bounded_body(request: Request, max_bytes: int = MAX_WEBHOOK_BODY
             declared = int(content_length)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail="Invalid Content-Length header.") from exc
+        if declared < 0:
+            raise HTTPException(status_code=400, detail="Invalid Content-Length header.")
         if declared > max_bytes:
             raise too_large
 
     body = bytearray()
     async for chunk in request.stream():
-        body.extend(chunk)
-        if len(body) > max_bytes:
+        if len(body) + len(chunk) > max_bytes:
             raise too_large
+        body.extend(chunk)
     return bytes(body)
+
+
+def _signature_header_usable(header: str | None, allowed_algorithms: frozenset[str]) -> bool:
+    """Return whether a signature header could verify, without needing the body."""
+    if not header or "=" not in header:
+        return False
+    return header.split("=", 1)[0].strip().lower() in allowed_algorithms
+
+
+def _reject_bad_signature(detail: str) -> HTTPException:
+    return HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=detail)
 
 
 def _parse_json_object(raw_body: bytes) -> dict[str, Any]:
@@ -541,25 +555,25 @@ async def bitbucket_webhook(
     poller: PipelinePoller = request.app.state.poller
 
     _require_webhook_auth(request, settings, settings.webhook_secret)
+
+    sig_header: str | None = None
+    allowed = SHA256_ONLY
+    if settings.webhook_secret:
+        sig_header = request.headers.get("X-Hub-Signature-256")
+        if sig_header is None:
+            # Legacy header: Bitbucket may still send sha1 here.
+            sig_header = request.headers.get("X-Hub-Signature")
+            allowed = frozenset({"sha256", "sha1"})
+        # Reject missing/unsupported signatures before buffering up to 25 MB.
+        if not _signature_header_usable(sig_header, allowed):
+            raise _reject_bad_signature("Invalid or missing webhook signature.")
+
     raw_body = await _read_bounded_body(request)
 
-    if settings.webhook_secret:
-        sig_256 = request.headers.get("X-Hub-Signature-256")
-        if sig_256 is not None:
-            valid = verify_webhook_signature(raw_body, sig_256, settings.webhook_secret)
-        else:
-            # Legacy header: Bitbucket may still send sha1 here.
-            valid = verify_webhook_signature(
-                raw_body,
-                request.headers.get("X-Hub-Signature"),
-                settings.webhook_secret,
-                allowed_algorithms=frozenset({"sha256", "sha1"}),
-            )
-        if not valid:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid or missing webhook signature.",
-            )
+    if settings.webhook_secret and not verify_webhook_signature(
+        raw_body, sig_header, settings.webhook_secret, allowed_algorithms=allowed
+    ):
+        raise _reject_bad_signature("Invalid or missing webhook signature.")
 
     if not settings.bitbucket_enabled:
         return {"status": "ignored", "reason": "Bitbucket provider is not enabled."}
@@ -619,15 +633,15 @@ async def github_webhook(
 
     secret = settings.effective_github_webhook_secret
     _require_webhook_auth(request, settings, secret)
+    sig_header = request.headers.get("X-Hub-Signature-256")
+    # Reject missing/unsupported signatures before buffering up to 25 MB.
+    if secret and not _signature_header_usable(sig_header, SHA256_ONLY):
+        raise _reject_bad_signature("Invalid or missing GitHub webhook signature.")
+
     raw_body = await _read_bounded_body(request)
 
-    if secret and not verify_webhook_signature(
-        raw_body, request.headers.get("X-Hub-Signature-256"), secret
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid or missing GitHub webhook signature.",
-        )
+    if secret and not verify_webhook_signature(raw_body, sig_header, secret):
+        raise _reject_bad_signature("Invalid or missing GitHub webhook signature.")
 
     payload = _parse_json_object(raw_body)
 

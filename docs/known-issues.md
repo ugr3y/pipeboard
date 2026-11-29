@@ -320,6 +320,13 @@ findings are kept under [Resolved history](#resolved-history).
   `test_github_trigger_modal_branch_rate_limit_shown_once`,
   `test_github_trigger_vars_parse_error_without_dispatch_keeps_hint`,
   `test_github_trigger_vars_workflow_list_api_error_marks_metadata_unavailable`.
+- **Review follow-up (Batch 3 PR):** if the workflow list loads but *every*
+  workflow-file fetch fails, `get_trigger_metadata` raises `GitHubAPIError`,
+  so the modal shows "Unable to load workflows" instead of "No manually
+  triggerable workflows". Partial failures still return the usable workflows
+  plus the per-workflow errors. Regression tests:
+  `test_get_trigger_metadata_raises_when_every_workflow_fetch_fails`,
+  `test_github_trigger_vars_all_workflow_fetches_failing_marks_metadata_unavailable`.
 
 ### PB-009. A webhook for an unknown repo runs a full rediscovery every time
 
@@ -340,8 +347,11 @@ findings are kept under [Resolved history](#resolved-history).
   `PipelinePoller.handle_webhook`. For an uncached repo, discovery runs at most
   once per `POLL_INTERVAL_IDLE` per provider (counting the poller's own
   discovery attempts), and repo keys discovery failed to find are skipped for
-  the same window (bounded to 1,000 keys). Regression tests:
-  `test_unknown_repo_webhooks_debounce_discovery`,
+  the same window (bounded to 1,000 keys). A webhook arriving while a
+  discovery is running waits for it instead of queueing a second listing.
+  Regression tests: `test_unknown_repo_webhooks_debounce_discovery`,
+  `test_recent_scheduled_discovery_suppresses_unknown_repo_webhook_discovery`,
+  `test_unknown_repo_webhook_waits_for_in_progress_discovery`,
   `test_webhook_amplification_end_to_end_request_counts`.
 
 ### PB-010. Every webhook forces a probe (≥2 API calls per event)
@@ -360,11 +370,15 @@ findings are kept under [Resolved history](#resolved-history).
   Per-repo refreshes are coalesced: the first event refreshes immediately, and
   events within 5 s (or during an in-flight refresh) fold into one trailing
   refresh, which keeps the strongest `force_probe` and is cancelled by
-  `poller.stop()`. 30 workflow events now cost 2 requests instead of 60.
+  `poller.stop()`. Webhook refreshes claim the repo's in-flight slot
+  synchronously (`refresh_repo(..., reserved=True)`), so a regular poll cannot
+  take it mid-lookup and drop a pending probe. 30 workflow events now cost 2
+  requests instead of 60.
   Regression tests: `test_webhook_burst_refreshes_once_then_once_trailing`,
   `test_event_during_in_flight_refresh_is_not_dropped`,
   `test_webhook_events_map_to_probe_and_pipeline_activity_flags`,
-  `test_stop_cancels_trailing_refresh_that_is_mid_flight`.
+  `test_stop_cancels_trailing_refresh_that_is_mid_flight`,
+  `test_webhook_refreshes_claim_in_flight_slot_before_refreshing`.
 
 ### PB-011. Webhooks are unauthenticated when neither secret nor dashboard password is set
 
@@ -377,8 +391,10 @@ findings are kept under [Resolved history](#resolved-history).
   `WEBHOOK_SECRET` before the endpoints are enabled. Fix DOC-01 to match.
 - **Resolution (Batch 3):** Both webhook routes return `403` when neither a
   webhook secret nor `DASHBOARD_PASSWORD` is configured. The check (and the
-  Basic Auth fallback) runs before the body is read. Regression test:
-  `test_unauthenticated_webhooks_rejected_before_reading_body`.
+  Basic Auth fallback) runs before the body is read, and so does a check that
+  the signature header is present with an allowed `<algo>=` prefix. Regression
+  tests: `test_unauthenticated_webhooks_rejected_before_reading_body`,
+  `test_unusable_signature_rejected_before_reading_body`.
 
 ### PB-012. No clickjacking protection
 
@@ -392,8 +408,11 @@ findings are kept under [Resolved history](#resolved-history).
 - **Resolution (Batch 3):** `SecurityHeadersMiddleware` adds
   `X-Frame-Options: DENY`, `Content-Security-Policy: frame-ancestors 'none'`
   and `X-Content-Type-Options: nosniff` to every response, including `400`
-  host errors and `401`s. Regression test:
-  `test_security_headers_on_success_auth_and_host_errors`.
+  host errors and `401`s. Unhandled-exception `500`s (produced by Starlette's
+  outermost `ServerErrorMiddleware`) get them from a dedicated exception
+  handler. Regression tests:
+  `test_security_headers_on_success_auth_and_host_errors`,
+  `test_unhandled_error_500_still_has_security_headers`.
 
 ### PB-013. A provider's poll loop dies if its error handler raises, and shutdown then hangs
 
@@ -619,9 +638,9 @@ findings are kept under [Resolved history](#resolved-history).
   before any auth check.
 - **Fix direction:** Reject bodies over about 25 MB (GitHub's maximum payload)
   based on `Content-Length`, and cap streamed reads.
-- **Resolution (Batch 3):** `_read_bounded_body` rejects a `Content-Length`
-  over 25 MB before reading and stops streaming once the body exceeds it
-  (`413`). Regression tests: `test_oversized_streamed_webhook_body_returns_413`,
+- **Resolution (Batch 3):** `_read_bounded_body` rejects a negative or
+  non-numeric `Content-Length` (`400`) or one over 25 MB before reading, and
+  stops streaming before a chunk would push the body past the limit (`413`). Regression tests: `test_oversized_streamed_webhook_body_returns_413`,
   `test_read_bounded_body_checks_content_length_before_reading`.
 
 ### PB-027 ✔︎ GitHub webhook accepts `sha1=` inside `X-Hub-Signature-256`
@@ -682,7 +701,13 @@ findings are kept under [Resolved history](#resolved-history).
   setting). README has a reverse-proxy section with nginx, Caddy and Apache
   examples. Regression tests:
   `test_public_origin_accepts_proxy_that_rewrites_host`,
-  `test_csrf_ignores_x_forwarded_host_and_proto`.
+  `test_csrf_ignores_x_forwarded_host_and_proto`. PR review follow-ups: when
+  `Host` is the `PUBLIC_ORIGIN` host the Host fallback is skipped, so an
+  `http://` downgrade behind a Host-forwarding proxy is rejected
+  (`test_public_origin_rejects_http_downgrade_when_proxy_forwards_host`,
+  `test_public_origin_still_allows_direct_local_access`), and wildcard hosts
+  are rejected in `PUBLIC_ORIGIN` and validated for scheme/path/port in
+  `ALLOWED_HOSTS`.
 
 ### PB-031. `%2F` in GitHub repo URLs returns 404 behind Apache's default config
 

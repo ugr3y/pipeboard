@@ -176,6 +176,49 @@ async def test_public_origin_accepts_proxy_that_rewrites_host():
 
 
 @pytest.mark.asyncio
+async def test_public_origin_rejects_http_downgrade_when_proxy_forwards_host():
+    """Proxies that forward Host (nginx `$host`, Caddy, Apache) reach the app as plain http.
+
+    An http:// Origin for the public host must not fall through to the Host comparison.
+    """
+    upstream: list[httpx.Request] = []
+    async with (
+        _app(upstream, public_origin="https://pipeboard.example.com") as app,
+        _client(app, "http://pipeboard.example.com") as client,
+    ):
+        for headers in (
+            {"Origin": "http://pipeboard.example.com"},
+            {"Origin": "http://pipeboard.example.com", "Sec-Fetch-Site": "same-origin"},
+            {"Referer": "http://pipeboard.example.com/"},
+        ):
+            bad = await client.post(TRIGGER_PATH, headers=headers, data={"branch": "main"})
+            assert bad.status_code == 403, headers
+        assert not _triggered(upstream)
+
+        ok = await client.post(
+            TRIGGER_PATH,
+            headers={"Origin": "https://pipeboard.example.com", "Sec-Fetch-Site": "same-origin"},
+            data={"branch": "main"},
+        )
+        assert ok.status_code < 300
+        assert _triggered(upstream)
+
+
+@pytest.mark.asyncio
+async def test_public_origin_still_allows_direct_local_access():
+    async with (
+        _app(public_origin="https://pipeboard.example.com") as app,
+        _client(app, "http://localhost:8000") as client,
+    ):
+        for headers in (
+            {"Origin": "http://localhost:8000"},
+            {"Origin": "http://localhost:8000", "Sec-Fetch-Site": "same-origin"},
+        ):
+            resp = await client.post(TRIGGER_PATH, headers=headers, data={"branch": "main"})
+            assert resp.status_code < 300, headers
+
+
+@pytest.mark.asyncio
 async def test_csrf_ignores_x_forwarded_host_and_proto():
     upstream: list[httpx.Request] = []
     async with _app(upstream) as app, _client(app) as client:
@@ -243,6 +286,26 @@ async def test_security_headers_on_success_auth_and_host_errors():
         assert resp.headers["X-Frame-Options"] == "DENY"
         assert resp.headers["Content-Security-Policy"] == "frame-ancestors 'none'"
         assert resp.headers["X-Content-Type-Options"] == "nosniff"
+
+
+@pytest.mark.asyncio
+async def test_unhandled_error_500_still_has_security_headers():
+    # ServerErrorMiddleware wraps user middleware, so this needs the explicit 500 handler.
+    async with _app() as app:
+
+        async def boom() -> None:
+            raise RuntimeError("unexpected")
+
+        app.add_api_route("/boom", boom)
+        transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            resp = await client.get("/boom")
+
+    assert resp.status_code == 500
+    assert resp.text == "Internal Server Error"
+    assert resp.headers["X-Frame-Options"] == "DENY"
+    assert resp.headers["Content-Security-Policy"] == "frame-ancestors 'none'"
+    assert resp.headers["X-Content-Type-Options"] == "nosniff"
 
 
 @pytest.mark.asyncio

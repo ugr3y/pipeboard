@@ -155,7 +155,7 @@ All configuration is loaded from environment variables (or `.env`). At least one
 | `DASHBOARD_PASSWORD` | No | — | If set, protects all UI and API routes with HTTP Basic Auth. Strongly recommended for anything but local use. |
 | `WEBHOOK_SECRET` | No | — | HMAC secret for `POST /api/webhooks/bitbucket` (and GitHub, if `GITHUB_WEBHOOK_SECRET` is empty). Webhooks are rejected unless a webhook secret or `DASHBOARD_PASSWORD` is set. |
 | `ALLOWED_HOSTS` | No | `localhost,127.0.0.1` | Comma-separated hostnames PipeBoard answers to (e.g. `pipeboard.lan,192.168.1.20`). Supports `*.example.com` and `*` (any host; disables the protection). Names only, no ports. `localhost`, `127.0.0.1`, `[::1]` and the `PUBLIC_ORIGIN` host are always allowed. |
-| `PUBLIC_ORIGIN` | No | — | The URL users open, e.g. `https://pipeboard.example.com` (scheme, host and optional port only). Set this behind a reverse proxy; its host is added to `ALLOWED_HOSTS` and used for CSRF checks. |
+| `PUBLIC_ORIGIN` | No | — | The URL users open, e.g. `https://pipeboard.example.com` (scheme, host and optional port only; no wildcards). Set this behind a reverse proxy; its host is added to `ALLOWED_HOSTS` and used for CSRF checks. |
 | `READ_ONLY_MODE` | No | `false` | If `true`, hides trigger/re-run buttons and rejects trigger/re-run API calls with `403`. |
 | `DATABASE_PATH` | No | `/data/pipeboard.db` | Local SQLite database file path. |
 | `REPO_FILTER_REGEX` | No | `.*` | Regex to include only matching repositories (e.g. `^(api\|web)-`). Matched against the slug, and for GitHub also `owner/repo`. |
@@ -170,7 +170,7 @@ PipeBoard checks the `Host` header of every request against `ALLOWED_HOSTS`. Thi
 - **LAN or direct access:** list every name or IP users type into the browser, e.g. `ALLOWED_HOSTS=pipeboard.lan,192.168.1.20`.
 - **Behind a reverse proxy:** set `PUBLIC_ORIGIN` to the URL users open, e.g. `PUBLIC_ORIGIN=https://pipeboard.example.com`. Its host is allowed automatically, and the CSRF check compares browser `Origin`/`Referer` headers against it. That covers TLS termination and proxies that rewrite `Host`.
 
-PipeBoard ignores `X-Forwarded-Host` and `X-Forwarded-Proto` in its CSRF check, because clients can forge them. If your proxy sends PipeBoard an internal hostname that isn't a loopback address (e.g. `Host: pipeboard:8000` from another Docker Compose service), either forward the original `Host` (as in the examples below) or also add that internal name to `ALLOWED_HOSTS`.
+PipeBoard's CSRF check doesn't read `X-Forwarded-Host` or `X-Forwarded-Proto` itself, because clients can forge them. (Uvicorn applies `X-Forwarded-Proto` only from trusted proxy addresses, loopback by default; see its `FORWARDED_ALLOW_IPS` setting.) When `PUBLIC_ORIGIN` is set, a browser origin on the public host must match it exactly, scheme included, so an `http://` downgrade is rejected even though the proxy talks to PipeBoard over plain http. If your proxy sends PipeBoard an internal hostname that isn't a loopback address (e.g. `Host: pipeboard:8000` from another Docker Compose service), either forward the original `Host` (as in the examples below) or also add that internal name to `ALLOWED_HOSTS`.
 
 **nginx** (its default `proxy_set_header Host $proxy_host` sends the upstream name, so forward the original host):
 

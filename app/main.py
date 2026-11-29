@@ -8,7 +8,8 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import httpx
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
@@ -23,7 +24,7 @@ from app.providers.bitbucket import BitbucketProvider
 from app.providers.github import GitHubProvider
 from app.routes.api import router as api_router
 from app.routes.ui import router as ui_router
-from app.security import SecurityHeadersMiddleware
+from app.security import SECURITY_HEADERS, SecurityHeadersMiddleware
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 logger = logging.getLogger(__name__)
@@ -122,6 +123,15 @@ def create_app(
         www_redirect=False,
     )
     app.add_middleware(SecurityHeadersMiddleware)
+
+    # Starlette's ServerErrorMiddleware wraps all user middleware, so unhandled-exception 500s
+    # never pass through SecurityHeadersMiddleware; set the headers on that response directly.
+    async def _unhandled_error(_request: Request, _exc: Exception) -> PlainTextResponse:
+        return PlainTextResponse(
+            "Internal Server Error", status_code=500, headers=dict(SECURITY_HEADERS)
+        )
+
+    app.add_exception_handler(Exception, _unhandled_error)
 
     STATIC_DIR.mkdir(parents=True, exist_ok=True)
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
