@@ -382,3 +382,88 @@ async def test_rate_limit_429_preserves_full_retry_after_fails_fast_and_uses_60s
     assert fallback_attempts == 1
     assert fallback_delays == [60.0]
 
+
+@pytest.mark.asyncio
+async def test_bitbucket_pagination_normalizes_origin_and_enforces_base_path():
+    """PB-019: Bitbucket pagination normalizes host case/default port and enforces /2.0 prefix."""
+    from app.bitbucket_client import BitbucketAPIError
+
+    calls: list[str] = []
+
+    def valid_handler(request: httpx.Request) -> httpx.Response:
+        calls.append(str(request.url))
+        if "page=2" in str(request.url):
+            return httpx.Response(200, json={"values": [{"slug": "svc-b"}]})
+        return httpx.Response(
+            200,
+            json={
+                "values": [{"slug": "svc-a"}],
+                "next": "https://api.bitbucket.org:443/2.0/repositories/acme-workspace?page=2",
+            },
+        )
+
+    settings = make_settings(bitbucket_api_base="https://API.Bitbucket.Org/2.0")
+    async with BitbucketClient(settings, transport=httpx.MockTransport(valid_handler)) as client:
+        repos = await client.list_repositories()
+    assert [r.slug for r in repos] == ["svc-a", "svc-b"]
+    assert len(calls) == 2
+
+    for bad_next in (
+        "http://api.bitbucket.org/2.0/repositories/acme-workspace?page=2",
+        "https://api.bitbucket.org/1.0/repositories/acme-workspace?page=2",
+        "https://api.bitbucket.org/2.00/repositories/acme-workspace?page=2",
+        "https://api.bitbucket.org/2.0/../1.0/repositories/acme-workspace?page=2",
+    ):
+        def bad_handler(request: httpx.Request, next_url: str = bad_next) -> httpx.Response:
+            return httpx.Response(200, json={"values": [], "next": next_url})
+
+        async with BitbucketClient(
+            make_settings(), transport=httpx.MockTransport(bad_handler)
+        ) as client:
+            with pytest.raises(BitbucketAPIError, match="Refusing to follow"):
+                await client.list_repositories()
+
+
+@pytest.mark.asyncio
+async def test_bitbucket_step_log_strict_max_bytes_and_bom_osc_stripping():
+    """PB-021: Bitbucket step logs strip BOM/OSC and stay strictly <= max_bytes."""
+    raw = (
+        "\ufeff\x1b]8;;https://example.com\x07link\x1b]8;;\x07 "
+        "\x1b[32mok\x1b[0m\n"
+    )
+    big = "x" * 2000 + "TAIL-END\n"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "small" in request.url.path:
+            return httpx.Response(200, text=raw)
+        return httpx.Response(200, text=big)
+
+    async with BitbucketClient(make_settings(), transport=httpx.MockTransport(handler)) as client:
+        small = await client.get_step_log("svc-auth", "{p-1}", "{small}")
+        assert small == "link ok\n"
+
+        capped = await client.get_step_log("svc-auth", "{p-1}", "{big}", max_bytes=1000)
+        assert len(capped.encode("utf-8")) <= 1000
+        assert "1000 B" in capped
+        assert capped.endswith("TAIL-END\n")
+
+
+@pytest.mark.asyncio
+async def test_bitbucket_rejects_path_traversal_in_pipeline_and_step_uuids():
+    """PB-039: reject '.', '..', '/', and '\\' in Bitbucket pipeline/step identifiers."""
+    from app.bitbucket_client import BitbucketAPIError
+
+    def fail_handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"Unexpected upstream request: {request.url}")
+
+    async with BitbucketClient(
+        make_settings(), transport=httpx.MockTransport(fail_handler)
+    ) as client:
+        for bad in ("", ".", "..", "a/b", "a\\b"):
+            with pytest.raises(BitbucketAPIError, match="Invalid Bitbucket"):
+                await client.list_pipeline_steps("svc-auth", bad)
+            with pytest.raises(BitbucketAPIError, match="Invalid Bitbucket"):
+                await client.get_step_log("svc-auth", bad, "{step-1}")
+            with pytest.raises(BitbucketAPIError, match="Invalid Bitbucket"):
+                await client.get_step_log("svc-auth", "{pipe-1}", bad)
+

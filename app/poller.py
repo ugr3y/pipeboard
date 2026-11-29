@@ -621,7 +621,7 @@ class PipelinePoller:
                     return False
 
                 await self.db.upsert_pipelines(runs)
-                is_active = any(run.is_active for run in runs[:3])
+                is_active = any(run.is_active for run in runs)
                 await self.db.update_repo_poll_state(repo.repo_key, is_active, utc_now_iso())
                 return True
         except ProviderRateLimitError as exc:

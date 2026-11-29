@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
+import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -89,6 +91,155 @@ CREATE TABLE IF NOT EXISTS app_state (
 );
 """
 
+_LEGACY_MIGRATION_STATEMENTS: tuple[str, ...] = (
+    "ALTER TABLE repositories RENAME TO repositories_legacy",
+    "ALTER TABLE pipelines RENAME TO pipelines_legacy",
+    """
+    CREATE TABLE repositories (
+        repo_key TEXT PRIMARY KEY,
+        provider TEXT NOT NULL DEFAULT 'bitbucket',
+        owner TEXT NOT NULL DEFAULT '',
+        slug TEXT NOT NULL,
+        uuid TEXT NOT NULL DEFAULT '',
+        name TEXT NOT NULL,
+        full_name TEXT NOT NULL DEFAULT '',
+        mainbranch TEXT NOT NULL DEFAULT 'main',
+        web_url TEXT NOT NULL DEFAULT '',
+        pipelines_url TEXT NOT NULL DEFAULT '',
+        has_pipelines INTEGER DEFAULT NULL,
+        pipelines_checked_at TEXT DEFAULT NULL,
+        last_polled_at TEXT DEFAULT NULL,
+        is_active_run INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE pipelines (
+        uuid TEXT PRIMARY KEY,
+        provider TEXT NOT NULL DEFAULT 'bitbucket',
+        repo_key TEXT NOT NULL,
+        repo_slug TEXT NOT NULL,
+        build_number INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        raw_state TEXT NOT NULL DEFAULT '',
+        raw_result TEXT DEFAULT NULL,
+        raw_stage TEXT DEFAULT NULL,
+        ref_type TEXT DEFAULT NULL,
+        ref_name TEXT DEFAULT NULL,
+        selector_type TEXT DEFAULT NULL,
+        selector_pattern TEXT DEFAULT NULL,
+        workflow_id TEXT DEFAULT NULL,
+        workflow_name TEXT DEFAULT NULL,
+        run_url TEXT DEFAULT NULL,
+        commit_hash TEXT DEFAULT NULL,
+        commit_message TEXT DEFAULT NULL,
+        creator_name TEXT DEFAULT NULL,
+        created_on TEXT DEFAULT NULL,
+        completed_on TEXT DEFAULT NULL,
+        duration_seconds INTEGER DEFAULT NULL,
+        target_json TEXT DEFAULT NULL,
+        synced_at TEXT NOT NULL,
+        FOREIGN KEY (repo_key) REFERENCES repositories(repo_key) ON DELETE CASCADE
+    )
+    """,
+    """
+    INSERT INTO repositories (
+        repo_key, provider, owner, slug, uuid, name, full_name,
+        mainbranch, web_url, pipelines_url,
+        has_pipelines, pipelines_checked_at, last_polled_at, is_active_run, updated_at
+    )
+    SELECT
+        'bitbucket:' || slug,
+        'bitbucket',
+        CASE
+            WHEN instr(full_name, '/') > 0
+            THEN substr(full_name, 1, instr(full_name, '/') - 1)
+            ELSE ''
+        END,
+        slug,
+        uuid,
+        name,
+        full_name,
+        mainbranch,
+        web_url,
+        CASE WHEN web_url != '' THEN rtrim(web_url, '/') || '/pipelines' ELSE '' END,
+        has_pipelines,
+        pipelines_checked_at,
+        last_polled_at,
+        is_active_run,
+        updated_at
+    FROM repositories_legacy
+    """,
+    """
+    INSERT INTO pipelines (
+        uuid, provider, repo_key, repo_slug, build_number, status,
+        raw_state, raw_result, raw_stage, ref_type, ref_name,
+        selector_type, selector_pattern, workflow_id, workflow_name, run_url,
+        commit_hash, commit_message, creator_name,
+        created_on, completed_on, duration_seconds, target_json, synced_at
+    )
+    SELECT
+        uuid,
+        'bitbucket',
+        'bitbucket:' || repo_slug,
+        repo_slug,
+        build_number,
+        status,
+        raw_state,
+        raw_result,
+        raw_stage,
+        ref_type,
+        ref_name,
+        selector_type,
+        selector_pattern,
+        NULL,
+        NULL,
+        NULL,
+        commit_hash,
+        commit_message,
+        creator_name,
+        created_on,
+        completed_on,
+        duration_seconds,
+        target_json,
+        synced_at
+    FROM pipelines_legacy
+    """,
+    "DROP TABLE pipelines_legacy",
+    "DROP TABLE repositories_legacy",
+)
+
+# Tie-break SQL for selecting a repository's headline run (PB-014):
+# 1. Most recent created_on timestamp;
+# 2. On same-second ties, prioritize active > failed/error > other so a failed deploy is never
+#    hidden behind a same-second green CI run with a higher per-workflow run_number;
+# 3. Repo-wide monotonic GitHub run ID (gh:<id>) or Bitbucket build_number;
+# 4. build_number as final deterministic fallback.
+_LATEST_RUN_ORDER_SQL = """
+    COALESCE(p2.created_on, '') DESC,
+    CASE
+        WHEN p2.status IN ('IN_PROGRESS', 'PENDING', 'PAUSED') THEN 0
+        WHEN p2.status IN ('FAILED', 'ERROR') THEN 1
+        ELSE 2
+    END ASC,
+    CASE
+        WHEN p2.provider = 'github' AND p2.uuid LIKE 'gh:%'
+        THEN CAST(substr(p2.uuid, 4) AS INTEGER)
+        ELSE p2.build_number
+    END DESC,
+    p2.build_number DESC
+"""
+
+_RECENT_RUN_ORDER_SQL = """
+    COALESCE(created_on, '') DESC,
+    CASE
+        WHEN provider = 'github' AND uuid LIKE 'gh:%'
+        THEN CAST(substr(uuid, 4) AS INTEGER)
+        ELSE build_number
+    END DESC,
+    build_number DESC
+"""
+
 
 def utc_now_iso() -> str:
     """Return the current UTC timestamp as an ISO 8601 string."""
@@ -151,138 +302,33 @@ class Database:
     async def _migrate_legacy_schema_if_needed(self) -> None:
         """Upgrade pre-multi-provider SQLite databases (slug PK) in-place without data loss."""
         assert self._conn is not None
-        async with self._conn.execute("PRAGMA table_info(repositories)") as cursor:
-            columns = {row["name"] for row in await cursor.fetchall()}
-
-        if not columns or "repo_key" in columns:
-            return
-
-        logger.info("Migrating legacy PipeBoard SQLite schema to multi-provider layout...")
+        # PRAGMA foreign_keys is a no-op inside an active transaction in SQLite,
+        # so toggle it outside BEGIN IMMEDIATE / COMMIT.
         await self._conn.execute("PRAGMA foreign_keys=OFF;")
+        in_tx = False
         try:
-            await self._conn.executescript(
-                """
-                BEGIN;
+            await self._conn.execute("BEGIN IMMEDIATE;")
+            in_tx = True
 
-                ALTER TABLE repositories RENAME TO repositories_legacy;
-                ALTER TABLE pipelines RENAME TO pipelines_legacy;
+            async with self._conn.execute("PRAGMA table_info(repositories)") as cursor:
+                columns = {row["name"] for row in await cursor.fetchall()}
 
-                CREATE TABLE repositories (
-                    repo_key TEXT PRIMARY KEY,
-                    provider TEXT NOT NULL DEFAULT 'bitbucket',
-                    owner TEXT NOT NULL DEFAULT '',
-                    slug TEXT NOT NULL,
-                    uuid TEXT NOT NULL DEFAULT '',
-                    name TEXT NOT NULL,
-                    full_name TEXT NOT NULL DEFAULT '',
-                    mainbranch TEXT NOT NULL DEFAULT 'main',
-                    web_url TEXT NOT NULL DEFAULT '',
-                    pipelines_url TEXT NOT NULL DEFAULT '',
-                    has_pipelines INTEGER DEFAULT NULL,
-                    pipelines_checked_at TEXT DEFAULT NULL,
-                    last_polled_at TEXT DEFAULT NULL,
-                    is_active_run INTEGER NOT NULL DEFAULT 0,
-                    updated_at TEXT NOT NULL
-                );
+            if not columns or "repo_key" in columns:
+                await self._conn.execute("ROLLBACK;")
+                in_tx = False
+                return
 
-                CREATE TABLE pipelines (
-                    uuid TEXT PRIMARY KEY,
-                    provider TEXT NOT NULL DEFAULT 'bitbucket',
-                    repo_key TEXT NOT NULL,
-                    repo_slug TEXT NOT NULL,
-                    build_number INTEGER NOT NULL,
-                    status TEXT NOT NULL,
-                    raw_state TEXT NOT NULL DEFAULT '',
-                    raw_result TEXT DEFAULT NULL,
-                    raw_stage TEXT DEFAULT NULL,
-                    ref_type TEXT DEFAULT NULL,
-                    ref_name TEXT DEFAULT NULL,
-                    selector_type TEXT DEFAULT NULL,
-                    selector_pattern TEXT DEFAULT NULL,
-                    workflow_id TEXT DEFAULT NULL,
-                    workflow_name TEXT DEFAULT NULL,
-                    run_url TEXT DEFAULT NULL,
-                    commit_hash TEXT DEFAULT NULL,
-                    commit_message TEXT DEFAULT NULL,
-                    creator_name TEXT DEFAULT NULL,
-                    created_on TEXT DEFAULT NULL,
-                    completed_on TEXT DEFAULT NULL,
-                    duration_seconds INTEGER DEFAULT NULL,
-                    target_json TEXT DEFAULT NULL,
-                    synced_at TEXT NOT NULL,
-                    FOREIGN KEY (repo_key) REFERENCES repositories(repo_key) ON DELETE CASCADE
-                );
+            logger.info("Migrating legacy PipeBoard SQLite schema to multi-provider layout...")
+            for stmt in _LEGACY_MIGRATION_STATEMENTS:
+                await self._conn.execute(stmt)
 
-                INSERT INTO repositories (
-                    repo_key, provider, owner, slug, uuid, name, full_name,
-                    mainbranch, web_url, pipelines_url,
-                    has_pipelines, pipelines_checked_at, last_polled_at, is_active_run, updated_at
-                )
-                SELECT
-                    'bitbucket:' || slug,
-                    'bitbucket',
-                    CASE
-                        WHEN instr(full_name, '/') > 0
-                        THEN substr(full_name, 1, instr(full_name, '/') - 1)
-                        ELSE ''
-                    END,
-                    slug,
-                    uuid,
-                    name,
-                    full_name,
-                    mainbranch,
-                    web_url,
-                    CASE WHEN web_url != '' THEN rtrim(web_url, '/') || '/pipelines' ELSE '' END,
-                    has_pipelines,
-                    pipelines_checked_at,
-                    last_polled_at,
-                    is_active_run,
-                    updated_at
-                FROM repositories_legacy;
-
-                INSERT INTO pipelines (
-                    uuid, provider, repo_key, repo_slug, build_number, status,
-                    raw_state, raw_result, raw_stage, ref_type, ref_name,
-                    selector_type, selector_pattern, workflow_id, workflow_name, run_url,
-                    commit_hash, commit_message, creator_name,
-                    created_on, completed_on, duration_seconds, target_json, synced_at
-                )
-                SELECT
-                    uuid,
-                    'bitbucket',
-                    'bitbucket:' || repo_slug,
-                    repo_slug,
-                    build_number,
-                    status,
-                    raw_state,
-                    raw_result,
-                    raw_stage,
-                    ref_type,
-                    ref_name,
-                    selector_type,
-                    selector_pattern,
-                    NULL,
-                    NULL,
-                    NULL,
-                    commit_hash,
-                    commit_message,
-                    creator_name,
-                    created_on,
-                    completed_on,
-                    duration_seconds,
-                    target_json,
-                    synced_at
-                FROM pipelines_legacy;
-
-                DROP TABLE pipelines_legacy;
-                DROP TABLE repositories_legacy;
-
-                COMMIT;
-                """
-            )
+            await self._conn.execute("COMMIT;")
+            in_tx = False
             logger.info("Legacy SQLite schema migration completed successfully.")
-        except Exception:
-            await self._conn.execute("ROLLBACK;")
+        except BaseException:
+            if in_tx:
+                with contextlib.suppress(sqlite3.OperationalError):
+                    await self._conn.execute("ROLLBACK;")
             raise
         finally:
             await self._conn.execute("PRAGMA foreign_keys=ON;")
@@ -634,71 +680,75 @@ class Database:
             return
         now = utc_now_iso()
         async with self._write_lock:
-            await self.conn.executemany(
-                """
-                INSERT INTO pipelines (
-                    uuid, provider, repo_key, repo_slug, build_number, status,
-                    raw_state, raw_result, raw_stage,
-                    ref_type, ref_name, selector_type, selector_pattern,
-                    workflow_id, workflow_name, run_url,
-                    commit_hash, commit_message, creator_name,
-                    created_on, completed_on, duration_seconds, target_json, synced_at
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(uuid) DO UPDATE SET
-                    provider = excluded.provider,
-                    repo_key = excluded.repo_key,
-                    status = excluded.status,
-                    raw_state = excluded.raw_state,
-                    raw_result = excluded.raw_result,
-                    raw_stage = excluded.raw_stage,
-                    ref_type = excluded.ref_type,
-                    ref_name = excluded.ref_name,
-                    selector_type = excluded.selector_type,
-                    selector_pattern = excluded.selector_pattern,
-                    workflow_id = excluded.workflow_id,
-                    workflow_name = excluded.workflow_name,
-                    run_url = excluded.run_url,
-                    commit_hash = excluded.commit_hash,
-                    commit_message = excluded.commit_message,
-                    creator_name = excluded.creator_name,
-                    created_on = excluded.created_on,
-                    completed_on = excluded.completed_on,
-                    duration_seconds = excluded.duration_seconds,
-                    target_json = excluded.target_json,
-                    synced_at = excluded.synced_at
-                """,
-                [
-                    (
-                        p.uuid,
-                        p.provider.value,
-                        p.repo_key,
-                        p.repo_slug,
-                        p.build_number,
-                        p.status.value,
-                        p.raw_state,
-                        p.raw_result,
-                        p.raw_stage,
-                        p.ref_type,
-                        p.ref_name,
-                        p.selector_type,
-                        p.selector_pattern,
-                        p.workflow_id,
-                        p.workflow_name,
-                        p.run_url,
-                        p.commit_hash,
-                        p.commit_message,
-                        p.creator_name,
-                        p.created_on,
-                        p.completed_on,
-                        p.duration_seconds,
-                        p.target_json,
-                        p.synced_at or now,
+            try:
+                await self.conn.executemany(
+                    """
+                    INSERT INTO pipelines (
+                        uuid, provider, repo_key, repo_slug, build_number, status,
+                        raw_state, raw_result, raw_stage,
+                        ref_type, ref_name, selector_type, selector_pattern,
+                        workflow_id, workflow_name, run_url,
+                        commit_hash, commit_message, creator_name,
+                        created_on, completed_on, duration_seconds, target_json, synced_at
                     )
-                    for p in pipelines
-                ],
-            )
-            await self.conn.commit()
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(uuid) DO UPDATE SET
+                        provider = excluded.provider,
+                        repo_key = excluded.repo_key,
+                        status = excluded.status,
+                        raw_state = excluded.raw_state,
+                        raw_result = excluded.raw_result,
+                        raw_stage = excluded.raw_stage,
+                        ref_type = excluded.ref_type,
+                        ref_name = excluded.ref_name,
+                        selector_type = excluded.selector_type,
+                        selector_pattern = excluded.selector_pattern,
+                        workflow_id = excluded.workflow_id,
+                        workflow_name = excluded.workflow_name,
+                        run_url = excluded.run_url,
+                        commit_hash = excluded.commit_hash,
+                        commit_message = excluded.commit_message,
+                        creator_name = excluded.creator_name,
+                        created_on = excluded.created_on,
+                        completed_on = excluded.completed_on,
+                        duration_seconds = excluded.duration_seconds,
+                        target_json = excluded.target_json,
+                        synced_at = excluded.synced_at
+                    """,
+                    [
+                        (
+                            p.uuid,
+                            p.provider.value,
+                            p.repo_key,
+                            p.repo_slug,
+                            p.build_number,
+                            p.status.value,
+                            p.raw_state,
+                            p.raw_result,
+                            p.raw_stage,
+                            p.ref_type,
+                            p.ref_name,
+                            p.selector_type,
+                            p.selector_pattern,
+                            p.workflow_id,
+                            p.workflow_name,
+                            p.run_url,
+                            p.commit_hash,
+                            p.commit_message,
+                            p.creator_name,
+                            p.created_on,
+                            p.completed_on,
+                            p.duration_seconds,
+                            p.target_json,
+                            p.synced_at or now,
+                        )
+                        for p in pipelines
+                    ],
+                )
+                await self.conn.commit()
+            except BaseException:
+                await self.conn.rollback()
+                raise
 
     async def get_pipeline(self, identifier: str, pipeline_uuid: str) -> PipelineRun | None:
         """Fetch a single cached pipeline by repository key/unambiguous slug and UUID."""
@@ -717,10 +767,10 @@ class Database:
         resolved_key = await self._resolve_repo_key(identifier)
         if resolved_key is None:
             return []
-        query = """
+        query = f"""
             SELECT * FROM pipelines
             WHERE repo_key = ?
-            ORDER BY COALESCE(created_on, '') DESC, build_number DESC
+            ORDER BY {_RECENT_RUN_ORDER_SQL}
             LIMIT ?
         """
         async with self.conn.execute(query, (resolved_key, limit)) as cursor:
@@ -737,7 +787,7 @@ class Database:
         settings: Settings | None = None,
     ) -> list[RepoDashboardItem]:
         """Return repositories with Pipelines/Actions enabled along with their latest run."""
-        query = """
+        query = f"""
             SELECT
                 r.repo_key AS r_repo_key,
                 r.provider AS r_provider,
@@ -784,7 +834,7 @@ class Database:
                     SELECT p2.uuid
                     FROM pipelines p2
                     WHERE p2.repo_key = r.repo_key
-                    ORDER BY COALESCE(p2.created_on, '') DESC, p2.build_number DESC
+                    ORDER BY {_LATEST_RUN_ORDER_SQL}
                     LIMIT 1
                 )
             WHERE r.has_pipelines = 1
@@ -924,7 +974,7 @@ class Database:
                     SELECT p2.uuid
                     FROM pipelines p2
                     WHERE p2.repo_key = r.repo_key
-                    ORDER BY COALESCE(p2.created_on, '') DESC, p2.build_number DESC
+                    ORDER BY {_LATEST_RUN_ORDER_SQL}
                     LIMIT 1
                 )
             WHERE r.has_pipelines = 1

@@ -839,3 +839,182 @@ async def test_github_trigger_vars_all_workflow_fetches_failing_marks_metadata_u
     assert "Unable to load workflows" in resp.text
     assert "No manually triggerable workflows on this branch" not in resp.text
     assert "data-no-dispatch-workflows" not in resp.text
+
+
+@pytest.mark.asyncio
+async def test_github_trigger_form_prefills_input_defaults():
+    """PB-035: trigger form prefills declared defaults for every input type."""
+    import base64
+    import json
+    import re
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    wf_yaml = """
+name: Deploy
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        type: choice
+        default: prod
+        options: [staging, prod]
+      dry_run:
+        type: boolean
+        default: true
+      retries:
+        type: number
+        default: 3
+      target_env:
+        type: environment
+        default: production
+      tag:
+        type: string
+        default: v1.0.0
+      note:
+        type: string
+"""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/repos/octo-org/svc-api/actions/workflows":
+            return httpx.Response(
+                200,
+                json={
+                    "workflows": [
+                        {
+                            "id": 101,
+                            "name": "Deploy",
+                            "path": ".github/workflows/deploy.yml",
+                            "state": "active",
+                        }
+                    ]
+                },
+            )
+        if request.url.path.endswith("/deploy.yml"):
+            return httpx.Response(
+                200,
+                json={
+                    "encoding": "base64",
+                    "content": base64.b64encode(wf_yaml.encode()).decode(),
+                },
+            )
+        return httpx.Response(404)
+
+    async with _client(
+        _github_settings(), repos=[GH_REPO], github_transport=httpx.MockTransport(handler)
+    ) as (client, _):
+        resp = await client.get(
+            f"/partials/repos/{GH_KEY}/trigger-vars", params={"branch": "main"}
+        )
+
+    assert resp.status_code == 200
+    match = re.search(
+        r'<script id="custom-vars-data" type="application/json">(.*?)</script>',
+        resp.text,
+        re.DOTALL,
+    )
+    assert match is not None
+    vars_map = json.loads(match.group(1))
+    defs = {item["name"]: item for item in vars_map["101"]}
+    assert defs["env"]["default"] == "prod"
+    assert defs["dry_run"]["default"] == "true"
+    assert defs["retries"]["default"] == "3"
+    assert defs["target_env"]["default"] == "production"
+    assert defs["tag"]["default"] == "v1.0.0"
+    assert defs["note"]["default"] is None
+
+    # Execute the actual pipeboard.js buildInputRow / renderSelectedPipelineVariables when node
+    # is available, verifying every rendered input/select is prefilled with its declared default.
+    node_bin = shutil.which("node")
+    if node_bin is None:
+        return
+
+    js_path = Path(__file__).resolve().parent.parent / "app" / "static" / "pipeboard.js"
+    runner = r"""
+const fs = require("fs");
+const vm = require("vm");
+
+function makeEl(tag) {
+  const el = {
+    tagName: tag.toUpperCase(),
+    id: "",
+    name: "",
+    type: "",
+    value: "",
+    textContent: "",
+    className: "",
+    selected: false,
+    required: false,
+    dataset: {},
+    attrs: {},
+    children: [],
+    classList: { toggle() {}, replace() {} },
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    getAttribute(k) { return this.attrs[k] ?? null; },
+    addEventListener() {},
+    appendChild(child) { this.children.push(child); return child; },
+    append(...nodes) { this.children.push(...nodes); },
+    querySelector(sel) {
+      if (sel === "#custom-pipeline-select") return selectEl;
+      if (sel === "#custom-vars-data") return dataEl;
+      if (sel === "#trigger-variables-list") return listEl;
+      return null;
+    },
+    querySelectorAll() { return []; },
+  };
+  Object.defineProperty(el, "innerHTML", {
+    get() { return ""; },
+    set() { el.children = []; },
+  });
+  return el;
+}
+
+const selectEl = makeEl("select");
+selectEl.value = "101";
+const dataEl = makeEl("script");
+dataEl.textContent = process.argv[2];
+const listEl = makeEl("div");
+const sectionEl = makeEl("div");
+sectionEl.dataset = { supportsAdhoc: "false", supportsSecured: "false" };
+
+const bodyEl = makeEl("body");
+const document = {
+  body: bodyEl,
+  createElement: makeEl,
+  getElementById(id) { return id === "trigger-vars-section" ? sectionEl : null; },
+  querySelectorAll() { return []; },
+};
+const window = { document, setTimeout() {} };
+const ctx = vm.createContext({ window, document, JSON, Array, Boolean, String });
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), ctx);
+window.PipeBoard.renderSelectedPipelineVariables();
+
+const prefilled = {};
+for (const row of listEl.children) {
+  const keyInput = row.children.find((c) => c.name === "var_key");
+  const control = row.children.find((c) => c.name === "var_value");
+  if (control.tagName === "SELECT") {
+    const chosen = control.children.find((o) => o.selected) || control.children[0];
+    prefilled[keyInput.value] = { tag: "SELECT", value: chosen ? chosen.value : "" };
+  } else {
+    prefilled[keyInput.value] = { tag: "INPUT", type: control.type, value: control.value };
+  }
+}
+process.stdout.write(JSON.stringify(prefilled));
+"""
+    proc = subprocess.run(
+        [node_bin, "-e", runner, str(js_path), json.dumps(vars_map)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    prefilled = json.loads(proc.stdout)
+    assert prefilled == {
+        "env": {"tag": "SELECT", "value": "prod"},
+        "dry_run": {"tag": "SELECT", "value": "true"},
+        "retries": {"tag": "INPUT", "type": "number", "value": "3"},
+        "target_env": {"tag": "INPUT", "type": "text", "value": "production"},
+        "tag": {"tag": "INPUT", "type": "text", "value": "v1.0.0"},
+        "note": {"tag": "INPUT", "type": "text", "value": ""},
+    }

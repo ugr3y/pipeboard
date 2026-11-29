@@ -1691,3 +1691,48 @@ async def test_unexpected_refresh_error_logged_with_traceback(
     record = next(r for r in caplog.records if "Unexpected error refreshing" in r.getMessage())
     assert record.exc_info is not None
     assert record.exc_info[0] is RuntimeError
+
+
+@pytest.mark.asyncio
+async def test_refresh_repo_checks_all_runs_for_activity_beyond_first_three(db: Database):
+    """PB-014: active runs beyond index 2 must still keep the repository on fast polling."""
+    repo = Repository(
+        provider=ProviderType.GITHUB,
+        owner="octo-org",
+        slug="multi-wf",
+        name="multi-wf",
+        full_name="octo-org/multi-wf",
+        has_pipelines=True,
+    )
+    await db.upsert_repositories([repo])
+
+    workflow_runs = [
+        {
+            "id": 9000 + i,
+            "run_number": 100 + i,
+            "workflow_id": 10 + i,
+            "name": f"WF-{i}",
+            "status": "in_progress" if i == 4 else "completed",
+            "conclusion": None if i == 4 else "success",
+            "event": "push",
+            "head_branch": "main",
+            "created_at": "2026-11-28T10:00:00Z",
+        }
+        for i in range(5)
+    ]
+
+    def gh_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/repos/octo-org/multi-wf/actions/runs":
+            return httpx.Response(200, json={"workflow_runs": workflow_runs})
+        return httpx.Response(404)
+
+    async with GitHubProvider(
+        _gh_org_settings(), transport=httpx.MockTransport(gh_handler), max_retries=0
+    ) as gh:
+        poller = PipelinePoller(_gh_org_settings(), db, {ProviderType.GITHUB: gh})
+        ok = await poller.refresh_repo(repo.repo_key)
+
+    assert ok is True
+    updated = await db.get_repository(repo.repo_key)
+    assert updated is not None
+    assert updated.is_active_run is True

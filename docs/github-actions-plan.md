@@ -53,12 +53,12 @@ Implemented and verified (`ruff check app tests` + 25 passing tests):
 - **`app/providers/base.py` & `app/providers/__init__.py`:**
   - `CIProvider` runtime-checkable protocol covering discovery, probing, run listing, branches, trigger metadata, triggering, re-running, steps/jobs, and logs.
   - Shared exception hierarchy: `ProviderAPIError`, `ProviderRateLimitError`, `ProviderNotFoundError`.
-  - Shared `strip_ansi()` helper.
+  - Shared `strip_ansi()` (strips leading UTF-8 BOM, CSI, and OSC sequences), `truncate_log_tail()` (output strictly `<= max_bytes` including the truncation header), `RollingTailBuffer`, and normalized API URL validation helpers (`normalized_url_origin`, `validate_same_api_url`).
 - **`app/models.py`:**
-  - `ProviderType` (`bitbucket` / `github`), `ProviderCapabilities`, and `make_repo_key()` (`bitbucket:<slug>` vs `github:<owner>/<repo>`).
+  - `ProviderType` (`bitbucket` / `github`), `ProviderCapabilities`, and `make_repo_key()` (`bitbucket:<slug>` vs owner-qualified `github:<owner>/<repo>`, raising `ValueError` if a GitHub key lacks an owner).
   - `Repository`: added `provider`, `repo_key`, `owner`, `pipelines_url`, and `commit_url(commit_hash)`.
-  - `PipelineRun`: added `provider`, `repo_key`, `workflow_id`, `workflow_name`, `run_url`.
-  - `PipelineVariableDef`: added `input_type` (`string` | `choice` | `boolean` | `environment`), `required`, `description`.
+  - `PipelineRun`: added `provider`, `repo_key` (required when `provider == ProviderType.GITHUB`), `workflow_id`, `workflow_name`, `run_url`.
+  - `PipelineVariableDef`: added `input_type` (`string` | `choice` | `boolean` | `environment` | `number`), `required`, `description`.
   - `CustomPipelineDef`: added `id` (defaults to `name`) and `path` (for GitHub workflow file paths).
   - `DashboardSummary`: added `rate_limits: dict[str, str]`.
 - **`app/providers/bitbucket.py` & `app/bitbucket_client.py`:**
@@ -98,8 +98,8 @@ Implemented and verified (`ruff check app tests` + 25 passing tests):
 - **HTTP Client Details:**
   - Base URL from `settings.github_api_base` (default `https://api.github.com`).
   - Headers: `Authorization: Bearer <token>`, `Accept: application/vnd.github+json`, `X-GitHub-Api-Version: 2022-11-28`, `User-Agent: PipeBoard/0.1.0`.
-  - Pagination: parse RFC 5988 `Link` header for `rel="next"`, validating host matches `github_api_base`.
-  - Rate limits: inspect HTTP `429` and HTTP `403` when `X-RateLimit-Remaining == "0"` or `Retry-After` is present; compute delay from `Retry-After` or `X-RateLimit-Reset - now` (clamped), invoke `on_rate_limit(delay)`, and raise `ProviderRateLimitError` when retries are exhausted.
+  - Pagination: parse RFC 5988 `Link` header for `rel="next"`, validating normalized `(scheme, hostname, effective_port)` and the configured API base path prefix (e.g. `/api/v3/` on GHES).
+  - Rate limits: inspect HTTP `429`, HTTP `403` when `X-RateLimit-Remaining == "0"` or `Retry-After` is present, and secondary/abuse HTTP `403` bodies mentioning `"secondary rate limit"` or `"abuse detection"`; compute the full delay from `Retry-After` or `X-RateLimit-Reset - now` (capped at 86,400 s, 60 s fallback), invoke `on_rate_limit(delay)`, and fail fast with `ProviderRateLimitError` rather than sleeping inline beyond 5 s.
 - **Endpoints & Mapping:**
   - **Status normalization:**
     - `status in {"queued", "requested", "pending"}` → `PipelineStatus.PENDING`
@@ -118,12 +118,12 @@ Implemented and verified (`ruff check app tests` + 25 passing tests):
     - `GITHUB_OWNER_TYPE == "user"` → `GET /users/{owner}/repos?per_page=100` (if `GITHUB_OWNER` matches authenticated `/user` login, prefer `/user/repos?affiliation=owner` filtered by owner so private repos are included)
     - `GITHUB_OWNER_TYPE == "auto"` → resolve owner type once via `GET /users/{owner}` (`type == "Organization"` vs `"User"`).
     - Filter by `settings.compiled_repo_filter` (match against `slug` or `full_name`).
-  - **`probe_has_pipelines(repo)`:** `GET /repos/{owner}/{slug}/actions/workflows?per_page=100` → `True` if any workflow has `state == "active"`.
-  - **`list_pipelines(repo, limit=10)`:** `GET /repos/{owner}/{slug}/actions/runs?per_page={limit}` → map each run to `PipelineRun` with `uuid=f"gh:{run['id']}"`, `build_number=run["run_number"]`, `workflow_id=str(run["workflow_id"])`, `workflow_name=run["name"]`, `ref_name=run["head_branch"]`, `commit_hash=run["head_sha"]`, `commit_message=(run.get("head_commit") or {}).get("message")`, `creator_name=(run.get("actor") or {}).get("login")`, `run_url=run["html_url"]`, `duration_seconds` derived from `run_started_at` / `created_at` → `updated_at` when completed.
-  - **`list_branches(repo)`:** `GET /repos/{owner}/{slug}/branches?per_page=100`.
+  - **`probe_has_pipelines(repo)`:** `GET /repos/{owner}/{slug}/actions/workflows?per_page=100` (capped at 2 pages / 200 workflows, logging an info notice if truncated) → `True` if any workflow has `state == "active"`.
+  - **`list_pipelines(repo, limit=10)`:** `GET /repos/{owner}/{slug}/actions/runs?per_page={limit}` → map each run to `PipelineRun` with `uuid=f"gh:{run['id']}"`, `build_number=run["run_number"]`, `workflow_id=str(run["workflow_id"])`, `workflow_name=run["name"]`, `ref_name=run["head_branch"]` (`ref_type="tag"` for `release`, `"ref"` for ambiguous ref events, `"branch"` otherwise), `commit_hash=run["head_sha"]`, `commit_message=(run.get("head_commit") or {}).get("message")`, `creator_name=(run.get("actor") or {}).get("login")`, `run_url=run["html_url"]`, `duration_seconds` derived from `run_started_at` / `created_at` → `updated_at` when completed.
+  - **`list_branches(repo)`:** `GET /repos/{owner}/{slug}/branches?per_page=100` (capped at 4 pages / 400 branches, logging an info notice if truncated).
   - **`get_trigger_metadata(repo, branch)`:**
     - List active workflows via `GET /repos/{owner}/{slug}/actions/workflows`.
-    - Fetch each workflow YAML at `ref=branch` via `GET /repos/{owner}/{slug}/contents/{path}?ref={branch}` (base64-decode `content`).
+    - Fetch each workflow YAML at `ref=branch` via `GET /repos/{owner}/{slug}/contents/{path}?ref={branch}` (base64-decode `content`, wrapping malformed JSON/base64 and `encoding: "none"` >1 MB files as `GitHubAPIError`).
     - Parse with `app/workflow_parser.py` and return all `workflow_dispatch`-enabled workflows as `ParsedPipelinesYaml(has_default=False, custom=[...])`.
   - **`trigger_pipeline(repo, request)`:**
     - Require `request.custom_pipeline` (workflow ID or filename).
@@ -135,10 +135,11 @@ Implemented and verified (`ruff check app tests` + 25 passing tests):
   - **`list_steps(repo, pipeline_uuid)`:**
     - `GET /repos/{owner}/{slug}/actions/runs/{run_id}/jobs?per_page=100` → map jobs to `list[PipelineStep]` (`uuid=str(job["id"])`, `name=job["name"]`, normalized status, duration from `started_at` → `completed_at`).
   - **`get_step_log(repo, pipeline_uuid, step_uuid, max_bytes=512_000)`:**
-    - Request `GET /repos/{owner}/{slug}/actions/jobs/{job_id}/logs` with `follow_redirects=False`.
-    - On `302`/`307`, fetch `Location` URL using a clean request **without** the GitHub `Authorization` header (signed blob storage rejects cross-origin Bearer auth).
+    - Validate numeric `job_id`, then request `GET /repos/{owner}/{slug}/actions/jobs/{job_id}/logs` with `follow_redirects=False`.
+    - Resolve `Location` with `urljoin`: follow `301`/`308` permanent redirects only on the same normalized API origin/path prefix with auth retained (up to 3 hops, supporting renamed repos).
+    - On `302`/`307`, stream the `Location` URL via `_blob_client` (**without** `Authorization`, `follow_redirects=False`, manually following at most 3 `https://` — or base-scheme — hops) into a memory-bounded `RollingTailBuffer`.
     - On `404`/`410` (e.g., job still running or expired logs), return `""`.
-    - Strip ANSI codes and truncate tail to `max_bytes`.
+    - Strip UTF-8 BOM and CSI/OSC ANSI codes, and return output strictly `<= max_bytes` UTF-8 bytes including the truncation header.
 
 ### 2.3 Phase 2 Tests
 - `tests/test_workflow_parser.py`: all `on:` forms (including YAML 1.1 `True`), input types, defaults, options, required flags, malformed YAML.

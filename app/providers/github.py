@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import binascii
 import logging
 import math
 import re
@@ -12,7 +13,7 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Any, Literal
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, urljoin, urlparse
 
 import httpx
 
@@ -33,7 +34,10 @@ from app.providers.base import (
     ProviderAPIError,
     ProviderNotFoundError,
     ProviderRateLimitError,
+    RollingTailBuffer,
     strip_ansi,
+    truncate_log_tail,
+    validate_same_api_url,
 )
 from app.workflow_parser import parse_github_workflow_yaml
 
@@ -43,6 +47,9 @@ _LINK_ENTRY_RE = re.compile(r"<([^>]+)>([^<]*)")
 _REL_NEXT_RE = re.compile(r';\s*rel\s*=\s*"?next"?(?:\s*;|\s*,|\s*$)', re.IGNORECASE)
 _IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 _SECONDARY_RATE_LIMIT_MARKERS = ("secondary rate limit", "abuse detection")
+_AMBIGUOUS_REF_EVENTS = frozenset({"push", "create", "delete", "workflow_dispatch"})
+_MAX_LOG_REDIRECTS = 3
+_LOG_STREAM_CHUNK_SIZE = 65_536
 
 MIN_RATE_LIMIT_FALLBACK_SECONDS = 60.0
 MAX_RATE_LIMIT_WINDOW_SECONDS = 86_400.0
@@ -150,8 +157,22 @@ def _extract_github_run_id(pipeline_uuid: str) -> str:
     cleaned = pipeline_uuid.strip()
     if cleaned.startswith("gh:"):
         cleaned = cleaned[3:]
-    if not cleaned:
+    if not cleaned or not (cleaned.isascii() and cleaned.isdigit()):
         raise GitHubAPIError("Invalid GitHub workflow run identifier.", status_code=400)
+    return cleaned
+
+
+def _extract_github_job_id(step_uuid: str) -> str:
+    cleaned = step_uuid.strip()
+    if not cleaned or not (cleaned.isascii() and cleaned.isdigit()):
+        raise GitHubAPIError("Invalid GitHub job identifier.", status_code=400)
+    return cleaned
+
+
+def _validate_github_workflow_id(workflow_id: str) -> str:
+    cleaned = workflow_id.strip()
+    if not cleaned or cleaned in {".", ".."} or "/" in cleaned or "\\" in cleaned:
+        raise GitHubAPIError("Invalid GitHub workflow identifier.", status_code=400)
     return cleaned
 
 
@@ -173,20 +194,38 @@ def parse_workflow_run_payload(repo: Repository, payload: dict[str, Any]) -> Pip
     head_commit = payload.get("head_commit") or {}
     actor = payload.get("actor") or payload.get("triggering_actor") or {}
     head_branch = payload.get("head_branch")
+    event = payload.get("event")
+    event_norm = str(event or "").strip().lower()
+    if not head_branch:
+        ref_type: str | None = None
+    elif event_norm == "release":
+        ref_type = "tag"
+    elif event_norm in _AMBIGUOUS_REF_EVENTS:
+        ref_type = "ref"
+    else:
+        ref_type = "branch"
     workflow_id_raw = payload.get("workflow_id")
+
+    raw_run_number = payload.get("run_number") or 0
+    try:
+        build_number = int(raw_run_number)
+    except (TypeError, ValueError) as exc:
+        raise GitHubAPIError(
+            f"Invalid GitHub workflow run_number: {raw_run_number!r}"
+        ) from exc
 
     return PipelineRun(
         uuid=f"gh:{payload.get('id', '')}",
         provider=ProviderType.GITHUB,
         repo_key=repo.repo_key,
         repo_slug=repo.slug,
-        build_number=int(payload.get("run_number") or 0),
+        build_number=build_number,
         status=status,
         raw_state=raw_state,
         raw_result=raw_result,
-        ref_type="branch" if head_branch else None,
+        ref_type=ref_type,
         ref_name=head_branch,
-        selector_type=payload.get("event"),
+        selector_type=event,
         selector_pattern=payload.get("name"),
         workflow_id=str(workflow_id_raw) if workflow_id_raw is not None else None,
         workflow_name=payload.get("name"),
@@ -260,7 +299,7 @@ class GitHubProvider:
             else "auto"
         )  # type: ignore[assignment]
         self.base_url = (raw_api_base or "https://api.github.com").rstrip("/")
-        self._allowed_host = urlparse(self.base_url).netloc
+        self._base_scheme = (urlparse(self.base_url).scheme or "https").lower()
 
         if repo_filter_regex is not None:
             self._repo_filter = re.compile(repo_filter_regex)
@@ -297,10 +336,11 @@ class GitHubProvider:
             transport=transport,
         )
         # Separate client with NO Authorization header for signed log blob redirects.
+        # Redirects are followed manually with scheme and hop limits (PB-020).
         self._blob_client = httpx.AsyncClient(
             headers={"User-Agent": "PipeBoard/0.1.0"},
             timeout=timeout,
-            follow_redirects=True,
+            follow_redirects=False,
             transport=blob_transport or transport,
         )
 
@@ -316,15 +356,48 @@ class GitHubProvider:
         await self.aclose()
 
     def _build_url(self, url_or_path: str) -> str:
-        if url_or_path.startswith("http://") or url_or_path.startswith("https://"):
-            parsed = urlparse(url_or_path)
-            if parsed.netloc != self._allowed_host:
-                raise GitHubAPIError(
-                    f"Refusing to follow pagination URL to unexpected host: {parsed.netloc}"
-                )
-            return url_or_path
+        parsed = urlparse(url_or_path)
+        if parsed.scheme or url_or_path.startswith("//"):
+            try:
+                return validate_same_api_url(url_or_path, self.base_url)
+            except ValueError as exc:
+                raise GitHubAPIError(str(exc)) from exc
         path = url_or_path if url_or_path.startswith("/") else f"/{url_or_path}"
         return f"{self.base_url}{path}"
+
+    @staticmethod
+    def _parse_json_object(response: httpx.Response, context: str) -> dict[str, Any]:
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise GitHubAPIError(
+                f"Malformed JSON in {context} response: {exc}",
+                status_code=response.status_code,
+            ) from exc
+        if not isinstance(payload, dict):
+            raise GitHubAPIError(
+                f"Unexpected {context} response: expected JSON object, "
+                f"got {type(payload).__name__}.",
+                status_code=response.status_code,
+            )
+        return payload
+
+    @staticmethod
+    def _parse_json_list(response: httpx.Response, context: str) -> list[Any]:
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise GitHubAPIError(
+                f"Malformed JSON in {context} response: {exc}",
+                status_code=response.status_code,
+            ) from exc
+        if not isinstance(payload, list):
+            raise GitHubAPIError(
+                f"Unexpected {context} response: expected JSON list, "
+                f"got {type(payload).__name__}.",
+                status_code=response.status_code,
+            )
+        return payload
 
     @staticmethod
     def _is_rate_limit_response(response: httpx.Response) -> bool:
@@ -514,19 +587,7 @@ class GitHubProvider:
             return self._resolved_owner_type
 
         response = await self._request("GET", f"/users/{quote(self.owner, safe='')}")
-        try:
-            payload = response.json()
-        except ValueError as exc:
-            raise GitHubAPIError(
-                f"Malformed JSON resolving GitHub owner '{self.owner}': {exc}",
-                status_code=response.status_code,
-            ) from exc
-        if not isinstance(payload, dict):
-            raise GitHubAPIError(
-                f"Unexpected response type resolving GitHub owner '{self.owner}': "
-                f"expected object, got {type(payload).__name__}.",
-                status_code=response.status_code,
-            )
+        payload = self._parse_json_object(response, f"GitHub owner '{self.owner}'")
         owner_type = payload.get("type")
         if not isinstance(owner_type, str) or owner_type.lower() not in {"organization", "user"}:
             raise GitHubAPIError(
@@ -562,19 +623,7 @@ class GitHubProvider:
             # discovery aborts rather than pruning private repositories from a partial list.
             raise
 
-        try:
-            payload = response.json()
-        except ValueError as exc:
-            raise GitHubAPIError(
-                f"Malformed JSON in GitHub /user response: {exc}",
-                status_code=response.status_code,
-            ) from exc
-        if not isinstance(payload, dict):
-            raise GitHubAPIError(
-                f"Unexpected GitHub /user payload type: expected object, got "
-                f"{type(payload).__name__}.",
-                status_code=response.status_code,
-            )
+        payload = self._parse_json_object(response, "GitHub /user")
 
         login = payload.get("login")
         self._authenticated_login = str(login).strip() if login else None
@@ -620,19 +669,7 @@ class GitHubProvider:
 
         while next_url and pages < max_pages:
             response = await self._request("GET", next_url, params=params)
-            try:
-                payload = response.json()
-            except ValueError as exc:
-                raise GitHubAPIError(
-                    f"Malformed JSON in GitHub repository discovery response: {exc}",
-                    status_code=response.status_code,
-                ) from exc
-            if not isinstance(payload, list):
-                raise GitHubAPIError(
-                    "Unexpected GitHub repository discovery response: expected JSON list, "
-                    f"got {type(payload).__name__}.",
-                    status_code=response.status_code,
-                )
+            payload = self._parse_json_list(response, "GitHub repository discovery")
             pages += 1
 
             for item in payload:
@@ -706,13 +743,27 @@ class GitHubProvider:
 
         while next_url and pages < max_pages:
             response = await self._request("GET", next_url, params=params)
-            payload = response.json()
+            payload = self._parse_json_object(response, "GitHub workflows")
+            raw_workflows = payload.get("workflows", [])
+            if not isinstance(raw_workflows, list):
+                raise GitHubAPIError(
+                    "Unexpected GitHub workflows response: 'workflows' must be a JSON list.",
+                    status_code=response.status_code,
+                )
             pages += 1
-            for item in payload.get("workflows", []):
+            for item in raw_workflows:
                 if isinstance(item, dict):
                     workflows.append(item)
             next_url = parse_link_next(response.headers.get("Link"))
             params = None
+
+        if next_url is not None:
+            logger.info(
+                "GitHub workflows listing for %s truncated at %d pages (%d workflows fetched).",
+                repo.repo_key,
+                max_pages,
+                len(workflows),
+            )
 
         return workflows
 
@@ -730,10 +781,16 @@ class GitHubProvider:
         path = f"/repos/{quote(owner, safe='')}/{quote(slug, safe='')}/actions/runs"
         per_page = max(1, min(limit, 100))
         response = await self._request("GET", path, params={"per_page": per_page})
-        payload = response.json()
+        payload = self._parse_json_object(response, "GitHub workflow runs")
+        raw_runs = payload.get("workflow_runs", [])
+        if not isinstance(raw_runs, list):
+            raise GitHubAPIError(
+                "Unexpected GitHub workflow runs response: 'workflow_runs' must be a JSON list.",
+                status_code=response.status_code,
+            )
         return [
             parse_workflow_run_payload(repo, item)
-            for item in payload.get("workflow_runs", [])
+            for item in raw_runs
             if isinstance(item, dict)
         ]
 
@@ -743,7 +800,7 @@ class GitHubProvider:
         per_page: int = 100,
         max_pages: int = 4,
     ) -> list[str]:
-        """List branch names for a GitHub repository."""
+        """List branch names for a GitHub repository (capped at 4 pages / 400 branches)."""
         owner, slug = self._owner_and_slug(repo)
         next_url: str | None = f"/repos/{quote(owner, safe='')}/{quote(slug, safe='')}/branches"
         params: dict[str, Any] | None = {"per_page": per_page}
@@ -752,15 +809,22 @@ class GitHubProvider:
 
         while next_url and pages < max_pages:
             response = await self._request("GET", next_url, params=params)
-            payload = response.json()
+            payload = self._parse_json_list(response, "GitHub branches")
             pages += 1
-            if isinstance(payload, list):
-                for item in payload:
-                    name = item.get("name") if isinstance(item, dict) else None
-                    if name:
-                        branches.append(str(name))
+            for item in payload:
+                name = item.get("name") if isinstance(item, dict) else None
+                if name:
+                    branches.append(str(name))
             next_url = parse_link_next(response.headers.get("Link"))
             params = None
+
+        if next_url is not None:
+            logger.info(
+                "GitHub branch listing for %s truncated at %d pages (%d branches fetched).",
+                repo.repo_key,
+                max_pages,
+                len(branches),
+            )
 
         return branches
 
@@ -773,17 +837,33 @@ class GitHubProvider:
         except GitHubNotFoundError:
             return None
 
-        payload = response.json()
-        if not isinstance(payload, dict):
-            return None
+        payload = self._parse_json_object(response, f"GitHub file contents for '{file_path}'")
+
+        encoding = str(payload.get("encoding") or "").strip().lower()
+        if encoding == "none":
+            raise GitHubAPIError(
+                f"Workflow file '{file_path}' exceeds GitHub Contents API inline size limit "
+                "(encoding='none').",
+                status_code=response.status_code,
+            )
 
         raw_content = payload.get("content")
         if not isinstance(raw_content, str):
-            return None
+            raise GitHubAPIError(
+                f"Unexpected GitHub contents response for '{file_path}': missing string 'content'.",
+                status_code=response.status_code,
+            )
 
-        encoding = str(payload.get("encoding") or "").lower()
         if encoding == "base64":
-            return base64.b64decode(raw_content).decode("utf-8", errors="replace")
+            compact = "".join(raw_content.split())
+            try:
+                decoded = base64.b64decode(compact, validate=True)
+            except (binascii.Error, ValueError) as exc:
+                raise GitHubAPIError(
+                    f"Malformed base64 content for '{file_path}': {exc}",
+                    status_code=response.status_code,
+                ) from exc
+            return decoded.decode("utf-8", errors="replace")
         return raw_content
 
     async def get_trigger_metadata(
@@ -868,12 +948,13 @@ class GitHubProvider:
         request: TriggerPipelineRequest,
     ) -> PipelineRun | None:
         """Dispatch a GitHub Actions `workflow_dispatch` workflow (asynchronous 204)."""
-        workflow_id = (request.custom_pipeline or "").strip()
-        if not workflow_id:
+        raw_workflow_id = (request.custom_pipeline or "").strip()
+        if not raw_workflow_id:
             raise GitHubAPIError(
                 "A workflow must be selected to trigger GitHub Actions.",
                 status_code=400,
             )
+        workflow_id = _validate_github_workflow_id(raw_workflow_id)
 
         owner, slug = self._owner_and_slug(repo)
         path = (
@@ -932,9 +1013,15 @@ class GitHubProvider:
 
         while next_url and pages < max_pages:
             response = await self._request("GET", next_url, params=params)
-            payload = response.json()
+            payload = self._parse_json_object(response, "GitHub workflow jobs")
+            raw_jobs = payload.get("jobs", [])
+            if not isinstance(raw_jobs, list):
+                raise GitHubAPIError(
+                    "Unexpected GitHub workflow jobs response: 'jobs' must be a JSON list.",
+                    status_code=response.status_code,
+                )
             pages += 1
-            for item in payload.get("jobs", []):
+            for item in raw_jobs:
                 if not isinstance(item, dict):
                     continue
                 status, raw_state, raw_result = normalize_github_status(
@@ -958,7 +1045,71 @@ class GitHubProvider:
             next_url = parse_link_next(response.headers.get("Link"))
             params = None
 
+        if next_url is not None:
+            logger.info(
+                "GitHub jobs listing for %s run %s truncated at %d pages (%d jobs fetched).",
+                repo.repo_key,
+                run_id,
+                max_pages,
+                len(steps),
+            )
+
         return steps
+
+    async def _download_blob_log(self, initial_url: str, *, max_bytes: int) -> str:
+        """Stream a job log from a signed blob URL with strict scheme/hop checks and tail cap."""
+        allowed_schemes = {"https"} if self._base_scheme == "https" else {"https", "http"}
+        current_url = initial_url
+        buffer_limit = max(max_bytes * 2, 4096) if max_bytes > 0 else 0
+
+        for hop in range(_MAX_LOG_REDIRECTS + 1):
+            parsed = urlparse(current_url)
+            scheme = (parsed.scheme or "").lower()
+            if scheme not in allowed_schemes or not parsed.hostname:
+                raise GitHubAPIError(
+                    f"Refusing to follow disallowed log redirect scheme: {scheme or '<empty>'}"
+                )
+            if parsed.username is not None or parsed.password is not None:
+                raise GitHubAPIError("Refusing to follow log redirect URL containing credentials.")
+
+            try:
+                async with self._blob_client.stream("GET", current_url) as blob_response:
+                    if blob_response.status_code in {301, 302, 303, 307, 308}:
+                        location = blob_response.headers.get("Location")
+                        if not location:
+                            return ""
+                        if hop >= _MAX_LOG_REDIRECTS:
+                            raise GitHubAPIError(
+                                "Too many redirects downloading GitHub job logs."
+                            )
+                        current_url = urljoin(str(blob_response.url), location)
+                        continue
+
+                    if blob_response.status_code in {404, 410}:
+                        return ""
+                    if 300 <= blob_response.status_code < 400:
+                        raise GitHubAPIError(
+                            f"Unexpected redirect status {blob_response.status_code} "
+                            "downloading GitHub job logs.",
+                            status_code=blob_response.status_code,
+                        )
+                    if blob_response.is_error:
+                        raise GitHubAPIError(
+                            f"GitHub log download error {blob_response.status_code}",
+                            status_code=blob_response.status_code,
+                        )
+
+                    tail_buf = RollingTailBuffer(buffer_limit)
+                    async for chunk in blob_response.aiter_bytes(
+                        chunk_size=_LOG_STREAM_CHUNK_SIZE
+                    ):
+                        tail_buf.append(chunk)
+                    text = strip_ansi(tail_buf.decode_utf8())
+                    return truncate_log_tail(text, max_bytes, truncated=tail_buf.truncated)
+            except httpx.HTTPError as exc:
+                raise GitHubAPIError(f"Network error downloading GitHub job logs: {exc}") from exc
+
+        raise GitHubAPIError("Too many redirects downloading GitHub job logs.")
 
     async def get_step_log(
         self,
@@ -969,58 +1120,65 @@ class GitHubProvider:
     ) -> str:
         """Fetch ANSI-stripped terminal log output for a GitHub Actions job.
 
-        GitHub responds with a 302 redirect to a signed blob storage URL. We follow
-        the redirect using a separate client without the GitHub `Authorization` header
-        so credentials are never leaked cross-origin and blob storage does not reject
-        the request.
+        - `301`/`308` permanent redirects targeting the same normalized API origin/path prefix
+          (e.g. renamed repositories) are followed with `_client` (retaining auth, up to 3 hops).
+        - `302`/`307` redirects to signed blob storage are resolved via `urljoin` and streamed
+          with `_blob_client` (no `Authorization` header, `follow_redirects=False`, manual hop
+          and scheme checks) into a memory-bounded rolling tail buffer.
         """
         _ = pipeline_uuid  # Job logs are addressed directly by job ID in GitHub Actions.
+        job_id = _extract_github_job_id(step_uuid)
         owner, slug = self._owner_and_slug(repo)
-        path = (
+        current_url: str = (
             f"/repos/{quote(owner, safe='')}/{quote(slug, safe='')}"
-            f"/actions/jobs/{quote(step_uuid, safe='')}/logs"
+            f"/actions/jobs/{quote(job_id, safe='')}/logs"
         )
-        try:
-            response = await self._request(
-                "GET",
-                path,
-                follow_redirects=False,
-                allow_statuses=frozenset({301, 302, 303, 307, 308, 410}),
-            )
-        except GitHubNotFoundError:
-            return ""
 
-        if response.status_code == 410:
-            return ""
-
-        if response.status_code in {301, 302, 303, 307, 308}:
-            location = response.headers.get("Location")
-            if not location:
-                return ""
-            parsed_loc = urlparse(location)
-            if parsed_loc.scheme not in {"http", "https"}:
-                raise GitHubAPIError(
-                    f"Refusing to follow non-HTTP log redirect scheme: {parsed_loc.scheme}"
-                )
+        for hop in range(_MAX_LOG_REDIRECTS + 1):
             try:
-                blob_response = await self._blob_client.get(location)
-            except httpx.HTTPError as exc:
-                raise GitHubAPIError(f"Network error downloading GitHub job logs: {exc}") from exc
-
-            if blob_response.status_code in {404, 410}:
-                return ""
-            if blob_response.is_error:
-                raise GitHubAPIError(
-                    f"GitHub log download error {blob_response.status_code}",
-                    status_code=blob_response.status_code,
+                response = await self._request(
+                    "GET",
+                    current_url,
+                    follow_redirects=False,
+                    allow_statuses=frozenset({301, 302, 307, 308, 410}),
                 )
-            raw_text = blob_response.text
-        else:
-            raw_text = response.text
+            except GitHubNotFoundError:
+                return ""
 
-        text = strip_ansi(raw_text)
-        encoded = text.encode("utf-8")
-        if len(encoded) > max_bytes:
-            tail = encoded[-max_bytes:].decode("utf-8", errors="ignore")
-            return f"... [log truncated to last {max_bytes // 1024} KB] ...\n{tail}"
-        return text
+            if response.status_code == 410:
+                return ""
+
+            if response.status_code in {301, 308}:
+                location = response.headers.get("Location")
+                if not location:
+                    return ""
+                if hop >= _MAX_LOG_REDIRECTS:
+                    raise GitHubAPIError("Too many redirects fetching GitHub job logs.")
+                resolved = urljoin(str(response.url), location)
+                try:
+                    current_url = validate_same_api_url(
+                        resolved,
+                        self.base_url,
+                        context=f"{response.status_code} log redirect",
+                    )
+                except ValueError as exc:
+                    raise GitHubAPIError(str(exc)) from exc
+                continue
+
+            if response.status_code in {302, 307}:
+                location = response.headers.get("Location")
+                if not location:
+                    return ""
+                blob_url = urljoin(str(response.url), location)
+                return await self._download_blob_log(blob_url, max_bytes=max_bytes)
+
+            if 300 <= response.status_code < 400:
+                raise GitHubAPIError(
+                    f"Unexpected redirect status {response.status_code} fetching GitHub job logs.",
+                    status_code=response.status_code,
+                )
+
+            text = strip_ansi(response.text)
+            return truncate_log_tail(text, max_bytes)
+
+        raise GitHubAPIError("Too many redirects fetching GitHub job logs.")
