@@ -8,12 +8,43 @@ on:
 permissions:
   contents: read
 
+# Serialise releases so two tags pushed close together can't race on floating tags.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  # Docker Hub repository; override with the DOCKERHUB_IMAGE repository variable.
+  IMAGE: ${{ vars.DOCKERHUB_IMAGE || 'ugr3y/pipeboard' }}
+
 jobs:
+  verify:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.tag.outputs.version }}
+      latest: ${{ steps.tag.outputs.latest }}
+      major_enabled: ${{ steps.tag.outputs.major_enabled }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0 # all branches and tags, for the ancestry and version checks
+      - name: Require the tagged commit to be on main
+        run: |
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "${GITHUB_SHA}" origin/main; then
+            echo "::error::${GITHUB_REF_NAME} (${GITHUB_SHA}) is not on main. Only tag reviewed, merged commits."
+            exit 1
+          fi
+      - name: Validate tag and package version
+        id: tag
+        run: python3 scripts/check-release-tag.py "${GITHUB_REF_NAME}"
+
   test:
+    needs: verify
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
           cache: pip
@@ -28,86 +59,83 @@ jobs:
         run: pytest
 
   publish:
-    needs: test
+    needs: [verify, test]
     runs-on: ubuntu-latest
+    # Holds the Docker Hub secrets; add required reviewers here to gate publishing.
+    environment: release
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
-      - name: Log in to Docker Hub
-        uses: docker/login-action@v3
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
-      - name: Extract Docker metadata
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ugr3y/pipeboard
-          flavor: |
-            latest=auto
-          tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=semver,pattern={{major}},enable=${{ !startsWith(github.ref, 'refs/tags/v0.') }}
-
-      - name: Build local image for smoke test
-        uses: docker/build-push-action@v6
+      - name: Build amd64 image for smoke test
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           platforms: linux/amd64
           load: true
-          tags: pipeboard:release-test
+          tags: pipeboard:release-test-amd64
           cache-from: type=gha,scope=amd64
           cache-to: type=gha,mode=max,scope=amd64
 
-      - name: Smoke-test container
-        run: |
-          set -euo pipefail
-          cleanup() {
-            docker rm -f pipeboard-smoke >/dev/null 2>&1 || true
-          }
-          trap cleanup EXIT
+      - name: Smoke-test amd64 image
+        env:
+          EXPECTED_VERSION: ${{ needs.verify.outputs.version }}
+        run: scripts/smoke-test.sh pipeboard:release-test-amd64
 
-          docker run -d --name pipeboard-smoke -p 127.0.0.1:8000:8000 \
-            -e GITHUB_ENABLED=true \
-            -e GITHUB_TOKEN=smoke-test-token \
-            -e GITHUB_OWNER=smoke-test \
-            -e GITHUB_API_BASE=http://127.0.0.1:1 \
-            -e ALLOW_INSECURE_API_BASE=true \
-            pipeboard:release-test
+      - name: Build arm64 image for smoke test
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          platforms: linux/arm64
+          load: true
+          tags: pipeboard:release-test-arm64
+          cache-from: type=gha,scope=arm64
+          cache-to: type=gha,mode=max,scope=arm64
 
-          for i in $(seq 1 30); do
-            if curl -fsS http://127.0.0.1:8000/health >/dev/null; then
-              break
-            fi
-            if [ "$i" -eq 30 ]; then
-              docker logs pipeboard-smoke || true
-              exit 1
-            fi
-            sleep 1
-          done
+      - name: Smoke-test arm64 image (QEMU)
+        env:
+          EXPECTED_VERSION: ${{ needs.verify.outputs.version }}
+        run: scripts/smoke-test.sh pipeboard:release-test-arm64 linux/arm64
 
-          curl -fsS http://127.0.0.1:8000/health | python3 -c 'import json, sys; assert json.load(sys.stdin)["status"] == "ok"'
-          curl -fsS http://127.0.0.1:8000/ >/dev/null
-          curl -fsS http://127.0.0.1:8000/static/app.css >/dev/null
-          curl -fsS http://127.0.0.1:8000/static/vendor/htmx.min.js >/dev/null
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
+        with:
+          images: ${{ env.IMAGE }}
+          # Only the highest stable release moves `latest`, and only the highest stable
+          # release of a major line (>= 1) moves `X`, so backports never roll them back.
+          flavor: |
+            latest=${{ needs.verify.outputs.latest }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}},enable=${{ needs.verify.outputs.major_enabled }}
 
+      - name: Log in to Docker Hub
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      # Same Dockerfile, context and per-arch caches as the smoke-tested builds, so the
+      # layers are reused; downloads in the Dockerfile are checksum-pinned either way.
       - name: Build and push multi-arch image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          provenance: mode=max
+          sbom: true
           cache-from: |
             type=gha,scope=amd64
+            type=gha,scope=arm64
             type=gha,scope=multiarch
           cache-to: type=gha,mode=max,scope=multiarch
