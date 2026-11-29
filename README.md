@@ -18,30 +18,61 @@ It ships as a single Docker container with zero external database dependencies (
 
 ---
 
-## Quick Start (Docker Compose)
+## Quick Start
 
-1. Clone the repository and create your environment file:
+### Run the published image (no clone needed)
 
-```bash
-git clone https://github.com/ugr3y/pipeboard.git
-cd pipeboard
-cp .env.example .env
-```
+Prebuilt `amd64` and `arm64` images are published to Docker Hub as [`ugr3y/pipeboard`](https://hub.docker.com/r/ugr3y/pipeboard). Pick a version from the [releases page](https://github.com/ugr3y/pipeboard/releases); the commands below use `0.1.0`.
+
+1. Download that version's example config as `.env`:
+
+   ```bash
+   curl -fsSL -o .env https://raw.githubusercontent.com/ugr3y/pipeboard/v0.1.0/.env.example
+   ```
 
 2. Edit `.env` and configure **at least one** provider:
    - **Bitbucket Cloud:** `BITBUCKET_WORKSPACE` + `BITBUCKET_TOKEN` (see [Bitbucket Token Permissions](#bitbucket-token-permissions)).
    - **GitHub Actions:** `GITHUB_ENABLED=true` + `GITHUB_TOKEN`, and optionally `GITHUB_OWNER` (see [GitHub Token Permissions](#github-token-permissions)).
    - **Both:** set all of the above.
 
+   Set `DASHBOARD_PASSWORD` too before exposing PipeBoard beyond your own machine.
+
    To disable Bitbucket, leave both `BITBUCKET_WORKSPACE` and `BITBUCKET_TOKEN` empty or unset. To disable GitHub, set `GITHUB_ENABLED=false` or leave it empty or unset. Other empty values, such as `GITHUB_API_BASE=`, fall back to their defaults.
 
    Variables exported in the shell or container environment take priority over `.env`. A `GITHUB_TOKEN` exported by the `gh` CLI, Codespaces or a CI runner is ignored unless `GITHUB_ENABLED=true`.
 
+3. Start the container:
+
+   ```bash
+   docker run -d --name pipeboard --restart unless-stopped -p 8000:8000 \
+     --env-file .env \
+     -e DATABASE_PATH=/data/pipeboard.db \
+     -v pipeboard_data:/data ugr3y/pipeboard:0.1.0
+   ```
+
+   Keep the `-e DATABASE_PATH` line: `.env.example` sets a local-development path, which would otherwise put the database inside the container instead of the `pipeboard_data` volume. Docker Compose sets this for you.
+
+4. Open `http://localhost:8000` in your browser.
+
+The newest patch of each `X.Y` line is also tagged `X.Y`, and the highest stable release is also tagged `latest` and, from `1.0.0`, `X`.
+
+### Build from source (Docker Compose)
+
+1. Clone the repository and create your environment file:
+
+   ```bash
+   git clone https://github.com/ugr3y/pipeboard.git
+   cd pipeboard
+   cp .env.example .env
+   ```
+
+2. Edit `.env` and configure at least one provider, as in step 2 above.
+
 3. Start PipeBoard:
 
-```bash
-docker compose up -d --build
-```
+   ```bash
+   docker compose up -d --build
+   ```
 
 4. Open `http://localhost:8000` in your browser.
 
@@ -60,32 +91,6 @@ PipeBoard only answers to `localhost` and `127.0.0.1` by default. To open it by 
 > Set `GITHUB_ENABLED=true` and `GITHUB_TOKEN` whenever you're ready to enable GitHub Actions.
 >
 > **Still using a Bitbucket App Password?** Atlassian has retired App Passwords (removal scheduled for July 28, 2026), so `username:app_password` credentials no longer authenticate. Create an [Atlassian API Token](#option-1-atlassian-api-token-all-plans--recommended-for-free--standard) and set `BITBUCKET_TOKEN=your_atlassian_email:api_token`, keeping `BITBUCKET_AUTH_TYPE=basic`. Note that the username part changes from your Bitbucket username to your Atlassian account email.
-
-### Run the published image (no clone needed)
-
-Prebuilt `amd64` and `arm64` images are published to Docker Hub as [`ugr3y/pipeboard`](https://hub.docker.com/r/ugr3y/pipeboard). Pick a version from the [releases page](https://github.com/ugr3y/pipeboard/releases); the commands below use `0.1.0`.
-
-1. Download that version's example config as `.env`:
-
-   ```bash
-   curl -fsSL -o .env https://raw.githubusercontent.com/ugr3y/pipeboard/v0.1.0/.env.example
-   ```
-
-2. Edit `.env` and configure at least one provider, as in step 2 above. Set `DASHBOARD_PASSWORD` too.
-
-3. Start the container:
-
-   ```bash
-   docker run -d --name pipeboard -p 8000:8000 --env-file .env \
-     -e DATABASE_PATH=/data/pipeboard.db \
-     -v pipeboard_data:/data ugr3y/pipeboard:0.1.0
-   ```
-
-   Keep the `-e DATABASE_PATH` line: `.env.example` sets a local-development path, which would otherwise put the database inside the container instead of the `pipeboard_data` volume. Docker Compose sets this for you.
-
-4. Open `http://localhost:8000` in your browser.
-
-The newest patch of each `X.Y` line is also tagged `X.Y`, and the highest stable release is also tagged `latest` and, from `1.0.0`, `X`.
 
 ---
 
@@ -314,7 +319,7 @@ scripts/smoke-test.sh pipeboard:local
 
 Pushing a `vX.Y.Z` tag runs [`.github/workflows/release.yml`](.github/workflows/release.yml), which tests, smoke-tests both architectures and publishes a multi-arch (`amd64`/`arm64`) image to Docker Hub.
 
-1. Bump the version in both `pyproject.toml` and `app/__init__.py`, and merge that to `main` (or to a `release/X.Y` branch for a backport).
+1. Bump the version in both `pyproject.toml` and `app/__init__.py` (and update the example version in [Quick Start](#quick-start) for stable releases on `main`), then merge that to `main` (or to a `release/X.Y` branch for a backport).
 2. Tag the merge commit and push the tag:
 
    ```bash
