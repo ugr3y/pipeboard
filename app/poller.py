@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -23,6 +24,11 @@ from app.providers.bitbucket import BitbucketProvider
 logger = logging.getLogger(__name__)
 
 _DEFAULT_RATE_LIMIT_BACKOFF_SECONDS = 60.0
+_DEFAULT_WEBHOOK_COOLDOWN_SECONDS = 5.0
+# How often a trailing webhook refresh re-checks whether an in-flight refresh has finished.
+_IN_FLIGHT_RECHECK_SECONDS = 0.25
+# Upper bound on remembered unknown webhook repo keys (each is a debounce timestamp).
+_MAX_UNKNOWN_WEBHOOK_REPOS = 1000
 
 
 def _retry_delay(exc: ProviderRateLimitError) -> float:
@@ -68,11 +74,13 @@ class PipelinePoller:
         max_concurrency: int = 5,
         recheck_disabled_seconds: int = 3600,
         async_refresh_delay: float = 3.0,
+        webhook_cooldown_seconds: float = _DEFAULT_WEBHOOK_COOLDOWN_SECONDS,
     ) -> None:
         self.settings = settings
         self.db = db
         self.recheck_disabled_seconds = recheck_disabled_seconds
         self.async_refresh_delay = async_refresh_delay
+        self.webhook_cooldown_seconds = webhook_cooldown_seconds
 
         if isinstance(providers, BitbucketClient):
             bb_provider = BitbucketProvider(settings, client=providers)
@@ -109,6 +117,14 @@ class PipelinePoller:
         self._provider_errors: dict[ProviderType, str] = {}
         self._provider_discovery_errors: dict[ProviderType, str] = {}
         self._provider_discovery_warnings: dict[ProviderType, str] = {}
+        # Webhook debouncing (PB-009) and per-repo refresh coalescing (PB-010).
+        self._unknown_webhook_repos: dict[str, datetime] = {}
+        self._last_webhook_discovery: dict[ProviderType, datetime] = {}
+        self._webhook_last_refresh: dict[str, float] = {}
+        self._webhook_pending_probe: dict[str, bool] = {}
+        # Strong references: asyncio only keeps weak ones, so an unreferenced task could be
+        # garbage-collected mid-flight. stop() cancels everything in this set.
+        self._trailing_refresh_tasks: set[asyncio.Task[None]] = set()
 
     def _get_semaphore(self, provider: ProviderType | None) -> asyncio.Semaphore:
         if provider is None:
@@ -239,7 +255,7 @@ class PipelinePoller:
         self._task = asyncio.create_task(self._run_loop(), name="pipeboard-poller")
 
     async def stop(self) -> None:
-        """Gracefully stop the background polling loop task."""
+        """Gracefully stop the background polling loop and any pending webhook refreshes."""
         self._stop_event.set()
         if self._task is not None:
             self._task.cancel()
@@ -251,6 +267,14 @@ class PipelinePoller:
                 logger.exception("Background poller task ended with an error: %s", exc)
             finally:
                 self._task = None
+
+        trailing = list(self._trailing_refresh_tasks)
+        for task in trailing:
+            task.cancel()
+        if trailing:
+            await asyncio.gather(*trailing, return_exceptions=True)
+        self._trailing_refresh_tasks.clear()
+        self._webhook_pending_probe.clear()
 
     async def _run_loop(self) -> None:
         """Restore persisted backoff windows and run independent per-provider polling loops."""
@@ -466,8 +490,14 @@ class PipelinePoller:
         *,
         force_probe: bool = False,
         delay_seconds: float = 0.0,
+        reserved: bool = False,
     ) -> bool:
-        """Refresh pipeline history with optional delay and per-provider concurrency limits."""
+        """Refresh pipeline history with optional delay and per-provider concurrency limits.
+
+        ``reserved`` means the caller already claimed ``repo_key`` in the in-flight set
+        (synchronously, so no other refresh could slip in), so the in-flight check is skipped.
+        The slot is still released when the refresh ends.
+        """
         await self._ensure_rate_limits_restored()
 
         if delay_seconds > 0:
@@ -480,7 +510,7 @@ class PipelinePoller:
         repo = await self.db.get_repository(repo_key)
         flight_key = repo.repo_key if repo is not None else repo_key
 
-        if flight_key in self._in_flight_repos:
+        if not reserved and flight_key in self._in_flight_repos:
             return False
 
         self._last_repo_errors.pop(repo_key, None)
@@ -607,6 +637,142 @@ class PipelinePoller:
             return False
         finally:
             self._in_flight_repos.discard(flight_key)
+
+    async def handle_webhook(
+        self,
+        repo_key: str,
+        *,
+        force_probe: bool = False,
+        pipeline_activity: bool = False,
+    ) -> None:
+        """Refresh a repository in response to a webhook, debounced and coalesced.
+
+        - Unknown repo: run discovery at most once per ``POLL_INTERVAL_IDLE`` per provider,
+          and skip repo keys that discovery recently failed to find (PB-009).
+        - Known repo: the first event refreshes immediately. Events within
+          ``webhook_cooldown_seconds`` of it, or while a refresh is in flight, fold into a
+          single trailing refresh, so the last event (e.g. a run completing) is never
+          dropped (PB-010). The trailing refresh probes if any folded event asked to.
+        - ``pipeline_activity`` (workflow / commit-status events) shows the repo has
+          pipelines, so a repo not yet confirmed as having them is re-probed.
+        """
+        if self._stop_event.is_set():
+            return
+
+        repo = await self.db.get_repository(repo_key)
+        if repo is None:
+            ptype = _infer_provider_from_key(repo_key)
+            if ptype in self.providers and self._get_discovery_lock(ptype).locked():
+                # A discovery is already running: wait for its result instead of queueing a
+                # second full listing behind it.
+                async with self._get_discovery_lock(ptype):
+                    pass
+                repo = await self.db.get_repository(repo_key)
+        if repo is None:
+            await self._handle_unknown_repo_webhook(repo_key, force_probe=force_probe)
+            return
+
+        if pipeline_activity and repo.has_pipelines is not True:
+            force_probe = True
+
+        key = repo.repo_key
+        if key in self._webhook_pending_probe:
+            self._webhook_pending_probe[key] = self._webhook_pending_probe[key] or force_probe
+            return
+
+        now = time.monotonic()
+        last = self._webhook_last_refresh.get(key)
+        within_cooldown = last is not None and now - last < self.webhook_cooldown_seconds
+        if within_cooldown or key in self._in_flight_repos:
+            delay = self.webhook_cooldown_seconds - (now - last) if within_cooldown else 0.0
+            self._webhook_pending_probe[key] = force_probe
+            task = asyncio.create_task(self._run_trailing_webhook_refresh(key, max(delay, 0.0)))
+            self._trailing_refresh_tasks.add(task)
+            task.add_done_callback(self._trailing_refresh_tasks.discard)
+            return
+
+        self._webhook_last_refresh[key] = now
+        await self._refresh_claimed(key, force_probe=force_probe)
+
+    async def _refresh_claimed(self, key: str, *, force_probe: bool) -> None:
+        """Claim ``key``'s in-flight slot synchronously, then refresh it.
+
+        Callers have just checked the slot is free with no ``await`` since, so the claim is
+        atomic: a regular poll cannot take the slot while ``refresh_repo`` looks the repo up,
+        which would make this refresh return early and drop the event's ``force_probe``.
+        """
+        self._in_flight_repos.add(key)
+        try:
+            await self.refresh_repo(key, force_probe=force_probe, reserved=True)
+        finally:
+            self._in_flight_repos.discard(key)
+
+    async def _wait_for_stop(self, timeout: float) -> bool:
+        """Sleep up to ``timeout`` seconds; return True if the poller was stopped meanwhile."""
+        try:
+            await asyncio.wait_for(self._stop_event.wait(), timeout=timeout)
+            return True
+        except TimeoutError:
+            return False
+
+    async def _run_trailing_webhook_refresh(self, key: str, delay: float) -> None:
+        try:
+            if delay > 0 and await self._wait_for_stop(delay):
+                return
+            # refresh_repo skips repos already in flight; wait so this event is not dropped.
+            while key in self._in_flight_repos:
+                if await self._wait_for_stop(_IN_FLIGHT_RECHECK_SECONDS):
+                    return
+            # Pop before refreshing so events arriving during the refresh schedule a new one.
+            force_probe = self._webhook_pending_probe.pop(key, False)
+            self._webhook_last_refresh[key] = time.monotonic()
+            await self._refresh_claimed(key, force_probe=force_probe)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Trailing webhook refresh failed for %s", key)
+
+    async def _handle_unknown_repo_webhook(self, repo_key: str, *, force_probe: bool) -> None:
+        ptype = _infer_provider_from_key(repo_key)
+        if ptype is None or ptype not in self.providers:
+            return
+
+        now = datetime.now(UTC)
+        window = timedelta(seconds=self.settings.poll_interval_idle)
+        missed_at = self._unknown_webhook_repos.get(repo_key)
+        if missed_at is not None and now - missed_at < window:
+            logger.debug("Skipping discovery for recently unknown webhook repo %s", repo_key)
+            return
+
+        recent_attempts = [
+            ts
+            for ts in (
+                self._last_discovery_attempt.get(ptype),
+                self._last_webhook_discovery.get(ptype),
+            )
+            if ts is not None
+        ]
+        if recent_attempts and now - max(recent_attempts) < window:
+            # Discovery ran recently and did not find this repo; the next idle discovery will.
+            logger.debug("Discovery for %s ran recently; not re-running for %s", ptype, repo_key)
+            self._remember_unknown_webhook_repo(repo_key, now)
+            return
+
+        self._last_webhook_discovery[ptype] = now
+        await self.refresh_repo(repo_key, force_probe=force_probe)
+        if await self.db.get_repository(repo_key) is None:
+            self._remember_unknown_webhook_repo(repo_key, datetime.now(UTC))
+
+    def _remember_unknown_webhook_repo(self, repo_key: str, when: datetime) -> None:
+        repos = self._unknown_webhook_repos
+        repos.pop(repo_key, None)
+        if len(repos) >= _MAX_UNKNOWN_WEBHOOK_REPOS:
+            cutoff = when - timedelta(seconds=self.settings.poll_interval_idle)
+            for stale in [k for k, ts in repos.items() if ts < cutoff]:
+                del repos[stale]
+            while len(repos) >= _MAX_UNKNOWN_WEBHOOK_REPOS:
+                repos.pop(next(iter(repos)))
+        repos[repo_key] = when
 
     async def _refresh_targets(
         self,

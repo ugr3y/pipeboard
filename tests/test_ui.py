@@ -91,6 +91,7 @@ def _hybrid_settings(**overrides: object) -> Settings:
 def _github_settings(**overrides: object) -> Settings:
     return Settings(
         _env_file=None,
+        allowed_hosts="test",
         github_token="ghp_only_test",
         github_owner="octo-org",
         github_owner_type="org",
@@ -261,7 +262,7 @@ async def test_single_provider_dashboard_hides_filter_and_badges():
 @pytest.mark.asyncio
 async def test_github_without_owner_shows_all_accessible_pill():
     settings = Settings(
-        _env_file=None, github_token="ghp_x", database_path=":memory:"
+        _env_file=None, allowed_hosts="test", github_token="ghp_x", database_path=":memory:"
     )  # type: ignore[call-arg]
     async with _client(settings) as (client, _):
         html = (await client.get("/")).text
@@ -809,6 +810,26 @@ async def test_github_trigger_vars_workflow_list_api_error_marks_metadata_unavai
 
     assert resp.status_code == 200
     assert "GitHub workflows endpoint down" in resp.text
+    assert "Unable to load workflows" in resp.text
+    assert "No manually triggerable workflows on this branch" not in resp.text
+    assert "data-no-dispatch-workflows" not in resp.text
+
+
+@pytest.mark.asyncio
+async def test_github_trigger_vars_all_workflow_fetches_failing_marks_metadata_unavailable():
+    from tests.test_github_provider import _workflows_all_fetches_fail_handler
+
+    async with _client(
+        _github_settings(),
+        repos=[GH_REPO],
+        github_transport=httpx.MockTransport(_workflows_all_fetches_fail_handler),
+    ) as (client, _):
+        resp = await client.get(
+            f"/partials/repos/{GH_KEY}/trigger-vars", params={"branch": "main"}
+        )
+
+    assert resp.status_code == 200
+    assert "contents endpoint down" in resp.text
     assert "Unable to load workflows" in resp.text
     assert "No manually triggerable workflows on this branch" not in resp.text
     assert "data-no-dispatch-workflows" not in resp.text

@@ -13,8 +13,8 @@ It ships as a single Docker container with zero external database dependencies (
 - **Re-runs:** Bitbucket re-triggers the branch or custom pipeline. GitHub uses the native workflow re-run API for the displayed run.
 - **Run History & Logs Drawer:** Inspect recent runs per repository, browse steps or jobs, and view ANSI-cleaned terminal logs. Bitbucket step logs live-tail while running. GitHub job logs appear once each job finishes (GitHub only publishes them then), and the drawer waits for them automatically.
 - **Smart Rate-Limit Protection:** A three-tier background poller per provider polls active runs frequently (`POLL_INTERVAL_ACTIVE`) and idle repositories gently (`POLL_INTERVAL_IDLE`), with bounded concurrency. It skips repositories without pipelines or workflows (re-probing hourly) and backs off on HTTP `429` or GitHub's rate-limited `403`. Each provider backs off independently, so one never stalls the other.
-- **Optional Webhooks:** `POST /api/webhooks/bitbucket` and `POST /api/webhooks/github` trigger near-instant repository refreshes, with HMAC signature validation.
-- **Security Controls:** Optional HTTP Basic Auth (`DASHBOARD_PASSWORD`) across all UI/API routes, with `/health` left open for probes. Also includes `READ_ONLY_MODE=true` to disable triggers and re-runs, CSRF protection on state-changing routes, and consistent enforcement of the configured workspace, owner, and `REPO_FILTER_REGEX` scope.
+- **Optional Webhooks:** `POST /api/webhooks/bitbucket` and `POST /api/webhooks/github` trigger near-instant repository refreshes. Deliveries are verified with an HMAC secret (or Basic Auth), and bursts of events are coalesced so webhooks don't burn API budget.
+- **Security Controls:** Optional HTTP Basic Auth (`DASHBOARD_PASSWORD`) across all UI/API routes, with `/health` as the only unauthenticated endpoint. Also includes `READ_ONLY_MODE=true` to disable triggers and re-runs, a Host allowlist (`ALLOWED_HOSTS`) against DNS rebinding, CSRF protection on state-changing routes, anti-framing headers, and consistent enforcement of the configured workspace, owner, and `REPO_FILTER_REGEX` scope.
 
 ---
 
@@ -41,7 +41,16 @@ docker compose up -d --build
 
 4. Open `http://localhost:8000` in your browser.
 
-> **Upgrading from a Bitbucket-only install?** No PipeBoard configuration changes are required. Existing `.env` files keep working, and the SQLite database is migrated automatically on startup. Add `GITHUB_TOKEN` whenever you're ready to enable GitHub Actions.
+PipeBoard only answers to `localhost` and `127.0.0.1` by default. To open it by LAN IP, hostname or domain, set `ALLOWED_HOSTS` (or `PUBLIC_ORIGIN` behind a reverse proxy). See [Network Access & Reverse Proxies](#network-access--reverse-proxies).
+
+> **Warning:** Without `DASHBOARD_PASSWORD`, anyone who can reach PipeBoard can trigger and re-run pipelines with your tokens. Set a password before exposing it beyond your own machine.
+
+> **Upgrading from an earlier version?** Existing `.env` files keep working, and the SQLite database is migrated automatically on startup. Check these behaviour changes:
+> - **Host allowlist:** if you open PipeBoard by anything other than `localhost` / `127.0.0.1` (a LAN IP, hostname or domain), add it to `ALLOWED_HOSTS`, or set `PUBLIC_ORIGIN` behind a reverse proxy. Otherwise requests fail with `400 Invalid host header`.
+> - **Webhooks:** deliveries are rejected with `403` unless a webhook secret or `DASHBOARD_PASSWORD` is configured.
+> - **API docs:** `/docs`, `/redoc` and `/openapi.json` have been removed; they bypassed Basic Auth.
+>
+> Add `GITHUB_TOKEN` whenever you're ready to enable GitHub Actions.
 >
 > **Still using a Bitbucket App Password?** Atlassian has retired App Passwords (removal scheduled for July 28, 2026), so `username:app_password` credentials no longer authenticate. Create an [Atlassian API Token](#option-1-atlassian-api-token-all-plans--recommended-for-free--standard) and set `BITBUCKET_TOKEN=your_atlassian_email:api_token`, keeping `BITBUCKET_AUTH_TYPE=basic`. Note that the username part changes from your Bitbucket username to your Atlassian account email.
 
@@ -143,12 +152,61 @@ All configuration is loaded from environment variables (or `.env`). At least one
 | `POLL_INTERVAL_ACTIVE` | No | `15` | Poll interval (seconds) for repos with running or pending runs (min `5`). |
 | `POLL_INTERVAL_IDLE` | No | `180` | Poll interval (seconds) for idle repos and repository discovery (min `15`). |
 | `DASHBOARD_USERNAME` | No | `admin` | HTTP Basic Auth username (used when `DASHBOARD_PASSWORD` is set). |
-| `DASHBOARD_PASSWORD` | No | — | If set, protects all UI and API routes with HTTP Basic Auth. |
-| `WEBHOOK_SECRET` | No | — | HMAC secret for `POST /api/webhooks/bitbucket` (and GitHub, if `GITHUB_WEBHOOK_SECRET` is empty). |
+| `DASHBOARD_PASSWORD` | No | — | If set, protects all UI and API routes with HTTP Basic Auth. Strongly recommended for anything but local use. |
+| `WEBHOOK_SECRET` | No | — | HMAC secret for `POST /api/webhooks/bitbucket` (and GitHub, if `GITHUB_WEBHOOK_SECRET` is empty). Webhooks are rejected unless a webhook secret or `DASHBOARD_PASSWORD` is set. |
+| `ALLOWED_HOSTS` | No | `localhost,127.0.0.1` | Comma-separated hostnames PipeBoard answers to (e.g. `pipeboard.lan,192.168.1.20`). Supports `*.example.com` and `*` (any host; disables the protection). Names only, no ports. `localhost`, `127.0.0.1`, `[::1]` and the `PUBLIC_ORIGIN` host are always allowed. |
+| `PUBLIC_ORIGIN` | No | — | The URL users open, e.g. `https://pipeboard.example.com` (scheme, host and optional port only; no wildcards). Set this behind a reverse proxy; its host is added to `ALLOWED_HOSTS` and used for CSRF checks. |
 | `READ_ONLY_MODE` | No | `false` | If `true`, hides trigger/re-run buttons and rejects trigger/re-run API calls with `403`. |
 | `DATABASE_PATH` | No | `/data/pipeboard.db` | Local SQLite database file path. |
 | `REPO_FILTER_REGEX` | No | `.*` | Regex to include only matching repositories (e.g. `^(api\|web)-`). Matched against the slug, and for GitHub also `owner/repo`. |
 | `LOG_LEVEL` | No | `INFO` | Python logging level (`DEBUG`, `INFO`, `WARNING`, `ERROR`). |
+
+---
+
+## Network Access & Reverse Proxies
+
+PipeBoard checks the `Host` header of every request against `ALLOWED_HOSTS`. This blocks DNS-rebinding attacks, where a malicious web page tricks your browser into sending requests to a PipeBoard instance on your network. `localhost`, `127.0.0.1` and `[::1]` are always allowed, so local access and the Docker health check keep working.
+
+- **LAN or direct access:** list every name or IP users type into the browser, e.g. `ALLOWED_HOSTS=pipeboard.lan,192.168.1.20`.
+- **Behind a reverse proxy:** set `PUBLIC_ORIGIN` to the URL users open, e.g. `PUBLIC_ORIGIN=https://pipeboard.example.com`. Its host is allowed automatically, and the CSRF check compares browser `Origin`/`Referer` headers against it. That covers TLS termination and proxies that rewrite `Host`.
+
+PipeBoard's CSRF check doesn't read `X-Forwarded-Host` or `X-Forwarded-Proto` itself, because clients can forge them. (Uvicorn applies `X-Forwarded-Proto` only from trusted proxy addresses, loopback by default; see its `FORWARDED_ALLOW_IPS` setting.) When `PUBLIC_ORIGIN` is set, a browser origin on the public host must match it exactly, scheme included, so an `http://` downgrade is rejected even though the proxy talks to PipeBoard over plain http. If your proxy sends PipeBoard an internal hostname that isn't a loopback address (e.g. `Host: pipeboard:8000` from another Docker Compose service), either forward the original `Host` (as in the examples below) or also add that internal name to `ALLOWED_HOSTS`.
+
+**nginx** (its default `proxy_set_header Host $proxy_host` sends the upstream name, so forward the original host):
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name pipeboard.example.com;
+
+    location / {
+        proxy_pass http://127.0.0.1:8000;
+        proxy_set_header Host $host;
+    }
+}
+```
+
+**Caddy** (forwards the original `Host` by default):
+
+```caddy
+pipeboard.example.com {
+    reverse_proxy 127.0.0.1:8000
+}
+```
+
+**Apache** (GitHub repository URLs contain an encoded `/`, which Apache rejects unless `AllowEncodedSlashes NoDecode` is set):
+
+```apache
+<VirtualHost *:443>
+    ServerName pipeboard.example.com
+    ProxyPreserveHost On
+    AllowEncodedSlashes NoDecode
+    ProxyPass / http://127.0.0.1:8000/ nocanon
+    ProxyPassReverse / http://127.0.0.1:8000/
+</VirtualHost>
+```
+
+With any of these, set `PUBLIC_ORIGIN=https://pipeboard.example.com` and a `DASHBOARD_PASSWORD`.
 
 ---
 
@@ -162,7 +220,7 @@ For near-instant updates when commits are pushed or pipelines start:
    - **Secret:** Same value as `WEBHOOK_SECRET`
    - **Triggers:** `Repository: Push` (and optionally build/pipeline events).
 
-When `WEBHOOK_SECRET` is configured, PipeBoard verifies the `X-Hub-Signature-256` / `X-Hub-Signature` HMAC header directly, so webhooks work even when `DASHBOARD_PASSWORD` is enabled.
+When `WEBHOOK_SECRET` is configured, PipeBoard verifies the HMAC signature directly, so webhooks work even when `DASHBOARD_PASSWORD` is enabled. `X-Hub-Signature-256` must be a `sha256=` signature; the legacy `X-Hub-Signature` header also accepts `sha1=`. Without a secret, deliveries must carry Basic Auth credentials (when `DASHBOARD_PASSWORD` is set) or are rejected with `403`. Events for repositories outside `BITBUCKET_WORKSPACE` or `REPO_FILTER_REGEX` are acknowledged and ignored.
 
 ---
 
@@ -178,7 +236,9 @@ For near-instant updates when workflows start, finish, or code is pushed:
    - **Events:** *Let me select individual events* → **Workflow runs**, **Workflow jobs**, and **Pushes**.
 3. GitHub sends a `ping` on creation. A green check under **Recent Deliveries** confirms PipeBoard accepted the signature.
 
-PipeBoard verifies `X-Hub-Signature-256` on every delivery, so webhooks work even when `DASHBOARD_PASSWORD` is enabled. Events for repositories outside `GITHUB_OWNER` or `REPO_FILTER_REGEX` are acknowledged and ignored. If no webhook secret is configured but `DASHBOARD_PASSWORD` is set, deliveries must instead carry Basic Auth credentials in the URL (`https://user:pass@host/...`).
+PipeBoard verifies `X-Hub-Signature-256` (`sha256=` only) on every delivery, so webhooks work even when `DASHBOARD_PASSWORD` is enabled. Events for repositories outside `GITHUB_OWNER` or `REPO_FILTER_REGEX` are acknowledged and ignored. If no webhook secret is configured but `DASHBOARD_PASSWORD` is set, deliveries must instead carry Basic Auth credentials in the URL (`https://user:pass@host/...`). With neither configured, deliveries are rejected with `403`.
+
+Webhooks speed up updates but don't replace polling. A burst of events for one repository (a push to a multi-job workflow sends many) triggers one refresh immediately and at most one more a few seconds later. Events for repositories PipeBoard hasn't discovered trigger at most one rediscovery per `POLL_INTERVAL_IDLE`.
 
 ---
 

@@ -40,6 +40,7 @@ def _github_settings(**overrides: object) -> Settings:
         "github_owner": "octo-org",
         "github_owner_type": "org",
         "database_path": ":memory:",
+        "allowed_hosts": "test",
     }
     data.update(overrides)
     return Settings(_env_file=None, **data)  # type: ignore[arg-type]
@@ -121,6 +122,7 @@ async def test_github_only_startup_from_environment(monkeypatch, tmp_path):
     monkeypatch.setenv("GITHUB_OWNER", "octo-org")
     monkeypatch.setenv("GITHUB_OWNER_TYPE", "ORG")
     monkeypatch.setenv("DATABASE_PATH", ":memory:")
+    monkeypatch.setenv("ALLOWED_HOSTS", "test")
 
     settings = Settings()  # type: ignore[call-arg]
     assert [p.value for p in settings.enabled_providers] == ["github"]
@@ -606,21 +608,23 @@ async def test_github_webhook_without_secret_falls_back_to_basic_auth():
 
 @pytest.mark.asyncio
 async def test_github_webhook_on_bitbucket_only_instance_is_ignored():
-    async with _app_client(make_settings(), bitbucket_transport=_mock_bitbucket_transport()) as (
-        client,
-        app,
-    ):
+    sign = _signer("gh_secret")
+    async with _app_client(
+        make_settings(github_webhook_secret="gh_secret"),
+        bitbucket_transport=_mock_bitbucket_transport(),
+    ) as (client, app):
+        ping_body = b'{"zen":"hi"}'
         ping = await client.post(
             "/api/webhooks/github",
-            content=b'{"zen":"hi"}',
-            headers={"X-GitHub-Event": "ping"},
+            content=ping_body,
+            headers={"X-GitHub-Event": "ping", "X-Hub-Signature-256": sign(ping_body)},
         )
         assert ping.status_code == 200
 
         resp = await client.post(
             "/api/webhooks/github",
             content=_REPO_BODY,
-            headers={"X-GitHub-Event": "workflow_run"},
+            headers={"X-GitHub-Event": "workflow_run", "X-Hub-Signature-256": sign(_REPO_BODY)},
         )
         assert resp.status_code == 202
         assert resp.json()["status"] == "ignored"

@@ -802,6 +802,7 @@ class GitHubProvider:
 
         custom_defs: list[CustomPipelineDef] = []
         workflow_errors: list[str] = []
+        fetch_failures = 0
 
         for wf in active_workflows:
             wf_path = str(wf.get("path") or "")
@@ -821,6 +822,7 @@ class GitHubProvider:
                     exc.message,
                 )
                 workflow_errors.append(f"{wf_path}: {exc.message}")
+                fetch_failures += 1
                 continue
 
             if raw_yaml is None:
@@ -847,6 +849,10 @@ class GitHubProvider:
                 )
 
         error_msg = "; ".join(workflow_errors) if workflow_errors else None
+        if active_workflows and fetch_failures == len(active_workflows):
+            # Nothing could be inspected, so "no dispatchable workflows" would be misleading;
+            # callers treat ProviderAPIError as unavailable metadata.
+            raise GitHubAPIError(f"Unable to load any workflow file: {error_msg}")
         return (
             ParsedPipelinesYaml(
                 has_default=False,

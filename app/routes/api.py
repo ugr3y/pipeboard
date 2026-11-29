@@ -18,6 +18,7 @@ from app.poller import PipelinePoller
 from app.providers.base import ProviderAPIError, ProviderRateLimitError
 from app.routes._helpers import resolve_repo_and_provider
 from app.security import (
+    SHA256_ONLY,
     require_dashboard_auth,
     require_same_origin,
     require_writable,
@@ -441,6 +442,109 @@ async def list_steps(
     return [step.model_dump() for step in steps]
 
 
+MAX_WEBHOOK_BODY_BYTES = 25 * 1024 * 1024  # GitHub caps webhook payloads at 25 MB.
+_GITHUB_WORKFLOWS_DIR = ".github/workflows/"
+# GitHub lists at most 20 commits in a push payload; a full list may be truncated.
+_GITHUB_PUSH_COMMIT_LIMIT = 20
+_BITBUCKET_PIPELINE_EVENTS = frozenset({"repo:commit_status_created", "repo:commit_status_updated"})
+
+
+def _payload_str(obj: dict[str, Any], key: str) -> str:
+    """Return a stripped string field from a webhook payload, ignoring non-string values."""
+    value = obj.get(key)
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _require_webhook_auth(request: Request, settings: Settings, secret: str) -> None:
+    """Reject deliveries before reading the body when webhooks cannot be authenticated.
+
+    A webhook secret is verified later against the body. Without one, the Basic Auth
+    fallback (``DASHBOARD_PASSWORD``) is checked here; with neither, webhooks are disabled.
+    """
+    if secret:
+        return
+    if not settings.auth_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                "Webhooks are disabled: configure a webhook secret "
+                "(WEBHOOK_SECRET / GITHUB_WEBHOOK_SECRET) or DASHBOARD_PASSWORD."
+            ),
+        )
+    if not verify_basic_credentials(request.headers.get("Authorization"), settings):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required (configure a webhook secret or send Basic Auth).",
+            headers={"WWW-Authenticate": 'Basic realm="PipeBoard"'},
+        )
+
+
+async def _read_bounded_body(request: Request, max_bytes: int = MAX_WEBHOOK_BODY_BYTES) -> bytes:
+    """Read the request body, failing with 413 as soon as it exceeds ``max_bytes``."""
+    too_large = HTTPException(
+        status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+        detail=f"Webhook payload exceeds {max_bytes // (1024 * 1024)} MB.",
+    )
+    content_length = request.headers.get("Content-Length")
+    if content_length is not None:
+        try:
+            declared = int(content_length)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid Content-Length header.") from exc
+        if declared < 0:
+            raise HTTPException(status_code=400, detail="Invalid Content-Length header.")
+        if declared > max_bytes:
+            raise too_large
+
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > max_bytes:
+            raise too_large
+        body.extend(chunk)
+    return bytes(body)
+
+
+def _signature_header_usable(header: str | None, allowed_algorithms: frozenset[str]) -> bool:
+    """Return whether a signature header could verify, without needing the body."""
+    if not header or "=" not in header:
+        return False
+    return header.split("=", 1)[0].strip().lower() in allowed_algorithms
+
+
+def _reject_bad_signature(detail: str) -> HTTPException:
+    return HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=detail)
+
+
+def _parse_json_object(raw_body: bytes) -> dict[str, Any]:
+    try:
+        payload = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid JSON webhook payload.") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Webhook payload must be a JSON object.")
+    return payload
+
+
+def _github_push_touches_workflows(payload: dict[str, Any]) -> bool:
+    """Return whether a GitHub push may have changed ``.github/workflows/``.
+
+    Errs towards ``True`` when the commit list is missing, malformed or possibly truncated.
+    """
+    commits = payload.get("commits")
+    if not isinstance(commits, list) or len(commits) >= _GITHUB_PUSH_COMMIT_LIMIT:
+        return True
+    for commit in commits:
+        if not isinstance(commit, dict):
+            return True
+        for field in ("added", "modified", "removed"):
+            paths = commit.get(field) or []
+            if not isinstance(paths, list):
+                return True
+            if any(isinstance(p, str) and p.startswith(_GITHUB_WORKFLOWS_DIR) for p in paths):
+                return True
+    return False
+
+
 @router.post("/webhooks/bitbucket", status_code=status.HTTP_202_ACCEPTED)
 async def bitbucket_webhook(
     request: Request,
@@ -450,50 +554,70 @@ async def bitbucket_webhook(
     settings: Settings = request.app.state.settings
     poller: PipelinePoller = request.app.state.poller
 
-    raw_body = await request.body()
+    _require_webhook_auth(request, settings, settings.webhook_secret)
 
+    sig_header: str | None = None
+    allowed = SHA256_ONLY
     if settings.webhook_secret:
-        sig = request.headers.get("X-Hub-Signature-256") or request.headers.get("X-Hub-Signature")
-        if not verify_webhook_signature(raw_body, sig, settings.webhook_secret):
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid or missing webhook signature.",
-            )
-    elif settings.auth_enabled and not verify_basic_credentials(
-        request.headers.get("Authorization"),
-        settings,
+        sig_header = request.headers.get("X-Hub-Signature-256")
+        if sig_header is None:
+            # Legacy header: Bitbucket may still send sha1 here.
+            sig_header = request.headers.get("X-Hub-Signature")
+            allowed = frozenset({"sha256", "sha1"})
+        # Reject missing/unsupported signatures before buffering up to 25 MB.
+        if not _signature_header_usable(sig_header, allowed):
+            raise _reject_bad_signature("Invalid or missing webhook signature.")
+
+    raw_body = await _read_bounded_body(request)
+
+    if settings.webhook_secret and not verify_webhook_signature(
+        raw_body, sig_header, settings.webhook_secret, allowed_algorithms=allowed
     ):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Authentication required (configure WEBHOOK_SECRET or send Basic Auth).",
-            headers={"WWW-Authenticate": 'Basic realm="PipeBoard"'},
-        )
+        raise _reject_bad_signature("Invalid or missing webhook signature.")
 
     if not settings.bitbucket_enabled:
         return {"status": "ignored", "reason": "Bitbucket provider is not enabled."}
 
-    try:
-        payload = json.loads(raw_body.decode("utf-8")) if raw_body else {}
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail="Invalid JSON webhook payload.") from exc
+    payload = _parse_json_object(raw_body)
+    repo_obj = payload.get("repository")
+    if not isinstance(repo_obj, dict):
+        repo_obj = {}
 
-    repo_obj = payload.get("repository") or {}
-    repo_slug = repo_obj.get("slug")
-    if not repo_slug and repo_obj.get("full_name"):
-        repo_slug = str(repo_obj["full_name"]).split("/")[-1]
-    if not repo_slug and repo_obj.get("name"):
-        repo_slug = str(repo_obj["name"]).strip().lower().replace(" ", "-")
+    full_name = _payload_str(repo_obj, "full_name")
+    repo_slug = _payload_str(repo_obj, "slug")
+    if not repo_slug and full_name:
+        repo_slug = full_name.split("/")[-1]
+    if not repo_slug:
+        name = _payload_str(repo_obj, "name")
+        repo_slug = name.lower().replace(" ", "-")
 
     if not repo_slug:
         return {"status": "ignored", "reason": "No repository slug found in payload."}
 
-    if not settings.compiled_repo_filter.search(str(repo_slug)):
+    workspace_obj = repo_obj.get("workspace")
+    workspace = _payload_str(workspace_obj, "slug") if isinstance(workspace_obj, dict) else ""
+    if not workspace and "/" in full_name:
+        workspace = full_name.split("/", 1)[0].strip()
+    if workspace and workspace.lower() != settings.bitbucket_workspace.lower():
+        return {
+            "status": "ignored",
+            "repo": repo_slug,
+            "reason": "Excluded by BITBUCKET_WORKSPACE.",
+        }
+
+    if not settings.compiled_repo_filter.search(repo_slug):
         return {"status": "ignored", "repo": repo_slug, "reason": "Excluded by REPO_FILTER_REGEX."}
 
     event_key = request.headers.get("X-Event-Key", "unknown")
-    repo_key = make_repo_key(ProviderType.BITBUCKET, str(repo_slug))
+    repo_key = make_repo_key(ProviderType.BITBUCKET, repo_slug)
     logger.info("Received Bitbucket webhook (%s) for repository %s", event_key, repo_slug)
-    background_tasks.add_task(poller.refresh_repo, repo_key, force_probe=True)
+    # Push payloads carry no file list, so any push may have changed bitbucket-pipelines.yml.
+    background_tasks.add_task(
+        poller.handle_webhook,
+        repo_key,
+        force_probe=event_key == "repo:push",
+        pipeline_activity=event_key in _BITBUCKET_PIPELINE_EVENTS,
+    )
 
     return {"status": "accepted", "event": event_key, "repo": repo_slug}
 
@@ -507,36 +631,19 @@ async def github_webhook(
     settings: Settings = request.app.state.settings
     poller: PipelinePoller = request.app.state.poller
 
-    raw_body = await request.body()
     secret = settings.effective_github_webhook_secret
+    _require_webhook_auth(request, settings, secret)
+    sig_header = request.headers.get("X-Hub-Signature-256")
+    # Reject missing/unsupported signatures before buffering up to 25 MB.
+    if secret and not _signature_header_usable(sig_header, SHA256_ONLY):
+        raise _reject_bad_signature("Invalid or missing GitHub webhook signature.")
 
-    if secret:
-        sig = request.headers.get("X-Hub-Signature-256")
-        if not verify_webhook_signature(raw_body, sig, secret):
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid or missing GitHub webhook signature.",
-            )
-    elif settings.auth_enabled and not verify_basic_credentials(
-        request.headers.get("Authorization"),
-        settings,
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=(
-                "Authentication required (configure GITHUB_WEBHOOK_SECRET / "
-                "WEBHOOK_SECRET or send Basic Auth)."
-            ),
-            headers={"WWW-Authenticate": 'Basic realm="PipeBoard"'},
-        )
+    raw_body = await _read_bounded_body(request)
 
-    try:
-        payload = json.loads(raw_body.decode("utf-8")) if raw_body else {}
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail="Invalid JSON webhook payload.") from exc
+    if secret and not verify_webhook_signature(raw_body, sig_header, secret):
+        raise _reject_bad_signature("Invalid or missing GitHub webhook signature.")
 
-    if not isinstance(payload, dict):
-        raise HTTPException(status_code=400, detail="Webhook payload must be a JSON object.")
+    payload = _parse_json_object(raw_body)
 
     event_name = request.headers.get("X-GitHub-Event", "").strip().lower()
     if event_name == "ping":
@@ -565,17 +672,15 @@ async def github_webhook(
             status_code=status.HTTP_202_ACCEPTED,
         )
 
-    repo_obj = payload.get("repository") or {}
+    repo_obj = payload.get("repository")
     if not isinstance(repo_obj, dict):
         repo_obj = {}
 
-    full_name = str(repo_obj.get("full_name") or "").strip()
-    repo_name = str(repo_obj.get("name") or "").strip()
+    full_name = _payload_str(repo_obj, "full_name")
+    repo_name = _payload_str(repo_obj, "name")
     if not full_name:
-        owner_obj = repo_obj.get("owner") or {}
-        owner_login = (
-            str(owner_obj.get("login") or "").strip() if isinstance(owner_obj, dict) else ""
-        )
+        owner_obj = repo_obj.get("owner")
+        owner_login = _payload_str(owner_obj, "login") if isinstance(owner_obj, dict) else ""
         if owner_login and repo_name:
             full_name = f"{owner_login}/{repo_name}"
 
@@ -620,7 +725,13 @@ async def github_webhook(
 
     repo_key = make_repo_key(ProviderType.GITHUB, repo_name, full_name)
     logger.info("Received GitHub webhook (%s) for repository %s", event_name, full_name)
-    background_tasks.add_task(poller.refresh_repo, repo_key, force_probe=True)
+    is_push = event_name == "push"
+    background_tasks.add_task(
+        poller.handle_webhook,
+        repo_key,
+        force_probe=is_push and _github_push_touches_workflows(payload),
+        pipeline_activity=not is_push,
+    )
 
     return JSONResponse(
         {

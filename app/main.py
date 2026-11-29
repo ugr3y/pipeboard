@@ -8,8 +8,10 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import httpx
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import PlainTextResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from app import __version__
 from app.bitbucket_client import BitbucketClient
@@ -22,6 +24,7 @@ from app.providers.bitbucket import BitbucketProvider
 from app.providers.github import GitHubProvider
 from app.routes.api import router as api_router
 from app.routes.ui import router as ui_router
+from app.security import SECURITY_HEADERS, SecurityHeadersMiddleware
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 logger = logging.getLogger(__name__)
@@ -105,7 +108,30 @@ def create_app(
         description="Self-hosted Bitbucket Cloud & GitHub Actions Dashboard",
         version=__version__,
         lifespan=lifespan,
+        # The schema and docs UIs would bypass DASHBOARD_PASSWORD; /health stays the only
+        # unauthenticated route.
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
     )
+
+    # Host allowlist blocks DNS rebinding; added first so SecurityHeadersMiddleware (outermost)
+    # also decorates its 400 responses.
+    app.add_middleware(
+        TrustedHostMiddleware,
+        allowed_hosts=resolved_settings.parsed_allowed_hosts,
+        www_redirect=False,
+    )
+    app.add_middleware(SecurityHeadersMiddleware)
+
+    # Starlette's ServerErrorMiddleware wraps all user middleware, so unhandled-exception 500s
+    # never pass through SecurityHeadersMiddleware; set the headers on that response directly.
+    async def _unhandled_error(_request: Request, _exc: Exception) -> PlainTextResponse:
+        return PlainTextResponse(
+            "Internal Server Error", status_code=500, headers=dict(SECURITY_HEADERS)
+        )
+
+    app.add_exception_handler(Exception, _unhandled_error)
 
     STATIC_DIR.mkdir(parents=True, exist_ok=True)
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")

@@ -49,7 +49,7 @@ findings are kept under [Resolved history](#resolved-history).
 | PB-003 ✔︎ | Rate-limit backoff capped at 120 s, and requests sleep up to ~6 min | GitHub / Bitbucket clients | Fixed (Batch 2) |
 | PB-004 ✔︎ | A failed discovery retries every 5 s and stops all run polling for that provider | Poller | Fixed (Batch 2) |
 | PB-005 ✔︎ | Rerun with an unknown `pipeline_uuid` triggers the default pipeline on the main branch | Routes / Bitbucket | Fixed (Batch 1) |
-| PB-006 | DNS rebinding bypasses the CSRF check on instances without `DASHBOARD_PASSWORD` | Security | Open |
+| PB-006 | DNS rebinding bypasses the CSRF check on instances without `DASHBOARD_PASSWORD` | Security | Fixed (Batch 3) |
 
 ### P2
 
@@ -57,14 +57,14 @@ findings are kept under [Resolved history](#resolved-history).
 |----|---------|------|--------|
 | PB-007 | GitHub secondary rate limits are not detected | GitHub provider | Fixed (Batch 2) |
 | PB-008 | `get_trigger_metadata` swallows rate limits and per-workflow errors | GitHub provider | Fixed (Batch 2) |
-| PB-009 | A webhook for an unknown repo runs a full rediscovery every time | Webhooks / Poller | Open |
-| PB-010 | Every webhook forces a probe (≥2 API calls per event) | Webhooks | Open |
-| PB-011 | Webhooks are unauthenticated when neither secret nor dashboard password is set | Webhooks / Security | Open |
-| PB-012 | No clickjacking protection (`X-Frame-Options` / `frame-ancestors`) | Security | Open |
+| PB-009 | A webhook for an unknown repo runs a full rediscovery every time | Webhooks / Poller | Fixed (Batch 3) |
+| PB-010 | Every webhook forces a probe (≥2 API calls per event) | Webhooks | Fixed (Batch 3) |
+| PB-011 | Webhooks are unauthenticated when neither secret nor dashboard password is set | Webhooks / Security | Fixed (Batch 3) |
+| PB-012 | No clickjacking protection (`X-Frame-Options` / `frame-ancestors`) | Security | Fixed (Batch 3) |
 | PB-013 | A provider's poll loop dies if its error handler raises, and shutdown then hangs | Poller | Fixed (Batch 2) |
 | PB-014 | Latest-run tie-break uses the per-workflow `run_number`, which can hide a failure | GitHub provider / Database | Open |
 | PB-015 | A `GITHUB_TOKEN` in the host environment silently enables GitHub on upgrade | Config / Security | Open |
-| PB-016 ✔︎ | Non-ASCII Basic Auth credentials or signature headers return 500 | Security | Open |
+| PB-016 ✔︎ | Non-ASCII Basic Auth credentials or signature headers return 500 | Security | Fixed (Batch 3) |
 | PB-017 ✔︎ | Empty values for a disabled provider's variables fail startup | Config | Open |
 
 ### P3
@@ -78,12 +78,12 @@ findings are kept under [Resolved history](#resolved-history).
 | PB-022 | Unvalidated JSON/base64 raise non-`ProviderAPIError` exceptions | GitHub provider | Open |
 | PB-023 | YAML 1.1 coercion corrupts choice options and defaults (`yes` → `true`) | Workflow parser | Fixed (Batch 1) |
 | PB-024 | Malformed JSON trigger body returns 500 | Routes | Open |
-| PB-025 | Bitbucket webhook: non-object payload returns 500, and the payload workspace is ignored | Webhooks | Open |
-| PB-026 | Webhook request body size is unbounded | Webhooks / Security | Open |
-| PB-027 ✔︎ | GitHub webhook accepts `sha1=` inside `X-Hub-Signature-256` | Webhooks / Security | Open |
-| PB-028 | `/docs`, `/redoc` and `/openapi.json` bypass Basic Auth | Security | Open |
+| PB-025 | Bitbucket webhook: non-object payload returns 500, and the payload workspace is ignored | Webhooks | Fixed (Batch 3) |
+| PB-026 | Webhook request body size is unbounded | Webhooks / Security | Fixed (Batch 3) |
+| PB-027 ✔︎ | GitHub webhook accepts `sha1=` inside `X-Hub-Signature-256` | Webhooks / Security | Fixed (Batch 3) |
+| PB-028 | `/docs`, `/redoc` and `/openapi.json` bypass Basic Auth | Security | Fixed (Batch 3) |
 | PB-029 | A stale cached repo from a disabled provider causes a permanent 409 on bare slugs | Routes / Database | Open |
-| PB-030 | CSRF check returns 403 behind reverse proxies that rewrite `Host` | Security / Deployment | Open |
+| PB-030 | CSRF check returns 403 behind reverse proxies that rewrite `Host` | Security / Deployment | Fixed (Batch 3) |
 | PB-031 | `%2F` in GitHub repo URLs returns 404 behind Apache's default config | Deployment | Open |
 | PB-032 | `upsert_pipelines` does not roll back on failure | Database | Open |
 | PB-033 | Migration check runs outside the write transaction (multi-worker race) | Database | Open |
@@ -107,15 +107,15 @@ findings are kept under [Resolved history](#resolved-history).
 
 | ID | Inaccuracy | File | Status |
 |----|-----------|------|--------|
-| DOC-01 | "Verifies `X-Hub-Signature-256` on every delivery" is false without a secret | `README.md:181` | Open |
-| DOC-02 | "All UI/API routes protected, only `/health` open" is false | `README.md:17`, `README.md:146` | Open |
+| DOC-01 | "Verifies `X-Hub-Signature-256` on every delivery" is false without a secret | `README.md:181` | Fixed (Batch 3) |
+| DOC-02 | "All UI/API routes protected, only `/health` open" is false | `README.md:17`, `README.md:146` | Fixed (Batch 3) |
 | DOC-03 | The API budget paragraph understates the cost and says webhooks reduce polling | `README.md:125` | Open |
 | DOC-04 | The poller is described as "three-tier" | `README.md:15` | Open |
 | DOC-05 | The Repository Access Token 403 is stated as fact but was never verified | `README.md:84` | Open |
 | DOC-06 | `BITBUCKET_API_BASE` is undocumented | `README.md`, `.env.example` | Open |
 | DOC-07 | "Leave a provider's variables empty to disable it" breaks startup | `.env.example:7`, `README.md:34` | Open |
 | DOC-08 | The upgrade note says no configuration changes are required | `README.md:44` | Open |
-| DOC-09 | The plan says "SHA-1-only signatures → 401" | `docs/github-actions-plan.md` (Phase 5) | Open |
+| DOC-09 | The plan says "SHA-1-only signatures → 401" | `docs/github-actions-plan.md` (Phase 5) | Fixed (Batch 3) |
 | DOC-10 | The plan says `docker compose build` was not run (now verified) | `docs/github-actions-plan.md` (Phase 5 follow-ups) | Open |
 | DOC-11 | Phase 1/2 spec claims overstate the pagination, redirect and truncation behaviour | `docs/github-actions-plan.md` (Phases 1–2) | Open |
 
@@ -263,6 +263,16 @@ findings are kept under [Resolved history](#resolved-history).
     derive the expected origin from it.
   - Default it to `localhost`/`127.0.0.1`.
   - Document running without `DASHBOARD_PASSWORD` as LAN-unsafe.
+- **Resolution (Batch 3):** Added `ALLOWED_HOSTS` (default `localhost,127.0.0.1`),
+  enforced by Starlette's `TrustedHostMiddleware` with `www_redirect=False`.
+  `localhost`, `127.0.0.1` and `[::1]` are always allowed (Docker
+  `HEALTHCHECK`), as is the `PUBLIC_ORIGIN` host. Entries are validated in
+  `Settings`, so a malformed wildcard fails cleanly instead of tripping
+  Starlette's `assert`. The CSRF check now trusts `Host` only after this
+  allowlist. README documents running without `DASHBOARD_PASSWORD` as
+  LAN-unsafe. Regression tests: `test_trusted_host_blocks_dns_rebinding_host`,
+  `test_loopback_hosts_always_allowed_for_healthcheck`,
+  `test_allowed_hosts_rejects_malformed_entries_cleanly`.
 
 ## P2 details
 
@@ -310,6 +320,13 @@ findings are kept under [Resolved history](#resolved-history).
   `test_github_trigger_modal_branch_rate_limit_shown_once`,
   `test_github_trigger_vars_parse_error_without_dispatch_keeps_hint`,
   `test_github_trigger_vars_workflow_list_api_error_marks_metadata_unavailable`.
+- **Review follow-up (Batch 3 PR):** if the workflow list loads but *every*
+  workflow-file fetch fails, `get_trigger_metadata` raises `GitHubAPIError`,
+  so the modal shows "Unable to load workflows" instead of "No manually
+  triggerable workflows". Partial failures still return the usable workflows
+  plus the per-workflow errors. Regression tests:
+  `test_get_trigger_metadata_raises_when_every_workflow_fetch_fails`,
+  `test_github_trigger_vars_all_workflow_fetches_failing_marks_metadata_unavailable`.
 
 ### PB-009. A webhook for an unknown repo runs a full rediscovery every time
 
@@ -326,6 +343,16 @@ findings are kept under [Resolved history](#resolved-history).
 - **Fix direction:** Debounce discovery triggered by webhooks, e.g. at most
   once per `POLL_INTERVAL_IDLE`. Remember recently-missed repo keys and skip
   them.
+- **Resolution (Batch 3):** Webhooks now go through
+  `PipelinePoller.handle_webhook`. For an uncached repo, discovery runs at most
+  once per `POLL_INTERVAL_IDLE` per provider (counting the poller's own
+  discovery attempts), and repo keys discovery failed to find are skipped for
+  the same window (bounded to 1,000 keys). A webhook arriving while a
+  discovery is running waits for it instead of queueing a second listing.
+  Regression tests: `test_unknown_repo_webhooks_debounce_discovery`,
+  `test_recent_scheduled_discovery_suppresses_unknown_repo_webhook_discovery`,
+  `test_unknown_repo_webhook_waits_for_in_progress_discovery`,
+  `test_webhook_amplification_end_to_end_request_counts`.
 
 ### PB-010. Every webhook forces a probe (≥2 API calls per event)
 
@@ -336,6 +363,22 @@ findings are kept under [Resolved history](#resolved-history).
 - **Fix direction:** Only force a probe on `push` events that change
   `.github/workflows/` (or `bitbucket-pipelines.yml`). Coalesce refreshes per
   repo over a short window.
+- **Resolution (Batch 3):** Probes are forced only by a GitHub `push` that
+  touches `.github/workflows/` (or whose commit list is missing, malformed or
+  possibly truncated at 20) and by Bitbucket `repo:push`. Workflow and
+  commit-status events probe only repos not yet confirmed to have pipelines.
+  Per-repo refreshes are coalesced: the first event refreshes immediately, and
+  events within 5 s (or during an in-flight refresh) fold into one trailing
+  refresh, which keeps the strongest `force_probe` and is cancelled by
+  `poller.stop()`. Webhook refreshes claim the repo's in-flight slot
+  synchronously (`refresh_repo(..., reserved=True)`), so a regular poll cannot
+  take it mid-lookup and drop a pending probe. 30 workflow events now cost 2
+  requests instead of 60.
+  Regression tests: `test_webhook_burst_refreshes_once_then_once_trailing`,
+  `test_event_during_in_flight_refresh_is_not_dropped`,
+  `test_webhook_events_map_to_probe_and_pipeline_activity_flags`,
+  `test_stop_cancels_trailing_refresh_that_is_mid_flight`,
+  `test_webhook_refreshes_claim_in_flight_slot_before_refreshing`.
 
 ### PB-011. Webhooks are unauthenticated when neither secret nor dashboard password is set
 
@@ -346,6 +389,12 @@ findings are kept under [Resolved history](#resolved-history).
 - **Fix direction:** Reject webhook deliveries (e.g. 403) when no webhook
   secret and no dashboard password is configured, or require
   `WEBHOOK_SECRET` before the endpoints are enabled. Fix DOC-01 to match.
+- **Resolution (Batch 3):** Both webhook routes return `403` when neither a
+  webhook secret nor `DASHBOARD_PASSWORD` is configured. The check (and the
+  Basic Auth fallback) runs before the body is read, and so does a check that
+  the signature header is present with an allowed `<algo>=` prefix. Regression
+  tests: `test_unauthenticated_webhooks_rejected_before_reading_body`,
+  `test_unusable_signature_rejected_before_reading_body`.
 
 ### PB-012. No clickjacking protection
 
@@ -356,6 +405,14 @@ findings are kept under [Resolved history](#resolved-history).
   GitHub "Re-run" button is a single click.
 - **Fix direction:** Add middleware setting `X-Frame-Options: DENY` and
   `Content-Security-Policy: frame-ancestors 'none'`.
+- **Resolution (Batch 3):** `SecurityHeadersMiddleware` adds
+  `X-Frame-Options: DENY`, `Content-Security-Policy: frame-ancestors 'none'`
+  and `X-Content-Type-Options: nosniff` to every response, including `400`
+  host errors and `401`s. Unhandled-exception `500`s (produced by Starlette's
+  outermost `ServerErrorMiddleware`) get them from a dedicated exception
+  handler. Regression tests:
+  `test_security_headers_on_success_auth_and_host_errors`,
+  `test_unhandled_error_500_still_has_security_headers`.
 
 ### PB-013. A provider's poll loop dies if its error handler raises, and shutdown then hangs
 
@@ -432,6 +489,12 @@ findings are kept under [Resolved history](#resolved-history).
     without authentication.
 - **Fix direction:** Compare `.encode("utf-8")` bytes, and treat decode errors
   as auth failure.
+- **Resolution (Batch 3):** `verify_basic_credentials` and
+  `verify_webhook_signature` compare UTF-8 bytes, so non-ASCII input returns
+  `401` and non-ASCII dashboard passwords work. Regression tests:
+  `test_non_ascii_basic_auth_returns_401_not_500`,
+  `test_non_ascii_dashboard_password_can_log_in`,
+  `test_non_ascii_signature_header_returns_401_not_500`.
 
 ### PB-017 ✔︎ Empty values for a disabled provider's variables fail startup
 
@@ -563,6 +626,11 @@ findings are kept under [Resolved history](#resolved-history).
     `bitbucket:api-service`.
 - **Fix direction:** Mirror the GitHub handler's type checks, and verify the
   workspace against `BITBUCKET_WORKSPACE`.
+- **Resolution (Batch 3):** Non-object payloads return `400`; a non-object
+  `repository` and non-string fields are ignored. The workspace from
+  `repository.workspace.slug` (or `full_name`) must match
+  `BITBUCKET_WORKSPACE`, case-insensitively, or the event is ignored. Regression
+  test: `test_bitbucket_webhook_validates_payload_workspace_and_filter`.
 
 ### PB-026. Webhook request body size is unbounded
 
@@ -570,6 +638,10 @@ findings are kept under [Resolved history](#resolved-history).
   before any auth check.
 - **Fix direction:** Reject bodies over about 25 MB (GitHub's maximum payload)
   based on `Content-Length`, and cap streamed reads.
+- **Resolution (Batch 3):** `_read_bounded_body` rejects a negative or
+  non-numeric `Content-Length` (`400`) or one over 25 MB before reading, and
+  stops streaming before a chunk would push the body past the limit (`413`). Regression tests: `test_oversized_streamed_webhook_body_returns_413`,
+  `test_read_bounded_body_checks_content_length_before_reading`.
 
 ### PB-027 ✔︎ GitHub webhook accepts `sha1=` inside `X-Hub-Signature-256`
 
@@ -581,6 +653,12 @@ findings are kept under [Resolved history](#resolved-history).
 - **Fix direction:** Pass the expected algorithm per header and require
   `sha256=` for `X-Hub-Signature-256`. Add a test that a `sha1=` value in
   that header is rejected. See DOC-09.
+- **Resolution (Batch 3):** `verify_webhook_signature` takes
+  `allowed_algorithms` (default `sha256` only). `X-Hub-Signature-256` accepts
+  only `sha256=` on both routes; Bitbucket's legacy `X-Hub-Signature` also
+  accepts `sha1=`. Regression tests:
+  `test_sha1_rejected_in_signature_256_headers_but_allowed_in_bitbucket_legacy_header`,
+  `test_verify_webhook_signature_enforces_allowed_algorithms`.
 
 ### PB-028. `/docs`, `/redoc` and `/openapi.json` bypass Basic Auth
 
@@ -588,6 +666,9 @@ findings are kept under [Resolved history](#resolved-history).
 - **Problem:** All three return 200 even with `DASHBOARD_PASSWORD` set.
 - **Fix direction:** Disable them (`docs_url=None`, `redoc_url=None`,
   `openapi_url=None`) or put them behind the auth dependency. See DOC-02.
+- **Resolution (Batch 3):** Disabled (`docs_url`, `redoc_url`, `openapi_url`
+  set to `None`); `/health` is the only unauthenticated route. Regression test:
+  `test_openapi_and_docs_endpoints_are_disabled`.
 
 ### PB-029. A stale cached repo from a disabled provider causes a permanent 409 on bare slugs
 
@@ -612,6 +693,21 @@ findings are kept under [Resolved history](#resolved-history).
     `X-Forwarded-*`.
 - **Fix direction:** Fold this into PB-006's `ALLOWED_HOSTS` / public-origin
   setting. Add a README reverse-proxy section and tests.
+- **Resolution (Batch 3):** Added `PUBLIC_ORIGIN`. The CSRF check accepts an
+  `Origin`/`Referer` matching `PUBLIC_ORIGIN` exactly, or the request's own
+  (allowlisted) `Host`, with the existing host-only allowance for
+  `Sec-Fetch-Site: same-origin` behind TLS-terminating proxies.
+  `X-Forwarded-Host`/`X-Forwarded-Proto` are ignored (no `TRUST_PROXY_HEADERS`
+  setting). README has a reverse-proxy section with nginx, Caddy and Apache
+  examples. Regression tests:
+  `test_public_origin_accepts_proxy_that_rewrites_host`,
+  `test_csrf_ignores_x_forwarded_host_and_proto`. PR review follow-ups: when
+  `Host` is the `PUBLIC_ORIGIN` host the Host fallback is skipped, so an
+  `http://` downgrade behind a Host-forwarding proxy is rejected
+  (`test_public_origin_rejects_http_downgrade_when_proxy_forwards_host`,
+  `test_public_origin_still_allows_direct_local_access`), and wildcard hosts
+  are rejected in `PUBLIC_ORIGIN` and validated for scheme/path/port in
+  `ALLOWED_HOSTS`.
 
 ### PB-031. `%2F` in GitHub repo URLs returns 404 behind Apache's default config
 
@@ -728,8 +824,10 @@ findings are kept under [Resolved history](#resolved-history).
 
 - **DOC-01** (`README.md:181`): Signatures are verified only when a secret is
   set. Without a secret or dashboard password, webhooks are open (PB-011).
+  *Fixed (Batch 3): README describes the secret, Basic Auth and `403` cases.*
 - **DOC-02** (`README.md:17`, `:146`): `/docs`, `/redoc` and `/openapi.json`
-  are also open (PB-028).
+  are also open (PB-028). *Fixed (Batch 3): the endpoints are disabled, so
+  "`/health` is the only unauthenticated endpoint" is now true.*
 - **DOC-03** (`README.md:125`):
   - Refresh cost is ≥2 requests when probing.
   - Measured idle cost is about 1 + N requests per `POLL_INTERVAL_IDLE` for N
@@ -751,6 +849,8 @@ findings are kept under [Resolved history](#resolved-history).
 - **DOC-09** (`docs/github-actions-plan.md`, Phase 5 webhooks bullet): The plan
   says "SHA-1-only signatures → 401". A `sha1=` value is accepted in
   `X-Hub-Signature-256` (PB-027).
+  *Fixed (Batch 3): the plan notes that `sha1=` in `X-Hub-Signature-256` is
+  rejected.*
 - **DOC-10** (`docs/github-actions-plan.md`, "Not covered / follow-ups"):
   `docker compose build` now succeeds and the container starts (2026-11-28).
 - **DOC-11** (`docs/github-actions-plan.md`, Phases 1–2):
@@ -771,15 +871,7 @@ Each of these should get a regression test when the matching issue is fixed:
   - GHES path-prefix pagination.
   - 301 and relative-`Location` log redirects.
   - Base64 contents with newlines (handled correctly today, but untested).
-- **Poller:**
-  - Webhook amplification (PB-009, PB-010).
 - **Database:** migration failure and rollback, and `upsert_pipelines` rollback.
-- **Security:** each of these mutations still passes the current suite:
-  - allowing `Sec-Fetch-Site: same-site`;
-  - ignoring `X-Forwarded-Host`;
-  - removing `require_dashboard_auth` from the step-log API route;
-  - removing the Bitbucket webhook's `REPO_FILTER_REGEX` check;
-  - accepting `sha1=` in `X-Hub-Signature-256`.
 
 ## Verified sound (2026-11-28)
 
