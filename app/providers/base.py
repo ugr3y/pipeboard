@@ -153,16 +153,15 @@ class StreamingLogTailBuffer:
                     return
 
         combined = self._pending_esc + text
-        cleaned = ANSI_ESCAPE_RE.sub("", combined)
-
-        match = _INCOMPLETE_ANSI_TAIL_RE.search(cleaned)
-        if match and (len(cleaned) - match.start()) <= _MAX_PENDING_ESCAPE_CHARS:
-            self._pending_esc = cleaned[match.start() :]
-            visible = cleaned[: match.start()]
+        match = _INCOMPLETE_ANSI_TAIL_RE.search(combined)
+        if match and (len(combined) - match.start()) <= _MAX_PENDING_ESCAPE_CHARS:
+            self._pending_esc = combined[match.start() :]
+            head = combined[: match.start()]
         else:
             self._pending_esc = ""
-            visible = cleaned
+            head = combined
 
+        visible = ANSI_ESCAPE_RE.sub("", head)
         if visible:
             self._tail.append(visible.encode("utf-8"))
 

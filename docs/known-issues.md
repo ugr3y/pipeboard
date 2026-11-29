@@ -641,6 +641,7 @@ findings are kept under [Resolved history](#resolved-history).
   `BitbucketClient.get_step_log` to `truncate_log_tail`. Regression tests:
   `test_get_step_log_streams_tail_strict_max_bytes_and_strips_bom_and_osc`,
   `test_streaming_ansi_stripping_preserves_visible_tail_and_split_sequences`,
+  `test_streaming_log_tail_buffer_every_split_offset`,
   `test_bitbucket_step_log_strict_max_bytes_and_bom_osc_stripping`.
 
 ### PB-022. Unvalidated JSON/base64 raise non-`ProviderAPIError` exceptions

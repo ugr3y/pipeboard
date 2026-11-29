@@ -1560,8 +1560,12 @@ async def test_pagination_caps_log_truncation_notice(caplog: pytest.LogCaptureFi
 
 
 @pytest.mark.asyncio
-async def test_streaming_ansi_stripping_preserves_visible_tail_and_split_sequences():
+async def test_streaming_ansi_stripping_preserves_visible_tail_and_split_sequences(
+    monkeypatch: pytest.MonkeyPatch,
+):
     """PR #4 review: ANSI escapes are stripped incrementally before tail truncation."""
+    import app.providers.github as github_module
+
     repo = make_repo()
 
     class ChunkedStream(httpx.AsyncByteStream):
@@ -1574,7 +1578,7 @@ async def test_streaming_ansi_stripping_preserves_visible_tail_and_split_sequenc
 
     # 1) Visible text followed by 2,000 SGR resets (>8 KB of escapes) fits in max_bytes=1000
     ansi_flood = [b"important result\n"] + [b"\x1b[0m" * 200] * 10
-    # 2) Escapes and multi-byte UTF-8 split right across chunk boundaries (no leaked '31m')
+    # 2) Escapes and multi-byte UTF-8 split across 1-byte chunks (no leaked OSC body or '31m')
     split_chunks = [
         b"\xef\xbb\xbfhello \x1b[",
         b"31mred\x1b",
@@ -1603,11 +1607,42 @@ async def test_streaming_ansi_stripping_preserves_visible_tail_and_split_sequenc
         out_flood = await prov.get_step_log(repo, "gh:1", "9101", max_bytes=1000)
         assert out_flood == "important result\n"
 
+        # Force 1-byte chunks so httpx does not re-buffer split_chunks into a single read.
+        monkeypatch.setattr(github_module, "_LOG_STREAM_CHUNK_SIZE", 1)
         out_split = await prov.get_step_log(repo, "gh:1", "9102", max_bytes=1000)
         assert out_split == "hello red done 🚀\n"
 
+        monkeypatch.undo()
         out_unterm = await prov.get_step_log(repo, "gh:1", "9103", max_bytes=500)
         assert len(out_unterm.encode("utf-8")) <= 500
+
+
+def test_streaming_log_tail_buffer_every_split_offset():
+    """StreamingLogTailBuffer yields identical clean text across every single byte split."""
+    from app.providers.base import StreamingLogTailBuffer
+
+    payload = (
+        "\ufeff"
+        "start "
+        "\x1b[1;31merr\x1b[0m "
+        "\x1b]8;;https://example.com\x07link\x1b]8;;\x07 "
+        "\x1b]0;Window Title\x1b\\"
+        "ok 🚀\n"
+    ).encode()
+    expected = "start err link ok 🚀\n"
+
+    # Two-chunk split at every byte offset (0..len)
+    for offset in range(len(payload) + 1):
+        buf = StreamingLogTailBuffer(1000)
+        buf.feed(payload[:offset])
+        buf.feed(payload[offset:])
+        assert buf.finish() == expected, f"Mismatch at split offset {offset}"
+
+    # Single-byte streaming across the entire payload
+    byte_buf = StreamingLogTailBuffer(1000)
+    for idx in range(len(payload)):
+        byte_buf.feed(payload[idx : idx + 1])
+    assert byte_buf.finish() == expected
 
 
 @pytest.mark.asyncio
