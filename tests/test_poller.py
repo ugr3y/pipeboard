@@ -2023,3 +2023,50 @@ async def test_get_readonly_run_shares_one_refresh_and_keeps_entry_until_done(db
 
         assert upstream_calls == 2
         assert [r.uuid if r else None for r in results] == ["gh:9001", "gh:9001", "gh:9000"]
+
+
+@pytest.mark.asyncio
+async def test_stop_cancels_in_flight_readonly_refreshes(db: Database):
+    """PipelinePoller.stop() cancels shielded read-only refreshes before resources close."""
+    refresh_started = asyncio.Event()
+    gate = asyncio.Event()
+    calls = 0
+
+    async def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            refresh_started.set()
+            await gate.wait()
+        return httpx.Response(
+            200,
+            json={"workflow_runs": [_readonly_run_payload(9001, "completed", "success")]},
+        )
+
+    async with GitHubProvider(
+        _gh_org_settings(),
+        transport=httpx.MockTransport(handler),
+        max_retries=0,
+    ) as gh:
+        poller = PipelinePoller(_gh_org_settings(), db, {ProviderType.GITHUB: gh})
+        repo = _READONLY_GH_REPO
+        await poller.fetch_recent_pipelines_readonly(repo, limit=5)
+
+        cache = poller._readonly_runs  # type: ignore[attr-defined]
+        cached_run, fetched_at = cache[(repo.repo_key, "gh:9001")]
+        cache[(repo.repo_key, "gh:9001")] = (cached_run, fetched_at - 181)
+
+        caller = asyncio.create_task(poller.get_readonly_run(repo, "gh:9001"))
+        await asyncio.wait_for(refresh_started.wait(), timeout=2.0)
+        # Even if the HTTP caller disconnects, the shielded refresh stays tracked and is
+        # cancelled cleanly by poller.stop().
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+
+        shared_task = poller._readonly_refreshes.get(repo.repo_key)  # type: ignore[attr-defined]
+        assert shared_task is not None and not shared_task.done()
+
+        await poller.stop()
+        assert shared_task.cancelled()
+        assert poller._readonly_refreshes == {}  # type: ignore[attr-defined]

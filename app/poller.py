@@ -455,6 +455,13 @@ class PipelinePoller:
         self._trailing_refresh_tasks.clear()
         self._webhook_pending_probe.clear()
 
+        readonly_refreshes = list(self._readonly_refreshes.values())
+        for task in readonly_refreshes:
+            task.cancel()
+        if readonly_refreshes:
+            await asyncio.gather(*readonly_refreshes, return_exceptions=True)
+        self._readonly_refreshes.clear()
+
     async def _run_loop(self) -> None:
         """Restore persisted backoff windows and run independent per-provider polling loops."""
         try:

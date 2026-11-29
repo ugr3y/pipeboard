@@ -1772,6 +1772,7 @@ async def test_cached_workflow_name_prefers_branch_specific_modal_name():
     the selected branch (the YAML `name:` on that ref), not the default-branch API name."""
     repo = make_repo()
     feature_yaml = "name: Deploy (beta)\non:\n  workflow_dispatch: {}\njobs: {}\n"
+    fail_contents = False
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/repos/octo-org/svc-api/actions/workflows":
@@ -1789,6 +1790,8 @@ async def test_cached_workflow_name_prefers_branch_specific_modal_name():
                 },
             )
         if request.url.path == "/repos/octo-org/svc-api/contents/.github/workflows/deploy.yml":
+            if fail_contents:
+                return httpx.Response(503, json={"message": "Service unavailable"})
             assert request.url.params.get("ref") == "feature"
             return httpx.Response(
                 200,
@@ -1815,6 +1818,19 @@ async def test_cached_workflow_name_prefers_branch_specific_modal_name():
             )
             == "Deploy (beta)"
         )
+        assert (
+            prov.get_cached_workflow_name(repo.repo_key, "deploy.yml", branch="feature")
+            == "Deploy (beta)"
+        )
         # Branches the modal never loaded, or no branch, fall back to the canonical API name.
         assert prov.get_cached_workflow_name(repo.repo_key, "101", branch="main") == "Deploy"
         assert prov.get_cached_workflow_name(repo.repo_key, "101") == "Deploy"
+
+        # A transient failure affecting all workflow fetches must not wipe cached branch names.
+        fail_contents = True
+        with pytest.raises(GitHubAPIError):
+            await prov.get_trigger_metadata(repo, "feature")
+        assert (
+            prov.get_cached_workflow_name(repo.repo_key, "101", branch="feature")
+            == "Deploy (beta)"
+        )

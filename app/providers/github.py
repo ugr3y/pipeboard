@@ -850,7 +850,11 @@ class GitHubProvider:
             if wf_def.id:
                 names[wf_def.id] = wf_def.name
             if wf_def.path:
-                names[wf_def.path] = wf_def.name
+                cleaned_path = wf_def.path.strip()
+                names[cleaned_path] = wf_def.name
+                basename = cleaned_path.rsplit("/", 1)[-1]
+                if basename:
+                    names[basename] = wf_def.name
         key = (repo_key, branch.strip())
         if (
             key not in self._branch_workflow_names
@@ -1041,12 +1045,12 @@ class GitHubProvider:
                     )
                 )
 
-        self._cache_branch_workflow_names(repo.repo_key, branch, custom_defs)
         error_msg = "; ".join(workflow_errors) if workflow_errors else None
         if active_workflows and fetch_failures == len(active_workflows):
             # Nothing could be inspected, so "no dispatchable workflows" would be misleading;
             # callers treat ProviderAPIError as unavailable metadata.
             raise GitHubAPIError(f"Unable to load any workflow file: {error_msg}")
+        self._cache_branch_workflow_names(repo.repo_key, branch, custom_defs)
         return (
             ParsedPipelinesYaml(
                 has_default=False,
