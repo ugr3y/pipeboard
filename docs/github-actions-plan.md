@@ -53,7 +53,7 @@ Implemented and verified (`ruff check app tests` + 25 passing tests):
 - **`app/providers/base.py` & `app/providers/__init__.py`:**
   - `CIProvider` runtime-checkable protocol covering discovery, probing, run listing, branches, trigger metadata, triggering, re-running, steps/jobs, and logs.
   - Shared exception hierarchy: `ProviderAPIError`, `ProviderRateLimitError`, `ProviderNotFoundError`.
-  - Shared `strip_ansi()` (strips leading UTF-8 BOM, CSI, and OSC sequences), `truncate_log_tail()` (output strictly `<= max_bytes` including the truncation header), `RollingTailBuffer`, and normalized API URL validation helpers (`normalized_url_origin`, `validate_same_api_url`).
+  - Shared `strip_ansi()` (strips leading UTF-8 BOM, CSI, and OSC sequences), `truncate_log_tail()` (output strictly `<= max_bytes` including the truncation header), `StreamingLogTailBuffer` / `RollingTailBuffer`, and normalized API URL validation helpers (`normalized_url_origin`, `validate_same_api_url`).
 - **`app/models.py`:**
   - `ProviderType` (`bitbucket` / `github`), `ProviderCapabilities`, and `make_repo_key()` (`bitbucket:<slug>` vs owner-qualified `github:<owner>/<repo>`, raising `ValueError` if a GitHub key lacks an owner).
   - `Repository`: added `provider`, `repo_key`, `owner`, `pipelines_url`, and `commit_url(commit_hash)`.
@@ -137,7 +137,7 @@ Implemented and verified (`ruff check app tests` + 25 passing tests):
   - **`get_step_log(repo, pipeline_uuid, step_uuid, max_bytes=512_000)`:**
     - Validate numeric `job_id`, then request `GET /repos/{owner}/{slug}/actions/jobs/{job_id}/logs` with `follow_redirects=False`.
     - Resolve `Location` with `urljoin`: follow `301`/`308` permanent redirects only on the same normalized API origin/path prefix with auth retained (up to 3 hops, supporting renamed repos).
-    - On `302`/`307`, stream the `Location` URL via `_blob_client` (**without** `Authorization`, `follow_redirects=False`, manually following at most 3 `https://` — or base-scheme — hops) into a memory-bounded `RollingTailBuffer`.
+    - On `302`/`307`, stream the `Location` URL via `_blob_client` (**without** `Authorization`, `follow_redirects=False`, manually following at most 3 `https://` — or base-scheme — hops) into a `StreamingLogTailBuffer` that strips UTF-8 BOM and CSI/OSC ANSI escapes incrementally before tail-capping.
     - On `404`/`410` (e.g., job still running or expired logs), return `""`.
     - Strip UTF-8 BOM and CSI/OSC ANSI codes, and return output strictly `<= max_bytes` UTF-8 bytes including the truncation header.
 

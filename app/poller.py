@@ -12,7 +12,7 @@ from typing import Any
 from app.bitbucket_client import BitbucketClient
 from app.config import Settings
 from app.database import Database, utc_now_iso
-from app.models import ProviderType, Repository
+from app.models import PipelineRun, PipelineStatus, ProviderType, Repository
 from app.providers.base import (
     CIProvider,
     ProviderAPIError,
@@ -29,6 +29,27 @@ _DEFAULT_WEBHOOK_COOLDOWN_SECONDS = 5.0
 _IN_FLIGHT_RECHECK_SECONDS = 0.25
 # Upper bound on remembered unknown webhook repo keys (each is a debounce timestamp).
 _MAX_UNKNOWN_WEBHOOK_REPOS = 1000
+# Only recently-created PENDING runs keep a repository on the fast active polling cadence.
+PENDING_ACTIVE_WINDOW_SECONDS = 3600.0
+
+
+def _run_needs_fast_poll(run: PipelineRun, now: datetime) -> bool:
+    """Return True if a run warrants fast active-interval polling.
+
+    - IN_PROGRESS runs always stay on the fast cadence.
+    - PAUSED runs (e.g. awaiting manual deployment approval) fall back to idle polling + webhooks
+      so a run waiting for hours/days does not burn 240 requests/hour.
+    - PENDING runs stay on the fast cadence only while recently created (<= 1 hour, or if
+      created_on is missing), so a run stuck queued on an offline runner backs off.
+    """
+    if run.status == PipelineStatus.IN_PROGRESS:
+        return True
+    if run.status == PipelineStatus.PENDING:
+        created = _parse_iso(run.created_on)
+        if created is None:
+            return True
+        return (now - created).total_seconds() <= PENDING_ACTIVE_WINDOW_SECONDS
+    return False
 
 
 def _retry_delay(exc: ProviderRateLimitError) -> float:
@@ -621,8 +642,11 @@ class PipelinePoller:
                     return False
 
                 await self.db.upsert_pipelines(runs)
-                is_active = any(run.is_active for run in runs)
-                await self.db.update_repo_poll_state(repo.repo_key, is_active, utc_now_iso())
+                polled_at = datetime.now(UTC)
+                is_active = any(_run_needs_fast_poll(run, polled_at) for run in runs)
+                await self.db.update_repo_poll_state(
+                    repo.repo_key, is_active, polled_at.isoformat()
+                )
                 return True
         except ProviderRateLimitError as exc:
             target_provider = repo.provider if repo is not None else exc.provider

@@ -1158,12 +1158,16 @@ async def test_pagination_normalizes_origin_and_enforces_ghes_base_path_prefix()
     assert [r.repo_key for r in repos] == ["github:acme/svc-a", "github:acme/svc-b"]
     assert len(seen_urls) == 2
 
-    # Scheme downgrade, wrong path prefix, sibling prefix, dot traversal, and userinfo are rejected.
+    # Scheme downgrade, wrong/sibling/dot/encoded traversal, and userinfo are rejected.
     bad_links = [
         "http://ghe.example.com/api/v3/orgs/acme/repos?page=2",
         "https://ghe.example.com/other/orgs/acme/repos?page=2",
         "https://ghe.example.com/api/v30/orgs/acme/repos?page=2",
         "https://ghe.example.com/api/v3/../other/repos?page=2",
+        "https://ghe.example.com/api/v3/%2e%2e/other/repos?page=2",
+        "https://ghe.example.com/api/v3/%2E%2E%2Fother?page=2",
+        "https://ghe.example.com/api/v3/..%2fother?page=2",
+        "https://ghe.example.com/api/v3/%5c../other?page=2",
         "https://user:pass@ghe.example.com/api/v3/orgs/acme/repos?page=2",
     ]
     for bad_link in bad_links:
@@ -1184,6 +1188,12 @@ async def test_pagination_normalizes_origin_and_enforces_ghes_base_path_prefix()
         ) as prov:
             with pytest.raises(GitHubAPIError, match="Refusing to follow"):
                 await prov.list_repositories()
+
+    # A legitimate encoded slash staying inside the prefix is still accepted.
+    from app.providers.base import validate_same_api_url
+
+    ok_encoded = "https://ghe.example.com/api/v3/repos/octo/my%2Frepo?page=2"
+    assert validate_same_api_url(ok_encoded, "https://ghe.example.com/api/v3") == ok_encoded
 
 
 @pytest.mark.asyncio
@@ -1547,3 +1557,107 @@ async def test_pagination_caps_log_truncation_notice(caplog: pytest.LogCaptureFi
     messages = [r.getMessage() for r in caplog.records]
     assert any("branch listing" in m and "truncated at 1 pages" in m for m in messages)
     assert any("workflows listing" in m and "truncated at 2 pages" in m for m in messages)
+
+
+@pytest.mark.asyncio
+async def test_streaming_ansi_stripping_preserves_visible_tail_and_split_sequences():
+    """PR #4 review: ANSI escapes are stripped incrementally before tail truncation."""
+    repo = make_repo()
+
+    class ChunkedStream(httpx.AsyncByteStream):
+        def __init__(self, chunks: list[bytes]) -> None:
+            self._chunks = chunks
+
+        async def __aiter__(self):
+            for chunk in self._chunks:
+                yield chunk
+
+    # 1) Visible text followed by 2,000 SGR resets (>8 KB of escapes) fits in max_bytes=1000
+    ansi_flood = [b"important result\n"] + [b"\x1b[0m" * 200] * 10
+    # 2) Escapes and multi-byte UTF-8 split right across chunk boundaries (no leaked '31m')
+    split_chunks = [
+        b"\xef\xbb\xbfhello \x1b[",
+        b"31mred\x1b",
+        b"[0m \x1b]0;title\x1b",
+        b"\\done \xf0\x9f",
+        b"\x9a\x80\n",
+    ]
+    # 3) Adversarial unterminated OSC stays bounded and never stalls
+    unterminated_osc = [b"prefix\n\x1b]"] + [b"a" * 1000] * 5
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "api.github.com":
+            job_id = request.url.path.split("/")[-2]
+            return httpx.Response(
+                302, headers={"Location": f"https://blob.example.com/logs/{job_id}"}
+            )
+        if request.url.path.endswith("/9101"):
+            return httpx.Response(200, stream=ChunkedStream(ansi_flood))
+        if request.url.path.endswith("/9102"):
+            return httpx.Response(200, stream=ChunkedStream(split_chunks))
+        if request.url.path.endswith("/9103"):
+            return httpx.Response(200, stream=ChunkedStream(unterminated_osc))
+        return httpx.Response(404)
+
+    async with GitHubProvider(token="ghp_test", transport=httpx.MockTransport(handler)) as prov:
+        out_flood = await prov.get_step_log(repo, "gh:1", "9101", max_bytes=1000)
+        assert out_flood == "important result\n"
+
+        out_split = await prov.get_step_log(repo, "gh:1", "9102", max_bytes=1000)
+        assert out_split == "hello red done 🚀\n"
+
+        out_unterm = await prov.get_step_log(repo, "gh:1", "9103", max_bytes=500)
+        assert len(out_unterm.encode("utf-8")) <= 500
+
+
+@pytest.mark.asyncio
+async def test_malformed_run_and_job_fields_and_non_error_statuses_normalize_to_502():
+    """PR #4 review: malformed run/job fields raise GitHubAPIError with 502 (never 200 or 500)."""
+    repo = make_repo()
+
+    # ProviderAPIError normalizes any status_code < 400 to 502 while preserving 4xx/5xx/None
+    assert GitHubAPIError("bad json", status_code=200).status_code == 502
+    assert GitHubAPIError("bad redirect", status_code=303).status_code == 502
+    assert GitHubAPIError("bad request", status_code=400).status_code == 400
+    assert GitHubAPIError("upstream fail", status_code=503).status_code == 503
+    assert GitHubAPIError("network fail").status_code is None
+
+    bad_runs: list[dict] = [
+        {"run_number": 1, "status": "completed", "conclusion": "success"},  # missing id
+        {"id": "not-an-int", "run_number": 1, "status": "completed"},
+        {"id": True, "run_number": 1, "status": "completed"},
+        {"id": 0, "run_number": 1, "status": "completed"},
+        {"id": 10, "run_number": True, "status": "completed"},
+        {"id": 10, "run_number": 1, "status": 123},
+        {"id": 10, "run_number": 1, "status": "completed", "conclusion": []},
+        {"id": 10, "run_number": 1, "status": "completed", "head_branch": {}},
+        {"id": 10, "run_number": 1, "status": "completed", "name": []},
+        {"id": 10, "run_number": 1, "status": "completed", "event": {"bad": 1}},
+    ]
+    for bad_run in bad_runs:
+
+        def run_handler(request: httpx.Request, run: dict = bad_run) -> httpx.Response:
+            return httpx.Response(200, json={"workflow_runs": [run]})
+
+        async with GitHubProvider(
+            token="ghp_test", transport=httpx.MockTransport(run_handler), max_retries=0
+        ) as prov:
+            with pytest.raises(GitHubAPIError) as exc_info:
+                await prov.list_pipelines(repo)
+            assert exc_info.value.status_code == 502
+
+    bad_jobs: list[dict] = [
+        {"id": 7001, "name": "test", "status": 123},
+        {"id": 7001, "name": "test", "status": "completed", "started_at": ["bad"]},
+    ]
+    for bad_job in bad_jobs:
+
+        def job_handler(request: httpx.Request, job: dict = bad_job) -> httpx.Response:
+            return httpx.Response(200, json={"jobs": [job]})
+
+        async with GitHubProvider(
+            token="ghp_test", transport=httpx.MockTransport(job_handler), max_retries=0
+        ) as prov:
+            with pytest.raises(GitHubAPIError) as exc_info:
+                await prov.list_steps(repo, "gh:10")
+            assert exc_info.value.status_code == 502

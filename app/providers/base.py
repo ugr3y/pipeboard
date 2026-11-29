@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import codecs
 import posixpath
 import re
 from collections import deque
 from collections.abc import Awaitable, Callable
 from typing import Protocol, runtime_checkable
-from urllib.parse import ParseResult, urlparse
+from urllib.parse import ParseResult, unquote, urlparse
 
 from app.models import (
     ParsedPipelinesYaml,
@@ -26,6 +27,13 @@ ANSI_ESCAPE_RE = re.compile(
     r"|[@-Z\\-_]"  # 2-byte Fe sequences
     r")"
 )
+_INCOMPLETE_ANSI_TAIL_RE = re.compile(
+    r"\x1B(?:"
+    r"\][^\x07\x1B]*\x1B?"  # incomplete OSC (optionally ending with first byte of ST)
+    r"|\[[0-?]*[ -/]*"  # incomplete CSI
+    r")?$"
+)
+_MAX_PENDING_ESCAPE_CHARS = 1024
 
 
 def strip_ansi(text: str) -> str:
@@ -118,6 +126,62 @@ class RollingTailBuffer:
         return raw.decode("utf-8", errors="replace")
 
 
+class StreamingLogTailBuffer:
+    """Incrementally decode UTF-8, strip BOM/ANSI/OSC escapes, and retain the visible tail."""
+
+    def __init__(self, max_bytes: int) -> None:
+        self.max_bytes = max(0, max_bytes)
+        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self._tail = RollingTailBuffer(self.max_bytes)
+        self._pending_esc = ""
+        self._bom_checked = False
+
+    def feed(self, chunk: bytes) -> None:
+        if not chunk:
+            return
+        text = self._decoder.decode(chunk, final=False)
+        if not text:
+            return
+        self._process_text(text)
+
+    def _process_text(self, text: str) -> None:
+        if not self._bom_checked:
+            self._bom_checked = True
+            if text.startswith("\ufeff"):
+                text = text[1:]
+                if not text:
+                    return
+
+        combined = self._pending_esc + text
+        cleaned = ANSI_ESCAPE_RE.sub("", combined)
+
+        match = _INCOMPLETE_ANSI_TAIL_RE.search(cleaned)
+        if match and (len(cleaned) - match.start()) <= _MAX_PENDING_ESCAPE_CHARS:
+            self._pending_esc = cleaned[match.start() :]
+            visible = cleaned[: match.start()]
+        else:
+            self._pending_esc = ""
+            visible = cleaned
+
+        if visible:
+            self._tail.append(visible.encode("utf-8"))
+
+    def finish(self) -> str:
+        trailing = self._decoder.decode(b"", final=True)
+        if trailing:
+            self._process_text(trailing)
+        if self._pending_esc:
+            leftover = ANSI_ESCAPE_RE.sub("", self._pending_esc)
+            self._pending_esc = ""
+            if leftover:
+                self._tail.append(leftover.encode("utf-8"))
+        return truncate_log_tail(
+            self._tail.decode_utf8(),
+            self.max_bytes,
+            truncated=self._tail.truncated,
+        )
+
+
 def normalized_url_origin(url_or_parsed: str | ParseResult) -> tuple[str, str, int | None]:
     """Return normalized `(scheme, hostname, effective_port)` for origin comparisons."""
     parsed = urlparse(url_or_parsed) if isinstance(url_or_parsed, str) else url_or_parsed
@@ -153,12 +217,18 @@ def validate_same_api_url(url: str, base_url: str, *, context: str = "pagination
     base_path = base_parsed.path.rstrip("/")
     if base_path:
         raw_path = parsed.path or "/"
-        norm_path = posixpath.normpath(raw_path)
-        if norm_path != base_path and not norm_path.startswith(f"{base_path}/"):
+        decoded_path = unquote(raw_path)
+        if "\\" in raw_path or "\\" in decoded_path:
             raise ValueError(
-                f"Refusing to follow {context} outside API base path '{base_path}': "
-                f"{parsed.path}"
+                f"Refusing to follow {context} with invalid path separator: {parsed.path}"
             )
+        for candidate in (raw_path, decoded_path):
+            norm_path = posixpath.normpath(candidate)
+            if norm_path != base_path and not norm_path.startswith(f"{base_path}/"):
+                raise ValueError(
+                    f"Refusing to follow {context} outside API base path '{base_path}': "
+                    f"{parsed.path}"
+                )
     return url
 
 
@@ -174,6 +244,10 @@ class ProviderAPIError(Exception):
     ) -> None:
         super().__init__(message)
         self.message = message
+        # Non-error upstream statuses (e.g. malformed 200 JSON or unexpected 3xx redirect)
+        # must map to 502 Bad Gateway rather than propagating 200/3xx to API clients.
+        if status_code is not None and status_code < 400:
+            status_code = 502
         self.status_code = status_code
         self.retry_after = retry_after
         self.provider = provider

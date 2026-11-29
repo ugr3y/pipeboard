@@ -464,9 +464,12 @@ findings are kept under [Resolved history](#resolved-history).
   then numeric GitHub run ID (`gh:<id>`), then `build_number`.
   `get_recent_pipelines` orders chronologically using numeric GitHub run ID
   instead of per-workflow `run_number`, and `PipelinePoller.refresh_repo` checks
-  all runs in the fetched batch for activity (`any(run.is_active for run in runs)`).
-  Regression tests: `test_same_second_github_runs_tie_break_without_hiding_failure`,
-  `test_refresh_repo_checks_all_runs_for_activity_beyond_first_three`.
+  all runs in the fetched batch for fast-poll activity (always keeping
+  `IN_PROGRESS` active, excluding `PAUSED` runs awaiting manual approval, and
+  counting `PENDING` runs only within 1 hour of creation). Regression tests:
+  `test_same_second_github_runs_tie_break_without_hiding_failure`,
+  `test_refresh_repo_checks_all_runs_for_activity_beyond_first_three`,
+  `test_refresh_repo_excludes_paused_and_stale_pending_from_fast_poll`.
 
 ### PB-015. A `GITHUB_TOKEN` in the host environment silently enables GitHub on upgrade
 
@@ -584,8 +587,9 @@ findings are kept under [Resolved history](#resolved-history).
   `validate_same_api_url` in `app/providers/base.py` and wired both
   `GitHubProvider._build_url` and `BitbucketClient._build_url` through it.
   Pagination URLs are normalized by scheme, lowercased host and effective port
-  (443/80), reject embedded credentials, and must stay under the configured API
-  base path prefix (preventing sibling-prefix and `..` traversal). Regression
+  (443/80), reject embedded credentials and backslashes, and must stay under the
+  configured API base path prefix across both raw and percent-decoded paths
+  (preventing sibling-prefix, `..`, and `%2e%2e`/`..%2f` traversal). Regression
   tests: `test_pagination_normalizes_origin_and_enforces_ghes_base_path_prefix`,
   `test_bitbucket_pagination_normalizes_origin_and_enforces_base_path`.
 
@@ -631,10 +635,12 @@ findings are kept under [Resolved history](#resolved-history).
   leading UTF-8 BOM (`\ufeff`) and OSC sequences (BEL and ST terminators),
   added shared `truncate_log_tail` (using byte units `< 1024` and reserving
   header bytes so output is always `<= max_bytes` UTF-8 bytes) and
-  `RollingTailBuffer` in `app/providers/base.py`, streamed GitHub blob downloads
-  into the bounded buffer, and switched `BitbucketClient.get_step_log` to
-  `truncate_log_tail`. Regression tests:
+  `StreamingLogTailBuffer` in `app/providers/base.py` (incrementally decoding
+  UTF-8 and stripping ANSI/OSC escapes across chunk boundaries before tail
+  truncation), streamed GitHub blob downloads through it, and switched
+  `BitbucketClient.get_step_log` to `truncate_log_tail`. Regression tests:
   `test_get_step_log_streams_tail_strict_max_bytes_and_strips_bom_and_osc`,
+  `test_streaming_ansi_stripping_preserves_visible_tail_and_split_sequences`,
   `test_bitbucket_step_log_strict_max_bytes_and_bom_osc_stripping`.
 
 ### PB-022. Unvalidated JSON/base64 raise non-`ProviderAPIError` exceptions
@@ -651,10 +657,15 @@ findings are kept under [Resolved history](#resolved-history).
   wrap decode errors in `GitHubAPIError`.
 - **Resolution (Batch 5):** Added `_parse_json_object` and `_parse_json_list`
   helpers used across all GitHub JSON endpoints (and validated `workflows`,
-  `workflow_runs`, and `jobs` list fields), wrapped strict whitespace-stripped
-  `base64.b64decode(..., validate=True)` errors as `GitHubAPIError`, and raised
-  a clear `GitHubAPIError` for `encoding == "none"` files. Regression test:
-  `test_malformed_json_and_base64_and_encoding_none_raise_github_api_error`.
+  `workflow_runs`, and `jobs` list fields as well as per-run/per-job `id` and
+  field types / `ValidationError` wrapping), normalized non-error upstream
+  statuses (`< 400`) to HTTP `502` in `ProviderAPIError`, wrapped strict
+  whitespace-stripped `base64.b64decode(..., validate=True)` errors as
+  `GitHubAPIError`, and raised a clear `GitHubAPIError` for `encoding == "none"`
+  files. Regression tests:
+  `test_malformed_json_and_base64_and_encoding_none_raise_github_api_error`,
+  `test_malformed_run_and_job_fields_and_non_error_statuses_normalize_to_502`,
+  `test_malformed_upstream_200_jobs_payload_returns_502_not_200`.
 
 ### PB-023. YAML 1.1 coercion corrupts choice options and defaults
 
@@ -863,6 +874,7 @@ findings are kept under [Resolved history](#resolved-history).
   input has no default or the user deliberately cleared a prefilled field —
   which omitting would override. Regression tests:
   `test_github_trigger_form_prefills_input_defaults`,
+  `test_pipeboard_js_prefills_input_defaults`,
   `test_trigger_pipeline_forwards_empty_input_values_as_is`.
 
 ### PB-036. Expected API errors during the initial sync are logged as unexpected tracebacks

@@ -16,6 +16,7 @@ from typing import Any, Literal
 from urllib.parse import quote, urljoin, urlparse
 
 import httpx
+from pydantic import ValidationError
 
 from app.config import Settings
 from app.models import (
@@ -34,7 +35,7 @@ from app.providers.base import (
     ProviderAPIError,
     ProviderNotFoundError,
     ProviderRateLimitError,
-    RollingTailBuffer,
+    StreamingLogTailBuffer,
     strip_ansi,
     truncate_log_tail,
     validate_same_api_url,
@@ -136,8 +137,8 @@ def normalize_github_status(
     return PipelineStatus.UNKNOWN, raw_state, raw_result
 
 
-def _parse_iso_datetime(value: str | None) -> datetime | None:
-    if not value:
+def _parse_iso_datetime(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value:
         return None
     try:
         return datetime.fromisoformat(value.replace("Z", "+00:00"))
@@ -145,7 +146,7 @@ def _parse_iso_datetime(value: str | None) -> datetime | None:
         return None
 
 
-def _compute_duration_seconds(start_iso: str | None, end_iso: str | None) -> int | None:
+def _compute_duration_seconds(start_iso: Any, end_iso: Any) -> int | None:
     start = _parse_iso_datetime(start_iso)
     end = _parse_iso_datetime(end_iso)
     if start is None or end is None:
@@ -178,8 +179,20 @@ def _validate_github_workflow_id(workflow_id: str) -> str:
 
 def parse_workflow_run_payload(repo: Repository, payload: dict[str, Any]) -> PipelineRun:
     """Convert a GitHub Actions workflow run JSON object into a `PipelineRun`."""
+    raw_id = payload.get("id")
+    if not isinstance(raw_id, int) or isinstance(raw_id, bool) or raw_id <= 0:
+        raise GitHubAPIError(f"Invalid GitHub workflow run id: {raw_id!r}", status_code=502)
+
     raw_status = payload.get("status")
     raw_conclusion = payload.get("conclusion")
+    if raw_status is not None and not isinstance(raw_status, str):
+        raise GitHubAPIError(
+            f"Invalid GitHub workflow run status: {raw_status!r}", status_code=502
+        )
+    if raw_conclusion is not None and not isinstance(raw_conclusion, str):
+        raise GitHubAPIError(
+            f"Invalid GitHub workflow run conclusion: {raw_conclusion!r}", status_code=502
+        )
     status, raw_state, raw_result = normalize_github_status(raw_status, raw_conclusion)
 
     is_completed = str(raw_status or "").strip().lower() == "completed"
@@ -195,7 +208,9 @@ def parse_workflow_run_payload(repo: Repository, payload: dict[str, Any]) -> Pip
     actor = payload.get("actor") or payload.get("triggering_actor") or {}
     head_branch = payload.get("head_branch")
     event = payload.get("event")
-    event_norm = str(event or "").strip().lower()
+    if event is not None and not isinstance(event, str):
+        raise GitHubAPIError(f"Invalid GitHub workflow run event: {event!r}", status_code=502)
+    event_norm = (event or "").strip().lower()
     if not head_branch:
         ref_type: str | None = None
     elif event_norm == "release":
@@ -206,37 +221,49 @@ def parse_workflow_run_payload(repo: Repository, payload: dict[str, Any]) -> Pip
         ref_type = "branch"
     workflow_id_raw = payload.get("workflow_id")
 
-    raw_run_number = payload.get("run_number") or 0
-    try:
-        build_number = int(raw_run_number)
-    except (TypeError, ValueError) as exc:
+    raw_run_number = payload.get("run_number")
+    if raw_run_number is None:
+        build_number = 0
+    elif isinstance(raw_run_number, bool):
         raise GitHubAPIError(
-            f"Invalid GitHub workflow run_number: {raw_run_number!r}"
-        ) from exc
+            f"Invalid GitHub workflow run_number: {raw_run_number!r}", status_code=502
+        )
+    else:
+        try:
+            build_number = int(raw_run_number)
+        except (TypeError, ValueError) as exc:
+            raise GitHubAPIError(
+                f"Invalid GitHub workflow run_number: {raw_run_number!r}", status_code=502
+            ) from exc
 
-    return PipelineRun(
-        uuid=f"gh:{payload.get('id', '')}",
-        provider=ProviderType.GITHUB,
-        repo_key=repo.repo_key,
-        repo_slug=repo.slug,
-        build_number=build_number,
-        status=status,
-        raw_state=raw_state,
-        raw_result=raw_result,
-        ref_type=ref_type,
-        ref_name=head_branch,
-        selector_type=event,
-        selector_pattern=payload.get("name"),
-        workflow_id=str(workflow_id_raw) if workflow_id_raw is not None else None,
-        workflow_name=payload.get("name"),
-        run_url=payload.get("html_url"),
-        commit_hash=payload.get("head_sha"),
-        commit_message=head_commit.get("message") if isinstance(head_commit, dict) else None,
-        creator_name=actor.get("login") if isinstance(actor, dict) else None,
-        created_on=created_at,
-        completed_on=completed_on,
-        duration_seconds=duration_seconds,
-    )
+    try:
+        return PipelineRun(
+            uuid=f"gh:{raw_id}",
+            provider=ProviderType.GITHUB,
+            repo_key=repo.repo_key,
+            repo_slug=repo.slug,
+            build_number=build_number,
+            status=status,
+            raw_state=raw_state,
+            raw_result=raw_result,
+            ref_type=ref_type,
+            ref_name=head_branch,
+            selector_type=event,
+            selector_pattern=payload.get("name"),
+            workflow_id=str(workflow_id_raw) if workflow_id_raw is not None else None,
+            workflow_name=payload.get("name"),
+            run_url=payload.get("html_url"),
+            commit_hash=payload.get("head_sha"),
+            commit_message=head_commit.get("message") if isinstance(head_commit, dict) else None,
+            creator_name=actor.get("login") if isinstance(actor, dict) else None,
+            created_on=created_at,
+            completed_on=completed_on,
+            duration_seconds=duration_seconds,
+        )
+    except ValidationError as exc:
+        raise GitHubAPIError(
+            f"Malformed GitHub workflow run payload: {exc}", status_code=502
+        ) from exc
 
 
 class GitHubProvider:
@@ -1024,24 +1051,39 @@ class GitHubProvider:
             for item in raw_jobs:
                 if not isinstance(item, dict):
                     continue
+                job_status = item.get("status")
+                job_conclusion = item.get("conclusion")
+                if job_status is not None and not isinstance(job_status, str):
+                    raise GitHubAPIError(
+                        f"Invalid GitHub job status: {job_status!r}", status_code=502
+                    )
+                if job_conclusion is not None and not isinstance(job_conclusion, str):
+                    raise GitHubAPIError(
+                        f"Invalid GitHub job conclusion: {job_conclusion!r}", status_code=502
+                    )
                 status, raw_state, raw_result = normalize_github_status(
-                    item.get("status"),
-                    item.get("conclusion"),
+                    job_status,
+                    job_conclusion,
                 )
                 started_at = item.get("started_at")
                 completed_at = item.get("completed_at")
-                steps.append(
-                    PipelineStep(
-                        uuid=str(item.get("id") or ""),
-                        name=str(item.get("name") or f"Job {len(steps) + 1}"),
-                        status=status,
-                        raw_state=raw_state,
-                        raw_result=raw_result,
-                        duration_seconds=_compute_duration_seconds(started_at, completed_at),
-                        started_on=started_at,
-                        completed_on=completed_at,
+                try:
+                    steps.append(
+                        PipelineStep(
+                            uuid=str(item.get("id") or ""),
+                            name=str(item.get("name") or f"Job {len(steps) + 1}"),
+                            status=status,
+                            raw_state=raw_state,
+                            raw_result=raw_result,
+                            duration_seconds=_compute_duration_seconds(started_at, completed_at),
+                            started_on=started_at,
+                            completed_on=completed_at,
+                        )
                     )
-                )
+                except ValidationError as exc:
+                    raise GitHubAPIError(
+                        f"Malformed GitHub job payload: {exc}", status_code=502
+                    ) from exc
             next_url = parse_link_next(response.headers.get("Link"))
             params = None
 
@@ -1060,7 +1102,6 @@ class GitHubProvider:
         """Stream a job log from a signed blob URL with strict scheme/hop checks and tail cap."""
         allowed_schemes = {"https"} if self._base_scheme == "https" else {"https", "http"}
         current_url = initial_url
-        buffer_limit = max(max_bytes * 2, 4096) if max_bytes > 0 else 0
 
         for hop in range(_MAX_LOG_REDIRECTS + 1):
             parsed = urlparse(current_url)
@@ -1099,13 +1140,12 @@ class GitHubProvider:
                             status_code=blob_response.status_code,
                         )
 
-                    tail_buf = RollingTailBuffer(buffer_limit)
+                    tail_buf = StreamingLogTailBuffer(max_bytes)
                     async for chunk in blob_response.aiter_bytes(
                         chunk_size=_LOG_STREAM_CHUNK_SIZE
                     ):
-                        tail_buf.append(chunk)
-                    text = strip_ansi(tail_buf.decode_utf8())
-                    return truncate_log_tail(text, max_bytes, truncated=tail_buf.truncated)
+                        tail_buf.feed(chunk)
+                    return tail_buf.finish()
             except httpx.HTTPError as exc:
                 raise GitHubAPIError(f"Network error downloading GitHub job logs: {exc}") from exc
 

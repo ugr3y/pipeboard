@@ -843,13 +843,10 @@ async def test_github_trigger_vars_all_workflow_fetches_failing_marks_metadata_u
 
 @pytest.mark.asyncio
 async def test_github_trigger_form_prefills_input_defaults():
-    """PB-035: trigger form prefills declared defaults for every input type."""
+    """PB-035: trigger-vars serializes declared defaults for every input type."""
     import base64
     import json
     import re
-    import shutil
-    import subprocess
-    from pathlib import Path
 
     wf_yaml = """
 name: Deploy
@@ -924,11 +921,64 @@ on:
     assert defs["tag"]["default"] == "v1.0.0"
     assert defs["note"]["default"] is None
 
-    # Execute the actual pipeboard.js buildInputRow / renderSelectedPipelineVariables when node
-    # is available, verifying every rendered input/select is prefilled with its declared default.
+
+def test_pipeboard_js_prefills_input_defaults():
+    """PB-035: pipeboard.js buildInputRow prefills every input type with its declared default."""
+    import json
+    import shutil
+    import subprocess
+    from pathlib import Path
+
     node_bin = shutil.which("node")
     if node_bin is None:
-        return
+        pytest.skip("node not available; JS prefill check not run")
+
+    vars_map = {
+        "101": [
+            {
+                "name": "env",
+                "default": "prod",
+                "allowed_values": ["staging", "prod"],
+                "input_type": "choice",
+                "required": False,
+            },
+            {
+                "name": "dry_run",
+                "default": "true",
+                "allowed_values": ["false", "true"],
+                "input_type": "boolean",
+                "required": False,
+            },
+            {
+                "name": "retries",
+                "default": "3",
+                "allowed_values": [],
+                "input_type": "number",
+                "required": False,
+            },
+            {
+                "name": "target_env",
+                "default": "production",
+                "allowed_values": [],
+                "input_type": "environment",
+                "required": False,
+            },
+            {
+                "name": "tag",
+                "default": "v1.0.0",
+                "allowed_values": [],
+                "input_type": "string",
+                "required": False,
+            },
+            {
+                "name": "note",
+                "default": None,
+                "allowed_values": [],
+                "input_type": "string",
+                "required": False,
+            },
+        ]
+    }
 
     js_path = Path(__file__).resolve().parent.parent / "app" / "static" / "pipeboard.js"
     runner = r"""

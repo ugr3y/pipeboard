@@ -1736,3 +1736,66 @@ async def test_refresh_repo_checks_all_runs_for_activity_beyond_first_three(db: 
     updated = await db.get_repository(repo.repo_key)
     assert updated is not None
     assert updated.is_active_run is True
+
+
+@pytest.mark.asyncio
+async def test_refresh_repo_excludes_paused_and_stale_pending_from_fast_poll(db: Database):
+    """PR #4 review: PAUSED and stale PENDING runs do not pin a repo to fast polling."""
+    repo = Repository(
+        provider=ProviderType.GITHUB,
+        owner="octo-org",
+        slug="approval-svc",
+        name="approval-svc",
+        full_name="octo-org/approval-svc",
+        has_pipelines=True,
+    )
+    await db.upsert_repositories([repo])
+
+    now = datetime.now(UTC)
+    two_hours_ago = (now - timedelta(hours=2)).isoformat()
+    five_mins_ago = (now - timedelta(minutes=5)).isoformat()
+
+    def make_runs(status_at_5: str, created_at_5: str) -> list[dict]:
+        return [
+            {
+                "id": 9100 + i,
+                "run_number": 100 + i,
+                "workflow_id": 10 + i,
+                "name": f"WF-{i}",
+                "status": status_at_5 if i == 5 else "completed",
+                "conclusion": None if i == 5 else "success",
+                "event": "push",
+                "head_branch": "main",
+                "created_at": created_at_5 if i == 5 else two_hours_ago,
+            }
+            for i in range(7)
+        ]
+
+    # 1) PAUSED (GitHub 'waiting' for deployment approval) at index 5 -> idle cadence
+    current_runs = make_runs("waiting", five_mins_ago)
+
+    def gh_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/repos/octo-org/approval-svc/actions/runs":
+            return httpx.Response(200, json={"workflow_runs": current_runs})
+        return httpx.Response(404)
+
+    async with GitHubProvider(
+        _gh_org_settings(), transport=httpx.MockTransport(gh_handler), max_retries=0
+    ) as gh:
+        poller = PipelinePoller(_gh_org_settings(), db, {ProviderType.GITHUB: gh})
+
+        assert await poller.refresh_repo(repo.repo_key) is True
+        updated = await db.get_repository(repo.repo_key)
+        assert updated is not None and updated.is_active_run is False
+
+        # 2) Stale PENDING ('queued' > 1 hour ago) at index 5 -> idle cadence
+        current_runs = make_runs("queued", two_hours_ago)
+        assert await poller.refresh_repo(repo.repo_key) is True
+        updated = await db.get_repository(repo.repo_key)
+        assert updated is not None and updated.is_active_run is False
+
+        # 3) Recent PENDING ('queued' 5 mins ago) at index 5 -> active cadence
+        current_runs = make_runs("queued", five_mins_ago)
+        assert await poller.refresh_repo(repo.repo_key) is True
+        updated = await db.get_repository(repo.repo_key)
+        assert updated is not None and updated.is_active_run is True

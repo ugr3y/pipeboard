@@ -413,6 +413,8 @@ async def test_bitbucket_pagination_normalizes_origin_and_enforces_base_path():
         "https://api.bitbucket.org/1.0/repositories/acme-workspace?page=2",
         "https://api.bitbucket.org/2.00/repositories/acme-workspace?page=2",
         "https://api.bitbucket.org/2.0/../1.0/repositories/acme-workspace?page=2",
+        "https://api.bitbucket.org/2.0/%2e%2e/1.0/repositories/acme-workspace?page=2",
+        "https://api.bitbucket.org/2.0/..%2f1.0/repositories/acme-workspace?page=2",
     ):
         def bad_handler(request: httpx.Request, next_url: str = bad_next) -> httpx.Response:
             return httpx.Response(200, json={"values": [], "next": next_url})
