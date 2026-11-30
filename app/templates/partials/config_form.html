@@ -220,7 +220,7 @@
           {{ text_field("bitbucket_workspace", "Workspace", fields.bitbucket_workspace, help="Only the slug: for bitbucket.org/acme, enter acme.", placeholder="acme") }}
           {{ select_field("bitbucket_auth_type", "Auth type", fields.bitbucket_auth_type, [("basic", "Atlassian API token (all plans)"), ("bearer", "Workspace access token (Premium)")], onchange="PipeBoard.syncBitbucketAuthFields()") }}
         </div>
-        {#- Basic auth only. Hidden, not disabled, for Bearer: a stored email is kept but unused. #}
+        {#- Basic auth only. Hidden for Bearer, and a Bearer save or test ignores and clears it. #}
         <div data-bitbucket-basic-only{% if fields.bitbucket_auth_type.value == "bearer" %} hidden{% endif %}>
           {{ text_field("bitbucket_email", "Atlassian email", fields.bitbucket_email, help="The email of the Atlassian account that created the API token.", placeholder="you@example.com", inputmode="email") }}
         </div>

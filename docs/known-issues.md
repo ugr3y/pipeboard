@@ -35,7 +35,7 @@ findings are kept under [Resolved history](#resolved-history).
 | **Code** | `main` at `43cf26f` (#17, `feat/plug-and-play`, tagged `v1.0.0`), including #16 (plug-and-play Phase 5), #18 (v1.0.0 pre-release review fixes and README overhaul) and #19 (v1.0.0 release commit) |
 | **Findings** | 68 total: 64 fixed (Batches 1–6, #13, #14, #16, #18, #19 and #21), 4 won't fix (PB-035, PB-043, PB-049: mitigated by loopback port binding, PB-051: verbose-only Chrome hint), **0 open**. |
 | **Batches** | Batch 1: `b782f86` · Batch 2: `c5ab15b` · Batch 3: PR #2 · Batch 4: PR #3 · Batch 5: PR #4 · Batch 6: PR #5 · #16: PB-046, PB-047, PB-048, PB-050 · #18: PB-052, PB-053, DOC-12 · #19: PB-054 · #21: PB-055, PB-056 |
-| **Tests** | `.venv/bin/pytest -q`: **580 passed** |
+| **Tests** | `.venv/bin/pytest -q`: **587 passed** |
 | **Lint** | `.venv/bin/ruff check app tests scripts`: 0 errors |
 | **Docker** | `scripts/smoke-test.sh pipeboard:dev` passes (env-configured, Setup Mode with setup and restart, remote setup token; arm64) |
 | **Known limitation** | The logs drawer's read-only run cache is per process; see the PB-038 resolution note. |
@@ -1220,7 +1220,9 @@ The next full review should move these findings to
   (`https://bitbucket.org/acme/repo/src/main` → `acme`) and otherwise
   requires a single path segment, so a save, Test Connection and startup
   all see the same slug, and anything else is a `422` naming
-  `BITBUCKET_WORKSPACE`. An SSH remote is rejected, not parsed. The form
+  `BITBUCKET_WORKSPACE`. An SSH remote is rejected, not parsed, and so is a
+  URL whose first segment is a Bitbucket page rather than a workspace
+  (`dashboard`, `account`, `workspaces` and similar). The form
   hint now reads "Only the slug: for bitbucket.org/acme, enter acme." The
   probe's `_is_valid_path_segment` check stays as defence in depth.
   Regression tests: `test_bitbucket_workspace_url_is_trimmed_to_slug`,
@@ -1243,16 +1245,27 @@ The next full review should move these findings to
 - **Resolution (#21):** New optional `BITBUCKET_EMAIL` setting and an
   "Atlassian email" field, shown only for Basic auth; the header encodes
   `email:token`. `BITBUCKET_TOKEN=email:api_token` and a pre-encoded Base64
-  pair still work. `Settings._validate_bitbucket_basic_credential` rejects a
-  Basic token that is none of these, and an email given twice, with a `422`
-  (or a startup error) that names `BITBUCKET_EMAIL` and never echoes the
-  token. Disabling Bitbucket clears the saved email with its credentials.
+  pair still work. `Settings._validate_bitbucket_basic_credential` returns a
+  `422` (or a startup error) that never echoes the token for:
+  - a Basic token that is none of these, without an email;
+  - an email given twice, including a saved pre-encoded pair plus the new
+    field, which would otherwise be encoded twice;
+  - an email with Bearer auth. Bearer is the code default, so an
+    environment API token without `BITBUCKET_AUTH_TYPE=basic` would
+    otherwise be sent as a Bearer token. The form ignores and clears the
+    hidden email when Bearer is selected, for both saves and Test Connection.
+
+  The email must be printable ASCII, as tokens must be (PB-053). Disabling
+  Bitbucket clears the saved email with its credentials. The README marks
+  `BITBUCKET_EMAIL` as new in 1.1.0 and lists the stricter startup checks in
+  an "Upgrading from 1.0.0 to 1.1.0" note.
   Regression tests: `test_basic_auth_header_joins_email_and_api_token`,
   `test_basic_api_token_without_email_is_rejected`,
   `test_basic_token_with_email_and_bitbucket_email_is_rejected`,
+  `test_bitbucket_email_with_bearer_auth_is_rejected`,
   `test_invalid_bitbucket_email_is_rejected`,
-  `test_bearer_auth_ignores_bitbucket_email`,
-  `test_setup_saves_workspace_url_as_slug_and_separate_email` and
+  `test_setup_saves_workspace_url_as_slug_and_separate_email`,
+  `test_bearer_ignores_and_clears_the_hidden_bitbucket_email` and
   `test_bitbucket_email_field_follows_auth_type`.
 
 ## Nit details

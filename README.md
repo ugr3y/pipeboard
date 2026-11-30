@@ -79,7 +79,7 @@ Every setting can also be supplied via environment variables or a `.env` file. W
    ```
 
 2. Edit `.env` and configure **at least one** provider:
-   - **Bitbucket Cloud:** `BITBUCKET_WORKSPACE` + `BITBUCKET_TOKEN` (plus `BITBUCKET_EMAIL` for an Atlassian API token).
+   - **Bitbucket Cloud:** `BITBUCKET_WORKSPACE` + `BITBUCKET_TOKEN`. An Atlassian API token goes in as `email:api_token` (from 1.1.0, the email can go in `BITBUCKET_EMAIL` instead).
    - **GitHub Actions:** `GITHUB_ENABLED=true` + `GITHUB_TOKEN`, and optionally `GITHUB_OWNER`.
    - **Both:** set all of the above.
 
@@ -156,6 +156,18 @@ Click **Settings** in the dashboard header to open `/settings`. Changes apply li
 </details>
 
 <details>
+<summary><strong>Upgrading from 1.0.0 to 1.1.0</strong></summary>
+
+Existing `.env` files and saved settings keep working unless they hit one of the stricter Bitbucket checks below. Each one stops PipeBoard at startup (GitHub included) with a message that names the setting, where 1.0.0 started and then failed every Bitbucket request:
+
+- **New `BITBUCKET_EMAIL` (optional):** with `BITBUCKET_AUTH_TYPE=basic`, put your Atlassian account email here and only the API token in `BITBUCKET_TOKEN`. `BITBUCKET_TOKEN=email:api_token` and its pre-encoded Base64 form still work; set the email in one place, not both. The browser form has a matching "Atlassian email" field.
+- **Basic tokens need an email:** with `BITBUCKET_AUTH_TYPE=basic`, a `BITBUCKET_TOKEN` that is neither `email:api_token` nor its Base64 encoding now stops startup unless `BITBUCKET_EMAIL` is set. In 1.0.0 it was sent as if pre-encoded and Bitbucket answered `401`.
+- **`BITBUCKET_EMAIL` requires Basic auth:** the code default is still `bearer`, so set `BITBUCKET_AUTH_TYPE=basic` alongside it; an email with Bearer auth stops startup.
+- **`BITBUCKET_WORKSPACE` must be a slug:** a pasted `bitbucket.org/<workspace>/...` URL is trimmed to the slug. Any other value with `/`, `:`, `@` or spaces (such as an SSH remote or `workspace/repo`) stops startup.
+
+</details>
+
+<details>
 <summary><strong>Upgrading from an earlier version (0.1.0 → 1.0.0)</strong></summary>
 
 Existing `.env` files continue to work, nothing is written to `/data/config.json` unless you save settings in the browser, and SQLite schema migrations run automatically on startup. Review these behavior changes before upgrading:
@@ -169,7 +181,7 @@ Existing `.env` files continue to work, nothing is written to `/data/config.json
 - **Strict `LOG_LEVEL` validation:** Earlier releases fell back to `INFO` on unknown values. Starting in `1.0.0`, unknown values (such as `trace`, `verbose`, or `NOTSET`) stop PipeBoard at startup. Use one of `DEBUG`, `INFO`, `WARNING` (`WARN`), `ERROR`, or `CRITICAL` (`FATAL`) — case-insensitive.
 - **API base URL validation:** `GITHUB_API_BASE` and `BITBUCKET_API_BASE` must be `https://` URLs with a valid DNS hostname or IP address. Set `ALLOW_INSECURE_API_BASE=true` only for a local `http://` mock server.
 - **Uncached GitHub repositories:** When `GITHUB_OWNER` is empty, only discovered repositories can be opened; URLs for other repositories return `404`.
-- **Bitbucket App Passwords retired:** Atlassian has retired legacy App Passwords (removal scheduled for July 28, 2026), so `username:app_password` credentials no longer authenticate. Create an Atlassian API Token (see [Provider Token Permissions](#provider-token-permissions)) and set `BITBUCKET_EMAIL=your_atlassian_email` and `BITBUCKET_TOKEN=api_token` with `BITBUCKET_AUTH_TYPE=basic` (note the switch from Bitbucket username to Atlassian account email).
+- **Bitbucket App Passwords retired:** Atlassian has retired legacy App Passwords (removal scheduled for July 28, 2026), so `username:app_password` credentials no longer authenticate. Create an Atlassian API Token (see [Provider Token Permissions](#provider-token-permissions)) and set `BITBUCKET_TOKEN=your_atlassian_email:api_token` with `BITBUCKET_AUTH_TYPE=basic` (note the switch from Bitbucket username to Atlassian account email).
 
 </details>
 
@@ -236,10 +248,9 @@ PipeBoard supports two Bitbucket Cloud authentication modes:
    ```env
    BITBUCKET_WORKSPACE=your-workspace-slug
    BITBUCKET_AUTH_TYPE=basic
-   BITBUCKET_EMAIL=your_atlassian_email@example.com
-   BITBUCKET_TOKEN=your_atlassian_api_token
+   BITBUCKET_TOKEN=your_atlassian_email@example.com:your_atlassian_api_token
    ```
-   *(`BITBUCKET_WORKSPACE` is the slug from `bitbucket.org/<workspace>`; a pasted URL is trimmed to it. `BITBUCKET_EMAIL` is the email of the Atlassian account that created the token. Instead of `BITBUCKET_EMAIL`, `BITBUCKET_TOKEN` also accepts `email:api_token` or that pair pre-encoded as Base64.)*
+   *(`BITBUCKET_WORKSPACE` is the slug from `bitbucket.org/<workspace>`. The email is the one of the Atlassian account that created the token. `BITBUCKET_TOKEN` also accepts `email:api_token` pre-encoded as Base64. From 1.1.0, you can instead set `BITBUCKET_EMAIL=your_atlassian_email@example.com` and only the token in `BITBUCKET_TOKEN`, and a pasted workspace URL is trimmed to its slug. The browser form has separate email and token fields.)*
 
 #### Option 2: Workspace Access Token (Bitbucket Cloud Premium)
 
@@ -331,9 +342,9 @@ Every setting below — except the network and storage variables (`ALLOWED_HOSTS
 
 | Variable | Required | Default | Description |
 | :--- | :---: | :--- | :--- |
-| `BITBUCKET_WORKSPACE` | For Bitbucket | — | Bitbucket Cloud workspace slug (`acme` for `bitbucket.org/acme`; a pasted URL is trimmed to the slug). Set together with `BITBUCKET_TOKEN` to enable Bitbucket. |
-| `BITBUCKET_EMAIL` | For `basic` | — | Email of the Atlassian account that created the API token. Not needed when `BITBUCKET_TOKEN` is already `email:api_token`; ignored for `bearer`. |
-| `BITBUCKET_TOKEN` | For Bitbucket | — | Atlassian API Token (`basic`, all plans; with `BITBUCKET_EMAIL`, or as `email:api_token`) or Workspace Access Token (`bearer`, Premium). |
+| `BITBUCKET_WORKSPACE` | For Bitbucket | — | Bitbucket Cloud workspace slug (`acme` for `bitbucket.org/acme`; from 1.1.0, a pasted URL is trimmed to the slug). Set together with `BITBUCKET_TOKEN` to enable Bitbucket. |
+| `BITBUCKET_EMAIL` | No | — | *1.1.0+.* Email of the Atlassian account that created the API token, for `basic` auth with only the token in `BITBUCKET_TOKEN`. Leave empty when `BITBUCKET_TOKEN` is already `email:api_token`, and for `bearer`. |
+| `BITBUCKET_TOKEN` | For Bitbucket | — | Atlassian API Token as `email:api_token`, or only the token with `BITBUCKET_EMAIL` (`basic`, all plans), or Workspace Access Token (`bearer`, Premium). |
 | `BITBUCKET_AUTH_TYPE` | No | `bearer` | `basic` (Atlassian API Token, all plans) or `bearer` (Workspace Access Token, Premium). |
 | `BITBUCKET_API_BASE` | No | `https://api.bitbucket.org/2.0` | Bitbucket Cloud REST API base URL. Must be `https://` (see `ALLOW_INSECURE_API_BASE`). |
 | `GITHUB_ENABLED` | For GitHub | `false` | Set to `true` to enable GitHub Actions. Requires `GITHUB_TOKEN`. |

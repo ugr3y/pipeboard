@@ -45,11 +45,17 @@ def test_basic_auth_header_joins_email_and_api_token():
     assert settings.bitbucket_auth_header() == f"Basic {expected}"
 
 
-def test_bearer_auth_ignores_bitbucket_email():
-    settings = make_settings(
-        bitbucket_auth_type="bearer", bitbucket_email="dev@example.com", bitbucket_token="tok"
-    )
-    assert settings.bitbucket_auth_header() == "Bearer tok"
+def test_bitbucket_email_with_bearer_auth_is_rejected():
+    """Bearer is the default, so an env API token without BITBUCKET_AUTH_TYPE=basic would
+    otherwise be sent as a Bearer token and fail as a 401."""
+    with pytest.raises(ValidationError, match="BITBUCKET_AUTH_TYPE=basic"):
+        Settings(
+            _env_file=None,  # type: ignore[call-arg]
+            bitbucket_workspace="acme",
+            bitbucket_email="dev@example.com",
+            bitbucket_token="ATATT3xFfGF0-api_token",
+            database_path=":memory:",
+        )
 
 
 @pytest.mark.parametrize("token", ["ATATT3xFfGF0-api_token", "ATATT3xFfGF0abcdEFGH"])
@@ -62,16 +68,26 @@ def test_basic_api_token_without_email_is_rejected(token: str):
     assert token not in message
 
 
-def test_basic_token_with_email_and_bitbucket_email_is_rejected():
-    with pytest.raises(ValidationError, match="already includes an email"):
+@pytest.mark.parametrize(
+    "token",
+    [
+        "dev@example.com:api_token",
+        base64.b64encode(b"dev@example.com:api_token").decode("ascii"),
+    ],
+)
+def test_basic_token_with_email_and_bitbucket_email_is_rejected(token: str):
+    """An email in both places, including a saved pre-encoded pair, would be encoded twice."""
+    with pytest.raises(ValidationError, match="already includes an email") as exc_info:
         make_settings(
-            bitbucket_auth_type="basic",
-            bitbucket_email="dev@example.com",
-            bitbucket_token="dev@example.com:api_token",
+            bitbucket_auth_type="basic", bitbucket_email="dev@example.com", bitbucket_token=token
         )
+    assert token not in str(exc_info.value)
 
 
-@pytest.mark.parametrize("email", ["dev", "dev@example.com:x", "dev @example.com"])
+@pytest.mark.parametrize(
+    "email",
+    ["dev", "dev@example.com:x", "dev @example.com", "dev\u200b@example.com", "dév@example.com"],
+)
 def test_invalid_bitbucket_email_is_rejected(email: str):
     with pytest.raises(ValidationError, match="Invalid BITBUCKET_EMAIL"):
         make_settings(
@@ -104,6 +120,9 @@ def test_bitbucket_workspace_url_is_trimmed_to_slug(value: str):
         "https://example.com/acme",
         "ac me",
         "..",
+        "https://bitbucket.org/dashboard/overview",
+        "bitbucket.org/account/settings/",
+        "https://bitbucket.org/Workspaces",
     ],
 )
 def test_bitbucket_workspace_rejects_non_slugs(value: str):

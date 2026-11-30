@@ -1216,6 +1216,32 @@ def test_config_form_error_clears_when_the_user_acts() -> None:
     }
 
 
+async def test_bearer_ignores_and_clears_the_hidden_bitbucket_email(
+    data_dir: Path, bitbucket: Upstream, github: Upstream
+) -> None:
+    """The email row is hidden for Bearer, so its value must not block a test or a save."""
+    basic = {**BITBUCKET_FORM, "bitbucket_email": "bb-user@example.com", "bitbucket_token": "tok"}
+    async with _running(bitbucket, github) as (client, runtime):
+        await _complete_setup(client, basic)
+        bearer = {
+            **BITBUCKET_FORM,
+            "bitbucket_auth_type": "bearer",
+            "bitbucket_email": "not-an-email",  # stale input left in the hidden row
+            "bitbucket_token": "",  # keep the saved token
+        }
+
+        test = await client.post("/api/settings/test?provider=bitbucket", data=bearer, headers=HTMX)
+        assert 'data-test-result="ok"' in test.text, test.text
+        assert bitbucket.requests[-1].headers["Authorization"] == "Bearer tok"
+
+        saved = await client.post("/api/settings", data=bearer, headers=HTMX)
+        assert saved.status_code == 200, saved.text
+        assert runtime.settings.bitbucket_auth_type == "bearer"
+        assert runtime.settings.bitbucket_email == ""
+
+    assert "bitbucket_email" not in _stored(data_dir)
+
+
 _AUTH_FIELDS_RUNNER = r"""
 const fs = require("fs");
 const vm = require("vm");

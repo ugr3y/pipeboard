@@ -100,6 +100,25 @@ _BITBUCKET_WEB_URL = re.compile(
 # Characters that can never appear in a workspace slug but do in URLs, SSH remotes
 # (``git@bitbucket.org:acme/repo.git``) and pasted text.
 _INVALID_WORKSPACE_CHARS = frozenset("/\\:@?#%")
+# First path segments of bitbucket.org pages that are not a workspace (Bitbucket reserves
+# these names), so a pasted dashboard or account URL is an error, not a wrong slug.
+_BITBUCKET_RESERVED_PATHS = frozenset(
+    {
+        "account",
+        "dashboard",
+        "login",
+        "logout",
+        "product",
+        "repo",
+        "signup",
+        "site",
+        "snippets",
+        "socialauth",
+        "support",
+        "workspace",
+        "workspaces",
+    }
+)
 
 
 def _normalize_bitbucket_workspace(value: str) -> str:
@@ -112,13 +131,13 @@ def _normalize_bitbucket_workspace(value: str) -> str:
     slug = value.strip()
     if not slug:
         return ""
-    if match := _BITBUCKET_WEB_URL.match(slug):
-        slug = re.split(r"[/?#]", slug[match.end() :], maxsplit=1)[0]
-    else:
-        slug = slug.strip("/")
+    from_url = _BITBUCKET_WEB_URL.match(slug)
+    path = slug[from_url.end() :] if from_url else slug.strip("/")
+    slug = re.split(r"[/?#]", path, maxsplit=1)[0] if from_url else path
     if (
         not slug
         or slug in {".", ".."}
+        or (from_url and slug.lower() in _BITBUCKET_RESERVED_PATHS)
         or any(ch in _INVALID_WORKSPACE_CHARS or ch.isspace() for ch in slug)
     ):
         raise ValueError(
@@ -352,7 +371,10 @@ class Settings(BaseSettings):
     @classmethod
     def _validate_bitbucket_email(cls, value: str) -> str:
         # Joined to the token as ``email:token``, so a colon would split it in the wrong place.
-        if value and ("@" not in value or ":" in value or any(ch.isspace() for ch in value)):
+        # Printable ASCII only, as for tokens (PB-053): invisible pasted characters would
+        # otherwise be encoded into the credential and fail as a 401.
+        malformed = "@" not in value or ":" in value or " " in value
+        if value and (malformed or not _is_header_safe(value)):
             raise ValueError(
                 "Invalid BITBUCKET_EMAIL: expected the email address of your Atlassian account."
             )
@@ -482,13 +504,24 @@ class Settings(BaseSettings):
     def _validate_bitbucket_basic_credential(self) -> Settings:
         # Basic auth needs ``email:api_token``. A bare API token used to be sent as if it
         # were already base64-encoded, which only showed up as a 401 from Bitbucket.
-        if self.bitbucket_auth_type != "basic" or not self.bitbucket_token:
+        if self.bitbucket_auth_type == "bearer":
+            # Bearer is the code default, so an Atlassian API token configured in the
+            # environment without BITBUCKET_AUTH_TYPE would otherwise be sent as Bearer.
+            if self.bitbucket_email:
+                raise ValueError(
+                    "BITBUCKET_EMAIL is only used with BITBUCKET_AUTH_TYPE=basic: set that "
+                    "for an Atlassian API token, or leave BITBUCKET_EMAIL empty for a "
+                    "workspace access token."
+                )
+            return self
+        if not self.bitbucket_token:
             return self
         if self.bitbucket_email:
-            if ":" in self.bitbucket_token:
+            if ":" in self.bitbucket_token or _is_encoded_basic_credential(self.bitbucket_token):
                 raise ValueError(
-                    "BITBUCKET_TOKEN already includes an email ('email:api_token'): enter "
-                    "only the API token, or leave BITBUCKET_EMAIL empty."
+                    "BITBUCKET_TOKEN already includes an email ('email:api_token', or that "
+                    "pair Base64-encoded): enter only the API token, or leave "
+                    "BITBUCKET_EMAIL empty."
                 )
             return self
         if ":" in self.bitbucket_token or _is_encoded_basic_credential(self.bitbucket_token):
