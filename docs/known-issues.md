@@ -33,9 +33,9 @@ findings are kept under [Resolved history](#resolved-history).
 |---|---|
 | **Date** | 2026-11-30 |
 | **Code** | `main` at `43cf26f` (#17, `feat/plug-and-play`, tagged `v1.0.0`), including #16 (plug-and-play Phase 5), #18 (v1.0.0 pre-release review fixes and README overhaul) and #19 (v1.0.0 release commit) |
-| **Findings** | 66 total: 62 fixed (Batches 1–6, #13, #14, #16, #18 and #19), 4 won't fix (PB-035, PB-043, PB-049: mitigated by loopback port binding, PB-051: verbose-only Chrome hint), **0 open**. |
-| **Batches** | Batch 1: `b782f86` · Batch 2: `c5ab15b` · Batch 3: PR #2 · Batch 4: PR #3 · Batch 5: PR #4 · Batch 6: PR #5 · #16: PB-046, PB-047, PB-048, PB-050 · #18: PB-052, PB-053, DOC-12 · #19: PB-054 |
-| **Tests** | `.venv/bin/pytest -q`: **558 passed** |
+| **Findings** | 68 total: 64 fixed (Batches 1–6, #13, #14, #16, #18, #19 and #21), 4 won't fix (PB-035, PB-043, PB-049: mitigated by loopback port binding, PB-051: verbose-only Chrome hint), **0 open**. |
+| **Batches** | Batch 1: `b782f86` · Batch 2: `c5ab15b` · Batch 3: PR #2 · Batch 4: PR #3 · Batch 5: PR #4 · Batch 6: PR #5 · #16: PB-046, PB-047, PB-048, PB-050 · #18: PB-052, PB-053, DOC-12 · #19: PB-054 · #21: PB-055, PB-056 |
+| **Tests** | `.venv/bin/pytest -q`: **596 passed** |
 | **Lint** | `.venv/bin/ruff check app tests scripts`: 0 errors |
 | **Docker** | `scripts/smoke-test.sh pipeboard:dev` passes (env-configured, Setup Mode with setup and restart, remote setup token; arm64) |
 | **Known limitation** | The logs drawer's read-only run cache is per process; see the PB-038 resolution note. |
@@ -113,6 +113,8 @@ The next full review should move these findings to
 | PB-044 | A manual sync still running during a settings reload can write a stale `last_sync_error` | Runtime / Poller | Fixed (#14) |
 | PB-046 | `*_API_BASE` hostnames are not checked for invalid characters (`https://<b>x</b>` is accepted) | Config | Fixed (#16) |
 | PB-053 ✔︎ | A provider token with a non-ASCII character makes Setup and Settings saves return 500 instead of a form error | Config / Routes | Fixed (#18) |
+| PB-055 ✔︎ | A Bitbucket workspace entered as a URL (`bitbucket.org/<workspace>`) fails Test Connection but is accepted on save | Config / UI | Fixed (#21) |
+| PB-056 ✔︎ | A bare Atlassian API token (without `email:`) is accepted with Basic auth and only fails as a 401 | Config / UI | Fixed (#21) |
 
 ### Nits
 
@@ -1188,6 +1190,88 @@ The next full review should move these findings to
   `test_unsendable_token_characters_are_a_form_error_not_a_500`, and
   `test_non_ascii_tokens_invalid_urls_and_unexpected_errors_return_results`
   (now builds its settings with `model_copy` to bypass validation).
+
+### PB-055. A Bitbucket workspace entered as a URL is accepted on save
+
+- **Location:** `app/config.py` (`Settings.bitbucket_workspace`: stripped,
+  but its format is not validated) and `app/providers/connection_test.py`
+  (`_is_valid_path_segment`, which only Test Connection applies).
+- **Problem:** The Workspace field expects the slug, but pasting the
+  workspace URL is an easy mistake (the hint reads "The slug in
+  bitbucket.org/<workspace>."). Test Connection rejects `bitbucket.org/acme`
+  with "Invalid Bitbucket workspace slug.", but Setup and Settings saves
+  accept it and enable Bitbucket. PipeBoard then requests
+  `/repositories/bitbucket.org%2Facme`, so the first sync fails with an
+  upstream error instead of a form error that names the field.
+- **Scenario:** A user pastes `bitbucket.org/acme` or
+  `https://bitbucket.org/acme/` into Workspace, skips Test Connection and
+  clicks Save.
+- **Found:** v1.0.0 setup against a real workspace (2026-11-30). Reproduced:
+  `validate_merged_settings()` accepts `bitbucket.org/acme` with Bitbucket
+  enabled.
+- **Fix direction:** Normalize a pasted workspace URL to its slug (strip the
+  scheme, `bitbucket.org/` host and trailing slash) in a `Settings`
+  validator. Reject anything that still isn't a single path segment with a
+  `422` that names `BITBUCKET_WORKSPACE`, at startup and on save, so saving
+  and Test Connection agree. Add the same normalization to the probe and a
+  regression test for both paths.
+- **Resolution (#21):** `Settings._validate_bitbucket_workspace` keeps
+  the first path segment of any `bitbucket.org` web or HTTPS clone URL
+  (`https://bitbucket.org/acme/repo/src/main` → `acme`) and otherwise
+  requires a single path segment, so a save, Test Connection and startup
+  all see the same slug, and anything else is a `422` naming
+  `BITBUCKET_WORKSPACE`. An SSH remote is rejected, not parsed, and so is a
+  URL whose first segment is a Bitbucket page rather than a workspace
+  (`dashboard`, `account`, `workspaces` and similar). Invisible pasted and
+  control characters are rejected too, since they would be percent-encoded
+  into the API path. The form
+  hint now reads "Only the slug: for bitbucket.org/acme, enter acme." The
+  probe's `_is_valid_path_segment` check stays as defence in depth.
+  Regression tests: `test_bitbucket_workspace_url_is_trimmed_to_slug`,
+  `test_bitbucket_workspace_rejects_non_slugs` and
+  `test_setup_saves_workspace_url_as_slug_and_separate_email`
+  (`test_bitbucket_connection_malformed_200_and_preflight_validation` now
+  builds its bad slug with `model_copy`).
+
+### PB-056. A bare Atlassian API token is accepted with Basic auth and fails as a 401
+
+- **Location:** `app/config.py` (`Settings.bitbucket_auth_header`) and the
+  Bitbucket token field in `app/templates/partials/config_form.html`.
+- **Problem:** Basic auth needs `email:api_token` in one field, which the
+  hint mentioned but is easy to miss. A token without a colon is treated as
+  an already base64-encoded credential and sent as is, so a bare API token
+  passed validation and only failed as an HTTP 401 from Bitbucket.
+- **Scenario:** A user pastes only the API token from id.atlassian.com
+  into the token field, keeps Basic auth and saves.
+- **Found:** v1.0.0 setup against a real workspace (2026-11-30).
+- **Resolution (#21):** New optional `BITBUCKET_EMAIL` setting and an
+  "Atlassian email" field, shown only for Basic auth; the header encodes
+  `email:token`. `BITBUCKET_TOKEN=email:api_token` and a pre-encoded Base64
+  pair still work. `Settings._validate_bitbucket_basic_credential` returns a
+  `422` (or a startup error) that never echoes the token for:
+  - a Basic token that is none of these, without an email;
+  - an email given twice, including a saved pre-encoded pair plus the new
+    field, which would otherwise be encoded twice;
+  - an email with Bearer auth. Bearer is the code default, so an
+    environment API token without `BITBUCKET_AUTH_TYPE=basic` would
+    otherwise be sent as a Bearer token. The form ignores and clears the
+    hidden email when Bearer is selected, for both saves and Test Connection.
+
+  The email must be printable ASCII (PB-053) with exactly one `@` and text
+  on both sides, and so must the API token joined to it: only a legacy
+  `user:secret` token may still hold non-ASCII characters. Disabling
+  Bitbucket clears the saved email with its credentials. The README marks
+  `BITBUCKET_EMAIL` as new in 1.1.0 and lists the stricter startup checks in
+  an "Upgrading from 1.0.0 to 1.1.0" note.
+  Regression tests: `test_basic_auth_header_joins_email_and_api_token`,
+  `test_basic_api_token_without_email_is_rejected`,
+  `test_basic_token_with_email_and_bitbucket_email_is_rejected`,
+  `test_bitbucket_email_with_bearer_auth_is_rejected`,
+  `test_api_token_joined_to_bitbucket_email_must_be_printable_ascii`,
+  `test_invalid_bitbucket_email_is_rejected`,
+  `test_setup_saves_workspace_url_as_slug_and_separate_email`,
+  `test_bearer_ignores_and_clears_the_hidden_bitbucket_email` and
+  `test_bitbucket_email_field_follows_auth_type`.
 
 ## Nit details
 

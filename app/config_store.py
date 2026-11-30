@@ -30,6 +30,7 @@ CONFIG_FILE_NAME = "config.json"
 UI_CONFIG_FIELDS: frozenset[str] = frozenset(
     {
         "bitbucket_workspace",
+        "bitbucket_email",
         "bitbucket_token",
         "bitbucket_auth_type",
         "bitbucket_api_base",

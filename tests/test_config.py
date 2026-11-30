@@ -34,6 +34,125 @@ def test_basic_auth_header_preserves_pre_encoded_token():
     assert settings.bitbucket_auth_header() == f"Basic {pre_encoded}"
 
 
+def test_basic_auth_header_joins_email_and_api_token():
+    settings = make_settings(
+        bitbucket_auth_type="basic",
+        bitbucket_email=" dev@example.com ",
+        bitbucket_token="ATATT3xFfGF0-api_token",
+    )
+    assert settings.bitbucket_email == "dev@example.com"
+    expected = base64.b64encode(b"dev@example.com:ATATT3xFfGF0-api_token").decode("ascii")
+    assert settings.bitbucket_auth_header() == f"Basic {expected}"
+
+
+@pytest.mark.parametrize("token", ["ATATT3xFfGF0\u200b", "ATATT3xFfGF0\u00e9"])
+def test_api_token_joined_to_bitbucket_email_must_be_printable_ascii(token: str):
+    """An invisible pasted character would be encoded into the credential and fail as a
+    401, so the token gets the same check as the email."""
+    with pytest.raises(ValidationError, match="BITBUCKET_TOKEN contains invalid characters"):
+        make_settings(
+            bitbucket_auth_type="basic", bitbucket_email="dev@example.com", bitbucket_token=token
+        )
+
+
+def test_bitbucket_email_with_bearer_auth_is_rejected():
+    """Bearer is the default, so an env API token without BITBUCKET_AUTH_TYPE=basic would
+    otherwise be sent as a Bearer token and fail as a 401."""
+    with pytest.raises(ValidationError, match="BITBUCKET_AUTH_TYPE=basic"):
+        Settings(
+            _env_file=None,  # type: ignore[call-arg]
+            bitbucket_workspace="acme",
+            bitbucket_email="dev@example.com",
+            bitbucket_token="ATATT3xFfGF0-api_token",
+            database_path=":memory:",
+        )
+
+
+@pytest.mark.parametrize("token", ["ATATT3xFfGF0-api_token", "ATATT3xFfGF0abcdEFGH"])
+def test_basic_api_token_without_email_is_rejected(token: str):
+    """A bare API token used to be sent as if base64-encoded and fail with a 401."""
+    with pytest.raises(ValidationError) as exc_info:
+        make_settings(bitbucket_auth_type="basic", bitbucket_token=token)
+    message = str(exc_info.value)
+    assert "BITBUCKET_EMAIL" in message
+    assert token not in message
+
+
+@pytest.mark.parametrize(
+    "token",
+    [
+        "dev@example.com:api_token",
+        base64.b64encode(b"dev@example.com:api_token").decode("ascii"),
+    ],
+)
+def test_basic_token_with_email_and_bitbucket_email_is_rejected(token: str):
+    """An email in both places, including a saved pre-encoded pair, would be encoded twice."""
+    with pytest.raises(ValidationError, match="already includes an email") as exc_info:
+        make_settings(
+            bitbucket_auth_type="basic", bitbucket_email="dev@example.com", bitbucket_token=token
+        )
+    assert token not in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    "email",
+    [
+        "dev",
+        "@",
+        "@example.com",
+        "dev@",
+        "a@b@example.com",
+        "dev@example.com:x",
+        "dev @example.com",
+        "dev\u200b@example.com",
+        "dév@example.com",
+    ],
+)
+def test_invalid_bitbucket_email_is_rejected(email: str):
+    with pytest.raises(ValidationError, match="Invalid BITBUCKET_EMAIL"):
+        make_settings(
+            bitbucket_auth_type="basic", bitbucket_email=email, bitbucket_token="api_token"
+        )
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "acme",
+        " acme/ ",
+        "bitbucket.org/acme",
+        "https://bitbucket.org/acme/",
+        "HTTPS://www.Bitbucket.org/acme/svc-api/src/main?at=main#readme",
+        "https://dev@bitbucket.org/acme/svc-api.git",
+    ],
+)
+def test_bitbucket_workspace_url_is_trimmed_to_slug(value: str):
+    """PB-055: a pasted workspace URL is saved as its slug instead of breaking every sync."""
+    assert make_settings(bitbucket_workspace=value).bitbucket_workspace == "acme"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "https://bitbucket.org/",
+        "acme/svc-api",
+        "git@bitbucket.org:acme/svc-api.git",
+        "https://example.com/acme",
+        "ac me",
+        "..",
+        "https://bitbucket.org/dashboard/overview",
+        "bitbucket.org/account/settings/",
+        "https://bitbucket.org/Workspaces",
+        "acme\u200b",
+        "ac\x00me",
+        "https://bitbucket.org/acme\x7f/",
+    ],
+)
+def test_bitbucket_workspace_rejects_non_slugs(value: str):
+    with pytest.raises(ValidationError, match="Invalid BITBUCKET_WORKSPACE"):
+        make_settings(bitbucket_workspace=value)
+
+
 def test_invalid_repo_filter_regex_raises():
     with pytest.raises(ValidationError, match="REPO_FILTER_REGEX"):
         make_settings(repo_filter_regex="[unclosed")

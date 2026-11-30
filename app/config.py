@@ -93,6 +93,72 @@ def _is_header_safe(token: str) -> bool:
     return all(" " <= char <= "~" for char in token)
 
 
+# A bitbucket.org web or HTTPS clone URL, up to the start of its path.
+_BITBUCKET_WEB_URL = re.compile(
+    r"^(?:https?://)?(?:[^/@]+@)?(?:www\.)?bitbucket\.org(?::\d+)?(?:/|$)", re.IGNORECASE
+)
+# Characters that can never appear in a workspace slug but do in URLs, SSH remotes
+# (``git@bitbucket.org:acme/repo.git``) and pasted text.
+_INVALID_WORKSPACE_CHARS = frozenset("/\\:@?#%")
+# First path segments of bitbucket.org pages that are not a workspace (Bitbucket reserves
+# these names), so a pasted dashboard or account URL is an error, not a wrong slug.
+_BITBUCKET_RESERVED_PATHS = frozenset(
+    {
+        "account",
+        "dashboard",
+        "login",
+        "logout",
+        "product",
+        "repo",
+        "signup",
+        "site",
+        "snippets",
+        "socialauth",
+        "support",
+        "workspace",
+        "workspaces",
+    }
+)
+
+
+def _normalize_bitbucket_workspace(value: str) -> str:
+    """Return the workspace slug, accepting a pasted ``bitbucket.org/<workspace>/...`` URL.
+
+    The first path segment of any bitbucket.org web URL is the workspace (repository and
+    settings pages included), so that is what is kept. Anything else must already be a
+    single path segment: it is sent to the API as part of the URL path.
+    """
+    slug = value.strip()
+    if not slug:
+        return ""
+    from_url = _BITBUCKET_WEB_URL.match(slug)
+    path = slug[from_url.end() :] if from_url else slug.strip("/")
+    slug = re.split(r"[/?#]", path, maxsplit=1)[0] if from_url else path
+    if (
+        not slug
+        or slug in {".", ".."}
+        or (from_url and slug.lower() in _BITBUCKET_RESERVED_PATHS)
+        or any(ch in _INVALID_WORKSPACE_CHARS or ch.isspace() for ch in slug)
+        # Invisible pasted or control characters would be percent-encoded into the path.
+        or not _is_header_safe(slug)
+    ):
+        raise ValueError(
+            "Invalid BITBUCKET_WORKSPACE: enter the workspace slug only, e.g. acme "
+            "for bitbucket.org/acme."
+        )
+    return slug
+
+
+def _is_encoded_basic_credential(token: str) -> bool:
+    """Whether ``token`` is an already base64-encoded ``user:secret`` Basic credential."""
+    try:
+        decoded = base64.b64decode(token, validate=True).decode("utf-8")
+    except (ValueError, UnicodeDecodeError):  # binascii.Error is a ValueError
+        return False
+    user, sep, secret = decoded.partition(":")
+    return bool(sep and user and secret) and _is_header_safe(decoded)
+
+
 def _validate_api_base(name: str, value: str, *, allow_insecure: bool) -> None:
     """Require an https:// (or opted-in http://) URL with a host and no credentials."""
     # Checked on the raw value, before anything echoes it: a scheme-less ``user:token@host``
@@ -172,12 +238,21 @@ class Settings(BaseSettings):
 
     bitbucket_workspace: str = Field(
         default="",
-        description="Bitbucket Cloud workspace slug.",
+        description=(
+            "Bitbucket Cloud workspace slug. A pasted bitbucket.org URL is trimmed to its slug."
+        ),
+    )
+    bitbucket_email: str = Field(
+        default="",
+        description=(
+            "Atlassian account email for an Atlassian API Token (basic). Optional when "
+            "BITBUCKET_TOKEN is already 'email:api_token'."
+        ),
     )
     bitbucket_token: str = Field(
         default="",
         description=(
-            "Atlassian API Token as 'email:api_token' (basic) or "
+            "Atlassian API Token (basic; with BITBUCKET_EMAIL, or as 'email:api_token') or "
             "Workspace Access Token (bearer, Premium)."
         ),
     )
@@ -274,6 +349,7 @@ class Settings(BaseSettings):
 
     @field_validator(
         "bitbucket_workspace",
+        "bitbucket_email",
         "bitbucket_token",
         "github_token",
         "github_owner",
@@ -286,6 +362,26 @@ class Settings(BaseSettings):
     @classmethod
     def _strip_whitespace(cls, value: str) -> str:
         return value.strip()
+
+    @field_validator("bitbucket_workspace")
+    @classmethod
+    def _validate_bitbucket_workspace(cls, value: str) -> str:
+        # PB-055: a pasted URL used to pass here and only fail at the first sync.
+        return _normalize_bitbucket_workspace(value)
+
+    @field_validator("bitbucket_email")
+    @classmethod
+    def _validate_bitbucket_email(cls, value: str) -> str:
+        # Joined to the token as ``email:token``, so a colon would split it in the wrong place.
+        # Printable ASCII only, as for tokens (PB-053): invisible pasted characters would
+        # otherwise be encoded into the credential and fail as a 401.
+        local, _, domain = value.partition("@")
+        malformed = not (local and domain) or "@" in domain or ":" in value or " " in value
+        if value and (malformed or not _is_header_safe(value)):
+            raise ValueError(
+                "Invalid BITBUCKET_EMAIL: expected the email address of your Atlassian account."
+            )
+        return value
 
     @field_validator("dashboard_password_hash")
     @classmethod
@@ -398,12 +494,50 @@ class Settings(BaseSettings):
         )
         if self.github_enabled and not _is_header_safe(self.github_token):
             raise ValueError(f"GITHUB_TOKEN {hint}")
-        # A Basic ``user:secret`` token is base64-encoded first, so only a token sent as is
-        # (Bearer, or Basic already encoded) is limited.
-        sent_as_is = self.bitbucket_auth_type == "bearer" or ":" not in self.bitbucket_token
-        if sent_as_is and not _is_header_safe(self.bitbucket_token):
+        # Only a Basic ``user:secret`` token may hold non-ASCII characters (an accented
+        # username): it is base64-encoded as UTF-8 first. Every other token is a raw token,
+        # either sent as is (Bearer, pre-encoded Basic) or an Atlassian API token joined to
+        # BITBUCKET_EMAIL, where an invisible pasted character would fail as a 401.
+        user_secret_pair = (
+            self.bitbucket_auth_type == "basic"
+            and not self.bitbucket_email
+            and ":" in self.bitbucket_token
+        )
+        if not user_secret_pair and not _is_header_safe(self.bitbucket_token):
             raise ValueError(f"BITBUCKET_TOKEN {hint}")
         return self
+
+    @model_validator(mode="after")
+    def _validate_bitbucket_basic_credential(self) -> Settings:
+        # Basic auth needs ``email:api_token``. A bare API token used to be sent as if it
+        # were already base64-encoded, which only showed up as a 401 from Bitbucket.
+        if self.bitbucket_auth_type == "bearer":
+            # Bearer is the code default, so an Atlassian API token configured in the
+            # environment without BITBUCKET_AUTH_TYPE would otherwise be sent as Bearer.
+            if self.bitbucket_email:
+                raise ValueError(
+                    "BITBUCKET_EMAIL is only used with BITBUCKET_AUTH_TYPE=basic: set that "
+                    "for an Atlassian API token, or leave BITBUCKET_EMAIL empty for a "
+                    "workspace access token."
+                )
+            return self
+        if not self.bitbucket_token:
+            return self
+        if self.bitbucket_email:
+            if ":" in self.bitbucket_token or _is_encoded_basic_credential(self.bitbucket_token):
+                raise ValueError(
+                    "BITBUCKET_TOKEN already includes an email ('email:api_token', or that "
+                    "pair Base64-encoded): enter only the API token, or leave "
+                    "BITBUCKET_EMAIL empty."
+                )
+            return self
+        if ":" in self.bitbucket_token or _is_encoded_basic_credential(self.bitbucket_token):
+            return self
+        raise ValueError(
+            "An Atlassian API token also needs your Atlassian account email: set "
+            "BITBUCKET_EMAIL (or BITBUCKET_TOKEN as 'email:api_token'). For a workspace "
+            "access token, use BITBUCKET_AUTH_TYPE=bearer."
+        )
 
     @model_validator(mode="after")
     def _validate_providers(self, info: ValidationInfo) -> Settings:
@@ -523,10 +657,14 @@ class Settings(BaseSettings):
         """Return the formatted Authorization header for Bitbucket Cloud API requests."""
         if self.bitbucket_auth_type == "bearer":
             return f"Bearer {self.bitbucket_token}"
-        if ":" in self.bitbucket_token:
-            encoded = base64.b64encode(self.bitbucket_token.encode("utf-8")).decode("ascii")
-            return f"Basic {encoded}"
-        return f"Basic {self.bitbucket_token}"
+        if self.bitbucket_email:
+            credential = f"{self.bitbucket_email}:{self.bitbucket_token}"
+        elif ":" in self.bitbucket_token:
+            credential = self.bitbucket_token
+        else:
+            return f"Basic {self.bitbucket_token}"  # already base64-encoded
+        encoded = base64.b64encode(credential.encode("utf-8")).decode("ascii")
+        return f"Basic {encoded}"
 
 
 class _MergedSettings(Settings):

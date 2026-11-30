@@ -266,14 +266,14 @@ async def test_bitbucket_connection(
         if exc.status_code == 401:
             if settings.bitbucket_auth_type == "basic":
                 details = (
-                    "Verify your Atlassian API token is active and formatted as "
-                    "'email:api_token' for Basic auth, or switch to Bearer if using a "
-                    "Bitbucket Premium Workspace Access Token."
+                    "Verify your Atlassian API token is active and that the email is the one "
+                    "of the Atlassian account that created it, or switch to Bearer if using "
+                    "a Bitbucket Premium Workspace Access Token."
                 )
             else:
                 details = (
                     "Verify your Bitbucket Workspace Access Token is active (requires "
-                    "Bitbucket Premium), or switch to Basic auth with 'email:api_token' "
+                    "Bitbucket Premium), or switch to Basic auth with your Atlassian email "
                     "for an Atlassian API token."
                 )
             return ConnectionTestResult(

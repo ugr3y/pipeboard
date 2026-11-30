@@ -145,7 +145,7 @@ async def test_bitbucket_connection_401_actionable_hints(auth_type: str) -> None
     assert result.provider == ProviderType.BITBUCKET
     assert "401" in result.message
     assert result.details is not None
-    assert "email:api_token" in result.details
+    assert "email" in result.details
     assert "Premium" in result.details
     assert transport.calls == 1
     assert transport.closed is True
@@ -307,7 +307,9 @@ async def test_bitbucket_connection_malformed_200_and_preflight_validation() -> 
     assert missing_result.provider == ProviderType.BITBUCKET
     assert unused_transport.calls == 0
 
-    bad_workspace = make_settings(bitbucket_workspace="org/sub")
+    # Settings rejects such a slug (PB-055); the probe still refuses one built without
+    # validation, since it is sent as part of the URL path.
+    bad_workspace = make_settings().model_copy(update={"bitbucket_workspace": "org/sub"})
     invalid_result = await test_bitbucket_connection(bad_workspace, transport=unused_transport)
     assert invalid_result.ok is False
     assert unused_transport.calls == 0

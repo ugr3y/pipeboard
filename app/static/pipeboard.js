@@ -368,6 +368,15 @@
     document.querySelectorAll("input[data-provider-toggle]").forEach(toggleProviderSection);
   }
 
+  /** Show the Atlassian email field only for Basic auth (an Atlassian API token). */
+  function syncBitbucketAuthFields() {
+    const select = document.getElementById("cfg-bitbucket_auth_type");
+    if (!select) return;
+    document.querySelectorAll("[data-bitbucket-basic-only]").forEach((el) => {
+      el.hidden = select.value === "bearer";
+    });
+  }
+
   /** Show or hide the secret input named by the button's aria-controls. */
   function toggleSecretVisibility(button) {
     const input = document.getElementById(button.getAttribute("aria-controls") || "");
@@ -399,6 +408,7 @@
     setProviderFilter,
     showToast,
     toggleProviderSection,
+    syncBitbucketAuthFields,
     toggleSecretVisibility,
   };
 
@@ -477,7 +487,10 @@
   document.body.addEventListener("change", clearConfigFormError);
   document.body.addEventListener("htmx:beforeRequest", clearConfigFormError);
 
-  window.addEventListener("pageshow", syncProviderSections);
+  window.addEventListener("pageshow", () => {
+    syncProviderSections();
+    syncBitbucketAuthFields(); // browsers restore a changed <select> without `change`
+  });
 
   document.body.addEventListener("close-modal", () => {
     closeActiveDialog();

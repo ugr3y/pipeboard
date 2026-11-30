@@ -52,6 +52,7 @@ CLEARABLE_SECRETS: tuple[str, ...] = (
 _PROVIDER_FIELDS: dict[ProviderType, tuple[str, ...]] = {
     ProviderType.BITBUCKET: (
         "bitbucket_workspace",
+        "bitbucket_email",
         "bitbucket_token",
         "bitbucket_auth_type",
         "bitbucket_api_base",
@@ -77,6 +78,7 @@ _UNPROCESSABLE = 422
 
 FIELD_LABELS: dict[str, str] = {
     "bitbucket_workspace": "Bitbucket workspace",
+    "bitbucket_email": "Bitbucket email",
     "bitbucket_token": "Bitbucket token",
     "bitbucket_auth_type": "Bitbucket auth type",
     "bitbucket_api_base": "Bitbucket API base URL",
@@ -180,6 +182,14 @@ def _bitbucket_on(form: FormData, locked: frozenset[str]) -> bool:
     return bool(locked & _BITBUCKET_REQUIRED) or _checked(form, "bitbucket_enabled")
 
 
+def _drops_bitbucket_email(auth_type: object, locked: frozenset[str]) -> bool:
+    """Whether the hidden email field must be ignored: Bearer auth never uses it, and
+    ``Settings`` rejects an email with Bearer (for env configs that forgot basic)."""
+    if "bitbucket_email" in locked:
+        return False  # an env email with Bearer is a real misconfiguration; report it
+    return (str(auth_type or "").strip().lower() or "bearer") == "bearer"
+
+
 def _github_on(form: FormData, runtime: PipeBoardRuntime) -> bool:
     if "github_enabled" in runtime.env_locked_fields:
         return runtime.settings.github_enabled
@@ -203,7 +213,16 @@ def _parse_config_form(
     if not _bitbucket_on(form, locked):
         for name in _PROVIDER_FIELDS[ProviderType.BITBUCKET]:
             updates.pop(name, None)
-        clear |= _BITBUCKET_REQUIRED
+        clear |= _BITBUCKET_REQUIRED | {"bitbucket_email"}
+    else:
+        auth_type = (
+            runtime.settings.bitbucket_auth_type
+            if "bitbucket_auth_type" in locked or "bitbucket_auth_type" not in updates
+            else updates["bitbucket_auth_type"]
+        )
+        if _drops_bitbucket_email(auth_type, locked):
+            updates.pop("bitbucket_email", None)
+            clear.add("bitbucket_email")
     github_on = _github_on(form, runtime)
     updates["github_enabled"] = "true" if github_on else "false"
     if not github_on:
@@ -265,6 +284,8 @@ async def _connection_test(
     values = {name: merged[name] for name in (*fields, "allow_insecure_api_base") if name in merged}
     if provider == ProviderType.GITHUB:
         values["github_enabled"] = True
+    elif _drops_bitbucket_email(values.get("bitbucket_auth_type"), runtime.env_locked_fields):
+        values.pop("bitbucket_email", None)  # hidden for Bearer; a save clears it too
     try:
         candidate = validate_merged_settings(values, allow_unconfigured=True)
     except ValidationError as exc:

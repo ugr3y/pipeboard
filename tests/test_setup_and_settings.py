@@ -301,7 +301,7 @@ async def test_setup_test_connection_pass_and_fail(
         assert failed.status_code == 200
         assert 'data-test-result="error"' in failed.text
         assert "HTTP 401" in failed.text
-        assert "email:api_token" in failed.text  # Basic-auth specific guidance
+        assert "Atlassian account" in failed.text  # Basic-auth specific guidance
 
         gh = await client.post("/api/setup/test?provider=github", data=GITHUB_FORM)
         assert gh.status_code == 200
@@ -1032,6 +1032,52 @@ async def test_adding_bitbucket_in_settings_defaults_to_basic_auth(
         )
         page = await client.get("/settings")
         assert '<option value="bearer" selected>' in page.text
+        # The email is only used with Basic auth, so its row starts hidden for Bearer.
+        assert "<div data-bitbucket-basic-only hidden>" in page.text
+
+
+async def test_setup_saves_workspace_url_as_slug_and_separate_email(
+    data_dir: Path, bitbucket: Upstream, github: Upstream
+) -> None:
+    """PB-055 and the separate email field, end to end through the Setup form."""
+    form = {
+        **BITBUCKET_FORM,
+        "bitbucket_workspace": "https://bitbucket.org/acme-workspace/",
+        "bitbucket_email": "bb-user@example.com",
+        "bitbucket_token": "bb-secret-token",
+    }
+    async with _running(bitbucket, github) as (client, runtime):
+        page = (await client.get("/setup")).text
+        assert 'name="bitbucket_email"' in page
+        assert "<div data-bitbucket-basic-only>" in page  # Basic is the Setup default
+
+        # A bare API token without the email is a form error, not a 401 at the first sync.
+        missing = await client.post(
+            "/api/setup", data={**form, "bitbucket_email": ""}, headers=HTMX
+        )
+        assert missing.status_code == 422
+        assert "BITBUCKET_EMAIL" in missing.text
+        assert "bb-secret-token" not in missing.text
+        assert not runtime.is_configured
+
+        test = await client.post("/api/setup/test?provider=bitbucket", data=form, headers=HTMX)
+        assert 'data-test-result="ok"' in test.text
+        request = bitbucket.requests[-1]
+        assert request.url.path.endswith("/repositories/acme-workspace")
+        assert (
+            request.headers["Authorization"]
+            == _basic("bb-user@example.com", "bb-secret-token")["Authorization"]
+        )
+
+        await _complete_setup(client, form)
+        assert runtime.settings.bitbucket_workspace == "acme-workspace"
+
+        # Disabling Bitbucket drops the email along with the credentials.
+        await client.post("/api/settings", data=GITHUB_FORM, headers=HTMX)
+
+    stored = _stored(data_dir)
+    assert "bitbucket_workspace" not in stored
+    assert "bitbucket_email" not in stored
 
 
 async def test_form_controls_support_restore_and_assistive_tech(
@@ -1168,6 +1214,82 @@ def test_config_form_error_clears_when_the_user_acts() -> None:
         "formSubmit": False,
         "outsideForm": False,
     }
+
+
+async def test_bearer_ignores_and_clears_the_hidden_bitbucket_email(
+    data_dir: Path, bitbucket: Upstream, github: Upstream
+) -> None:
+    """The email row is hidden for Bearer, so its value must not block a test or a save."""
+    basic = {**BITBUCKET_FORM, "bitbucket_email": "bb-user@example.com", "bitbucket_token": "tok"}
+    async with _running(bitbucket, github) as (client, runtime):
+        await _complete_setup(client, basic)
+        bearer = {
+            **BITBUCKET_FORM,
+            "bitbucket_auth_type": "bearer",
+            "bitbucket_email": "not-an-email",  # stale input left in the hidden row
+            "bitbucket_token": "",  # keep the saved token
+        }
+
+        test = await client.post("/api/settings/test?provider=bitbucket", data=bearer, headers=HTMX)
+        assert 'data-test-result="ok"' in test.text, test.text
+        assert bitbucket.requests[-1].headers["Authorization"] == "Bearer tok"
+
+        saved = await client.post("/api/settings", data=bearer, headers=HTMX)
+        assert saved.status_code == 200, saved.text
+        assert runtime.settings.bitbucket_auth_type == "bearer"
+        assert runtime.settings.bitbucket_email == ""
+
+    assert "bitbucket_email" not in _stored(data_dir)
+
+
+_AUTH_FIELDS_RUNNER = r"""
+const fs = require("fs");
+const vm = require("vm");
+
+const select = { value: "basic" };
+const emailRow = { hidden: false };
+let pageshow = null;
+const document = {
+  body: { addEventListener() {} },
+  getElementById(id) { return id === "cfg-bitbucket_auth_type" ? select : null; },
+  querySelectorAll(sel) { return sel === "[data-bitbucket-basic-only]" ? [emailRow] : []; },
+};
+const window = {
+  document,
+  addEventListener(type, fn) { if (type === "pageshow") pageshow = fn; },
+  setTimeout() {},
+};
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), vm.createContext({ window, document }));
+
+const seen = {};
+select.value = "bearer";
+window.PipeBoard.syncBitbucketAuthFields();
+seen.bearer = emailRow.hidden;
+select.value = "basic";
+window.PipeBoard.syncBitbucketAuthFields();
+seen.basic = emailRow.hidden;
+select.value = "bearer";  // restored by the browser on Back, without a change event
+pageshow();
+seen.restored = emailRow.hidden;
+process.stdout.write(JSON.stringify(seen));
+"""
+
+
+def test_bitbucket_email_field_follows_auth_type() -> None:
+    """The Atlassian email row is shown for Basic auth only, including after Back."""
+    import shutil
+    import subprocess
+
+    node_bin = shutil.which("node")
+    if node_bin is None:
+        pytest.skip("node not available; pipeboard.js check not run")
+    proc = subprocess.run(
+        [node_bin, "-e", _AUTH_FIELDS_RUNNER, str(_ROOT / "app" / "static" / "pipeboard.js")],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert json.loads(proc.stdout) == {"bearer": True, "basic": False, "restored": True}
 
 
 @pytest.mark.asyncio

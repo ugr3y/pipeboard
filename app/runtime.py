@@ -51,6 +51,7 @@ logger = logging.getLogger(__name__)
 _PROVIDER_IDENTITY_FIELDS: dict[ProviderType, tuple[str, ...]] = {
     ProviderType.BITBUCKET: (
         "bitbucket_workspace",
+        "bitbucket_email",
         "bitbucket_token",
         "bitbucket_auth_type",
         "bitbucket_api_base",
