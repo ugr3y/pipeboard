@@ -49,8 +49,8 @@ flowchart LR
 | Phase | Scope | Primary Files | Depends On | Effort | Status |
 | :--- | :--- | :--- | :--- | :---: | :---: |
 | **Phase 1** | Config store (`/data/config.json`), env precedence & `scrypt` auth | `app/config.py`, `app/config_store.py`, `app/security.py`, `tests/test_config_store.py` | — | Medium | **Complete** |
-| **Phase 2** | `PipeBoardRuntime` hot-reload, Setup Mode boot & route gating | `app/runtime.py`, `app/main.py`, `app/routes/ui.py`, `app/routes/api.py`, `tests/test_runtime.py` | Phase 1 | Medium | **Pending** |
-| **Phase 3** | Read-only `Test Connection` probes for Bitbucket & GitHub | `app/providers/connection_test.py`, `tests/test_connection_test.py` | Phase 1 | Small–Medium | **Pending** |
+| **Phase 2** | `PipeBoardRuntime` hot-reload, Setup Mode boot & route gating | `app/runtime.py`, `app/main.py`, `app/routes/ui.py`, `app/routes/api.py`, `tests/test_runtime.py` | Phase 1 | Medium | **Complete** |
+| **Phase 3** | Read-only `Test Connection` probes for Bitbucket & GitHub | `app/providers/connection_test.py`, `tests/test_connection_test.py` | Phase 1 | Small–Medium | **Complete** |
 | **Phase 4** | `/setup` & `/settings` routes, shared templates, HTMX & JS helpers | `app/routes/config_routes.py`, `app/templates/**`, `app/static/pipeboard.js`, `tests/test_setup_and_settings.py` | Phases 2, 3 | Medium–Large | **Pending** |
 | **Phase 5** | Docker/Compose polish, Setup Mode smoke test, E2E tests & docs | `.env.example`, `docker-compose.yml`, `scripts/smoke-test.sh`, `README.md`, `tests/test_integration.py` | Phase 4 | Small–Medium | **Pending** |
 
@@ -103,27 +103,35 @@ flowchart LR
 **Goal:** Refactor app lifecycle into a hot-reloadable runtime controller so PipeBoard boots cleanly into Setup Mode when unconfigured and transitions live to Running Mode without restarting.
 
 ### Deliverables
-- [ ] **`app/runtime.py` *(new)***
+- [x] **`app/runtime.py` *(new)***
   - Implement `PipeBoardRuntime` owning `db`, `config_store`, `env_snapshot`, `settings`, `providers`, `bitbucket_client`, `poller`, `setup_token`, `setup_throttle`, `_reload_lock`, and optional test transports.
   - `start()`: connects DB; starts providers + poller if `settings.is_configured`; otherwise enters Setup Mode (`providers={}`, `poller=None`), generates `setup_token` if `not settings.is_loopback_only or settings.setup_token`, and logs a clear startup banner.
   - `apply_ui_config(updates, *, from_setup)`: serialized by `_reload_lock`; rejects concurrent second setup with `SetupAlreadyCompletedError` (`409`); strips `env_locked_fields` and `INFRA_ONLY_FIELDS`; preserves existing secrets unless cleared; hashes new `dashboard_password`; validates strict `Settings`; writes `config.json` atomically before mutating live state; tears down old poller/providers; clears stale `last_sync_error` / `rate_limit_*` DB state; clears `setup_token` and auth cache; swaps `app.state.*` and starts new poller.
   - `shutdown()`: cleanly stops poller, closes providers, closes DB.
-- [ ] **`app/main.py`**
+- [x] **`app/main.py`**
   - When `settings is None`, boot via `read_env_overrides` + `ConfigStore` + `resolve_merged_settings(..., allow_unconfigured=True)`.
   - Wire `lifespan` through `PipeBoardRuntime` and expose `app.state.runtime`.
   - Update `GET /health` to read `request.app.state.settings` dynamically and include `"mode": "running" if settings.is_configured else "setup"`.
-- [ ] **`app/routes/ui.py` & `app/routes/api.py`**
+- [x] **`app/routes/ui.py` & `app/routes/api.py`**
   - `GET /`: redirect `303 -> /setup` when `not settings.is_configured`.
   - Attach `Depends(require_configured)` to `/partials/*`, `/api/sync`, `/api/repos/*`, and `/api/webhooks/*` so Setup Mode never dereferences `poller is None`.
-- [ ] **Tests (`tests/test_runtime.py` *(new)*)**
+- [x] **Tests (`tests/test_runtime.py` *(new)*)**
   - Boot in Setup Mode with zero env vars → `/health` returns `200` (`mode: "setup"`, `providers: []`), `/` redirects `303 -> /setup`, `/partials/pipelines`, `/api/sync`, `/api/webhooks/*` return `503`.
   - Loopback-only Setup Mode generates no setup token; non-loopback `ALLOWED_HOSTS`, `PUBLIC_ORIGIN`, or explicit `SETUP_TOKEN` sets `setup_token`.
   - `apply_ui_config()` transitions Setup → Running live, updates `/health` (`mode: "running"`), clears `setup_token`, persists `config.json`, rejects second `from_setup=True` with `SetupAlreadyCompletedError`.
   - Subsequent `apply_ui_config(from_setup=False)` swaps providers/poller cleanly, respects `env_locked_fields`, preserves blank secrets, and restarts cleanly on a fresh `create_app()` instance.
 
+### Implementation Notes
+- **`clear` parameter & update rules (PR #11):** `apply_ui_config(updates, *, from_setup, clear=())` accepts `clear: Collection[str]` for removing saved fields from `config.json`. Absent/`None` keeps the saved value; blank non-secrets fall back to defaults; blank secrets keep saved values; a non-blank value in `updates` wins over `clear`; clearing `dashboard_password` removes `dashboard_password_hash`.
+- **Phase 4 introspection helpers:** `PipeBoardRuntime` exposes read-only `is_configured`, `requires_setup_token`, `env_locked_fields`, and `stored_config`. An env-supplied `SETUP_TOKEN` is never logged; a generated bootstrap token is logged once.
+- **Explicit `create_app(settings=...)`:** Treated as the environment layer (`snapshot_from_settings`) with persistence disabled (`ConfigStore(None)`), so existing test suites run unchanged without touching `config.json`.
+- **Per-provider backoff & reload commit safety (PR #11, #13, #14):** `apply_ui_config` runs the post-validation save + swap in a shielded `_commit()` task (`stop old poller → clear stale state → publish → close old providers → start new poller`). `rate_limit_until:<provider>` is cleared only when that provider was added, removed, or changed identity fields. In-flight `POST /api/sync` calls are cancelled cleanly by `stop()` with `SyncInterruptedError` (HTMX `info` toast / JSON `503` + `Retry-After: 5`), and retired pollers drop late sync-state writes (PB-044).
+- **`LOG_LEVEL` validation (PR #13 / PB-045):** `app/config.py` exports `LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")`, trims and normalizes `LOG_LEVEL` (accepting `WARN`/`FATAL` aliases), and rejects `NOTSET` and non-level names so `/settings` surfaces a `422` instead of falling back silently.
+- **`GET /` auth ordering:** Router-level `require_dashboard_auth` runs before the Setup Mode redirect, so when an env `DASHBOARD_PASSWORD` is set in Setup Mode, `GET /` returns `401` before redirecting `303 -> /setup`.
+
 ### Exit Criteria
-- `ruff check app tests scripts` passes.
-- `pytest` passes (all existing tests + Phase 2 runtime tests).
+- [x] `ruff check app tests scripts` passes.
+- [x] `pytest` passes (all existing tests + Phase 2 runtime tests).
 
 ---
 
@@ -134,7 +142,7 @@ flowchart LR
 *(Can be implemented in parallel with Phase 2 once Phase 1 is merged.)*
 
 ### Deliverables
-- [ ] **`app/providers/connection_test.py` *(new)***
+- [x] **`app/providers/connection_test.py` *(new)***
   - Define `ConnectionTestResult(ok: bool, provider: ProviderType, message: str, details: str | None = None)`.
   - Implement `test_bitbucket_connection(settings: Settings, *, transport=None) -> ConnectionTestResult`:
     - Temporary `BitbucketClient(..., max_retries=0, transport=transport)` with 10s timeout, always closed in `finally`.
@@ -145,14 +153,19 @@ flowchart LR
     - Probes owner repos (`/orgs/{owner}/repos?per_page=1` or `/users/{owner}/repos?per_page=1`, honoring `github_owner_type` auto/org/user) when `github_owner` is set, or `GET /user/repos?per_page=1&affiliation=owner,collaborator,organization_member` when empty.
     - Actionable messages for `200`, `401` (invalid/expired PAT), `403` (SSO approval / missing Metadata permission / rate limit), `404` (unknown owner or wrong `GITHUB_OWNER_TYPE`), and network/TLS errors.
   - Never echo tokens or raw upstream response bodies in returned messages.
-- [ ] **Tests (`tests/test_connection_test.py` *(new)*)**
+- [x] **Tests (`tests/test_connection_test.py` *(new)*)**
   - `httpx.MockTransport` coverage for Bitbucket (`200` with repos, `200` empty, `401`, `403`, `404`, `429`, connect/timeout error).
   - `httpx.MockTransport` coverage for GitHub (unscoped `/user/repos`, org owner, user owner, `auto` owner resolution, `401`, `403`, `404`, rate limit, connect/timeout error).
   - Assert token strings never appear in `ConnectionTestResult.message` or `details`.
 
+### Implementation Notes
+- **Non-raising contract & timeout enforcement (PR #12):** `ConnectionTestResult` is a frozen dataclass. Both probes construct their temporary client inside `try:` with `httpx.Timeout(10.0)` plus an outer `asyncio.timeout(10.0)` (bounding two-step `github_owner_type="auto"` lookups as well), always close clients in `finally:`, and convert `UnicodeEncodeError` (e.g. pasted zero-width spaces), `httpx.InvalidURL`, and any unexpected `Exception` into safe static failure results without echoing secrets, headers, response bodies, or exception text.
+- **Explicit rate-limit headers & scope clarity:** A lightweight `httpx` response hook ensures numeric retry hints are shown only when upstream actually returned `Retry-After` or `X-RateLimit-Reset` (never the client's 60s fallback). Success `details` explicitly state that Bitbucket pipeline (`read:pipeline:bitbucket`) and GitHub Actions read permissions (plus org SAML SSO access for private repos) aren't checked by the lightweight probe and will be reported by the first sync if missing.
+- **Pytest collection guard:** `test_bitbucket_connection.__test__ = False` and `test_github_connection.__test__ = False` are set so Phase 4/5 test modules can import them directly without pytest collecting them as tests.
+
 ### Exit Criteria
-- `ruff check app tests scripts` passes.
-- `pytest` passes (all existing tests + Phase 3 connection test suite).
+- [x] `ruff check app tests scripts` passes.
+- [x] `pytest` passes (all existing tests + Phase 3 connection test suite).
 
 ---
 

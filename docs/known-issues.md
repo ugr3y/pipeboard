@@ -33,7 +33,7 @@ findings are kept under [Resolved history](#resolved-history).
 |---|---|
 | **Date** | 2026-11-30 |
 | **Code** | `main` at `ca9686b` (PR #5 merged) |
-| **Findings** | All 56 closed: 54 fixed (Batches 1–6, the Phase 2 follow-ups and #14), 2 won't fix (PB-035, PB-043). No open items. |
+| **Findings** | All 56 closed: 54 fixed (Batches 1–6, #13 and #14), 2 won't fix (PB-035, PB-043). No open items. |
 | **Batches** | Batch 1: `b782f86` · Batch 2: `c5ab15b` · Batch 3: PR #2 · Batch 4: PR #3 · Batch 5: PR #4 · Batch 6: PR #5 |
 | **Tests** | `.venv/bin/pytest -q`: **308 passed** |
 | **Lint** | `.venv/bin/ruff check app tests`: 0 errors |
@@ -575,7 +575,7 @@ The next full review should move these findings to
 - **Found:** Review of PR #11 (plug-and-play Phase 2). `f84dc29` stopped the
   crash with `resolve_log_level()` (stdlib level names, `INFO` fallback), but
   invalid values were still accepted and saved.
-- **Resolution (Phase 2 follow-ups):** `Settings` now validates `LOG_LEVEL`
+- **Resolution (#13):** `Settings` now validates `LOG_LEVEL`
   case-insensitively, trims it and stores the canonical name (`DEBUG`, `INFO`,
   `WARNING`, `ERROR`, `CRITICAL`; `WARN` and `FATAL` are accepted as aliases).
   `NOTSET` is rejected because on the root logger it logs everything. An
