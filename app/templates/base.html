@@ -18,14 +18,13 @@
       background: rgb(2 6 23 / 0.78);
       backdrop-filter: blur(4px);
     }
+    /* Keep in sync with app/static/input.css (PB-047). */
     .htmx-indicator {
-      opacity: 0;
-      pointer-events: none;
-      transition: opacity 150ms ease;
+      display: none;
     }
     .htmx-request .htmx-indicator,
     .htmx-request.htmx-indicator {
-      opacity: 1;
+      display: inline-block;
     }
   </style>
   {% if has_compiled_css() %}

@@ -6,6 +6,7 @@ import asyncio
 import base64
 import json
 import logging
+import re
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -377,6 +378,17 @@ async def test_setup_validation_errors_are_escaped_and_change_nothing(
         assert "<script>" not in resp.text
         assert "&lt;script&gt;" in resp.text
         assert GH_TOKEN not in resp.text
+
+        # PB-046: an https:// URL whose "host" is markup is rejected (and escaped) too.
+        host = await client.post(
+            "/api/setup",
+            data={**GITHUB_FORM, "github_api_base": "https://<script>alert(1)</script>"},
+            headers=HTMX,
+        )
+        assert host.status_code == 422
+        assert "GITHUB_API_BASE" in host.text
+        assert "DNS name or an IP address" in host.text
+        assert "<script>" not in host.text
 
         fields = await client.post(
             "/api/setup",
@@ -1006,4 +1018,104 @@ def test_config_routes_have_expected_guards() -> None:
         "/settings",
         "/api/settings",
         "/api/settings/test",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Browser-check follow-ups (PB-047, PB-048)
+# ---------------------------------------------------------------------------
+
+_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _indicator_rules(css: str) -> list[str]:
+    """The ``.htmx-indicator`` rules in a stylesheet, whitespace- and comment-normalized."""
+    css = re.sub(r"/\*.*?\*/", "", css, flags=re.DOTALL)
+    rules = re.findall(r"([^{}]*\.htmx-indicator[^{}]*)\{([^{}]*)\}", css)
+    return [
+        " ".join(f"{sel} {{{body}}}".split()).replace(", ", ",").replace(" ,", ",")
+        for sel, body in rules
+    ]
+
+
+def test_idle_htmx_indicators_collapse_in_both_stylesheets() -> None:
+    """PB-047: idle spinners take no button space, in both dev (inline) and Docker CSS."""
+    compiled = _indicator_rules((_ROOT / "app" / "static" / "input.css").read_text())
+    inline = _indicator_rules((_ROOT / "app" / "templates" / "base.html").read_text())
+    assert compiled == inline
+    assert compiled[0] == ".htmx-indicator { display: none; }"
+    assert "display: inline-block;" in compiled[1]
+    assert ".htmx-request .htmx-indicator" in compiled[1]
+    assert ".htmx-request.htmx-indicator" in compiled[1]
+
+
+_CLEAR_ERROR_RUNNER = r"""
+const fs = require("fs");
+const vm = require("vm");
+
+const listeners = {};
+function el(id, parent = null) {
+  return {
+    id,
+    parent,
+    closest(sel) {
+      for (let node = this; node; node = node.parent) {
+        if (sel === "#" + node.id) return node;
+      }
+      return null;
+    },
+  };
+}
+const form = el("config-form");
+const input = el("cfg-github_token", el("cfg-github-fields", form));
+const testButton = el("", el("cfg-bitbucket-fields", form));
+const outside = el("filter-status-input", el("dashboard"));
+const slot = {
+  children: 0,
+  hasChildNodes() { return this.children > 0; },
+  replaceChildren() { this.children = 0; },
+};
+const document = {
+  body: { addEventListener(type, fn) { (listeners[type] ||= []).push(fn); } },
+  getElementById(id) { return id === "config-form-error" ? slot : null; },
+  querySelectorAll() { return []; },
+};
+const window = { document, addEventListener() {}, setTimeout() {} };
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), vm.createContext({ window, document }));
+
+function fire(type, target) {
+  slot.children = 1;
+  for (const fn of listeners[type] || []) fn({ type, target, detail: {} });
+  return slot.children === 0;
+}
+process.stdout.write(JSON.stringify({
+  input: fire("input", input),
+  toggle: fire("change", input),
+  testConnection: fire("htmx:beforeRequest", testButton),
+  formSubmit: fire("htmx:beforeRequest", form),
+  outsideForm: fire("input", outside),
+}));
+"""
+
+
+def test_config_form_error_clears_when_the_user_acts() -> None:
+    """PB-048: editing, toggling or testing clears the form alert; submitting leaves it."""
+    import shutil
+    import subprocess
+
+    node_bin = shutil.which("node")
+    if node_bin is None:
+        pytest.skip("node not available; pipeboard.js check not run")
+    proc = subprocess.run(
+        [node_bin, "-e", _CLEAR_ERROR_RUNNER, str(_ROOT / "app" / "static" / "pipeboard.js")],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert json.loads(proc.stdout) == {
+        "input": True,
+        "toggle": True,
+        "testConnection": True,
+        "formSubmit": False,
+        "outsideForm": False,
     }

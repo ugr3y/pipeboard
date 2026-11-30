@@ -460,6 +460,23 @@
     showToast(errorMessageFromResponse(xhr), "error");
   });
 
+  /**
+   * Clear the Setup/Settings form-level alert once the user acts on it (PB-048): editing a
+   * field, toggling a provider, or running Test Connection. Otherwise an error such as "At
+   * least one CI provider" stays on screen after it has been fixed. The form's own submit
+   * is left alone: its response replaces the slot anyway.
+   */
+  function clearConfigFormError(event) {
+    const source = event.target;
+    if (!source || source.id === "config-form" || !source.closest?.("#config-form")) return;
+    const slot = document.getElementById("config-form-error");
+    if (slot && slot.hasChildNodes()) slot.replaceChildren();
+  }
+
+  document.body.addEventListener("input", clearConfigFormError);
+  document.body.addEventListener("change", clearConfigFormError);
+  document.body.addEventListener("htmx:beforeRequest", clearConfigFormError);
+
   window.addEventListener("pageshow", syncProviderSections);
 
   document.body.addEventListener("close-modal", () => {

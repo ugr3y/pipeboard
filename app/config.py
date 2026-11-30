@@ -122,6 +122,35 @@ def _validate_api_base(name: str, value: str, *, allow_insecure: bool) -> None:
         raise ValueError(
             f"Invalid {name} {value!r}: ;params, query strings and fragments are not allowed."
         )
+    if not _is_valid_api_host(hostname):
+        raise ValueError(
+            f"Invalid {name} {value!r}: the host must be a DNS name or an IP address."
+        )
+
+
+_DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+
+
+def _is_valid_api_host(hostname: str) -> bool:
+    """Whether a URL hostname (lowercased by urlparse) is an IP literal or a DNS name.
+
+    urlparse takes everything between ``//`` and the next ``/`` as the host, so without this
+    ``https://<b>x</b>`` or a typo such as ``https://api.github.com\\v3`` would pass and fail
+    only on the first request. Internationalized names are accepted in their IDNA form.
+    """
+    try:
+        ipaddress.ip_address(hostname)
+        return True
+    except ValueError:
+        pass
+    name = hostname[:-1] if hostname.endswith(".") else hostname  # allow one FQDN root dot
+    try:
+        ascii_name = name.encode("idna").decode("ascii")
+    except UnicodeError:  # empty or over-long labels, invalid code points
+        return False
+    if len(ascii_name) > 253:
+        return False
+    return all(_DNS_LABEL.fullmatch(label) for label in ascii_name.split("."))
 
 
 class Settings(BaseSettings):

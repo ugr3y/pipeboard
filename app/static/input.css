@@ -23,16 +23,15 @@ dialog.pb-dialog::backdrop {
   backdrop-filter: blur(4px);
 }
 
-/* HTMX loading indicator helpers */
+/* HTMX loading indicators: collapsed while idle so spinners inside buttons don't reserve
+   space (PB-047). Keep in sync with the inline copy in templates/base.html. */
 .htmx-indicator {
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity 150ms ease;
+  display: none;
 }
 
 .htmx-request .htmx-indicator,
 .htmx-request.htmx-indicator {
-  opacity: 1;
+  display: inline-block;
 }
 
 /* Subtle dark scrollbars */
