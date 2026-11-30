@@ -32,9 +32,9 @@ findings are kept under [Resolved history](#resolved-history).
 | | |
 |---|---|
 | **Date** | 2026-11-30 |
-| **Code** | `feat/plug-and-play` + #16 (`feat/docker-docs-phase5`, plug-and-play Phase 5) + the v1.0.0 pre-release review fixes; swap in the merge commit once `feat/plug-and-play` lands on `main` |
-| **Findings** | 66 total: 62 fixed (Batches 1–6, #13, #14, #16, the v1.0.0 review, the README overhaul and the v1.0.0 release commit), 4 won't fix (PB-035, PB-043, PB-049: mitigated by loopback port binding, PB-051: verbose-only Chrome hint), **0 open**. |
-| **Batches** | Batch 1: `b782f86` · Batch 2: `c5ab15b` · Batch 3: PR #2 · Batch 4: PR #3 · Batch 5: PR #4 · Batch 6: PR #5 · #16: PB-046, PB-047, PB-048, PB-050 · v1.0.0 review: PB-052, PB-053 · README overhaul: DOC-12 · v1.0.0 release commit: PB-054 |
+| **Code** | `main` at `43cf26f` (#17, `feat/plug-and-play`, tagged `v1.0.0`), including #16 (plug-and-play Phase 5), #18 (v1.0.0 pre-release review fixes and README overhaul) and #19 (v1.0.0 release commit) |
+| **Findings** | 66 total: 62 fixed (Batches 1–6, #13, #14, #16, #18 and #19), 4 won't fix (PB-035, PB-043, PB-049: mitigated by loopback port binding, PB-051: verbose-only Chrome hint), **0 open**. |
+| **Batches** | Batch 1: `b782f86` · Batch 2: `c5ab15b` · Batch 3: PR #2 · Batch 4: PR #3 · Batch 5: PR #4 · Batch 6: PR #5 · #16: PB-046, PB-047, PB-048, PB-050 · #18: PB-052, PB-053, DOC-12 · #19: PB-054 |
 | **Tests** | `.venv/bin/pytest -q`: **558 passed** |
 | **Lint** | `.venv/bin/ruff check app tests scripts`: 0 errors |
 | **Docker** | `scripts/smoke-test.sh pipeboard:dev` passes (env-configured, Setup Mode with setup and restart, remote setup token; arm64) |
@@ -84,7 +84,7 @@ The next full review should move these findings to
 | PB-017 ✔︎ | Empty values for a disabled provider's variables fail startup | Config | Fixed (Batch 4, #3) |
 | PB-045 ✔︎ | `LOG_LEVEL` is not validated: `basic_format` crashes a live reload, and `" debug "` silently becomes `INFO` | Config / Runtime | Fixed (#13) |
 | PB-049 ✔︎ | Token-free loopback Setup Mode trusts the `Host` header, so a LAN client can complete setup on a port published on all interfaces | Security / Deployment | Won't fix in code (Docker Desktop hides the client address); mitigated by loopback port binding (#16) |
-| PB-052 ✔︎ | A settings save closes the old providers while running requests still use them, so those requests fail with 500 | Runtime | Fixed (v1.0.0 review) |
+| PB-052 ✔︎ | A settings save closes the old providers while running requests still use them, so those requests fail with 500 | Runtime | Fixed (#18) |
 
 ### P3
 
@@ -112,7 +112,7 @@ The next full review should move these findings to
 | PB-043 | YAML 1.1 coercion corrupts Bitbucket variable defaults and allowed values | Bitbucket parser | Won't fix (matches Bitbucket's own YAML 1.1 parsing) |
 | PB-044 | A manual sync still running during a settings reload can write a stale `last_sync_error` | Runtime / Poller | Fixed (#14) |
 | PB-046 | `*_API_BASE` hostnames are not checked for invalid characters (`https://<b>x</b>` is accepted) | Config | Fixed (#16) |
-| PB-053 ✔︎ | A provider token with a non-ASCII character makes Setup and Settings saves return 500 instead of a form error | Config / Routes | Fixed (v1.0.0 review) |
+| PB-053 ✔︎ | A provider token with a non-ASCII character makes Setup and Settings saves return 500 instead of a form error | Config / Routes | Fixed (#18) |
 
 ### Nits
 
@@ -128,7 +128,7 @@ The next full review should move these findings to
 | PB-048 | Form-level validation error in `#config-form-error` stays visible while editing fields or running Test Connection | UI | Fixed (#16) |
 | PB-050 | No favicon is declared, so `GET /favicon.ico` returns 404 on first load | UI | Fixed (#16) |
 | PB-051 | Chrome logs a verbose autofill hint because `#config-form` holds several password inputs | UI | Won't fix (verbose-only Chrome hint; splitting the form would break the single save) |
-| PB-054 | The provider `User-Agent` is hardcoded as `PipeBoard/0.1.0` | Providers | Fixed (v1.0.0 release commit) |
+| PB-054 | The provider `User-Agent` is hardcoded as `PipeBoard/0.1.0` | Providers | Fixed (#19) |
 
 ### Documentation
 
@@ -145,7 +145,7 @@ The next full review should move these findings to
 | DOC-09 | The plan says "SHA-1-only signatures → 401" | `docs/github-actions-plan.md` (Phase 5) | Fixed (Batch 3, #2) |
 | DOC-10 | The plan says `docker compose build` was not run (now verified) | `docs/github-actions-plan.md` (Phase 5 follow-ups) | Fixed (Batch 6, #5) |
 | DOC-11 | Phase 1/2 spec claims overstate the pagination, redirect and truncation behaviour | `docs/github-actions-plan.md` (Phases 1–2) | Fixed (Batch 5, #4) |
-| DOC-12 | The upgrade notes don't say that an unknown `LOG_LEVEL` now stops startup | `README.md:169, :356` | Fixed (README overhaul) |
+| DOC-12 | The upgrade notes don't say that an unknown `LOG_LEVEL` now stops startup | `README.md:169, :356` | Fixed (#18) |
 
 ---
 
@@ -667,7 +667,7 @@ The next full review should move these findings to
 - **Fix direction:** Close old providers only after the requests that may
   hold them finish (with an upper bound), or map a closed-client error to a
   retryable 503.
-- **Resolution (v1.0.0 review):** The first option.
+- **Resolution (#18):** The first option.
   - `RequestTrackingMiddleware` (innermost) wraps every HTTP request in
     `PipeBoardRuntime.track_request()`, which counts in-flight requests per
     provider generation. Background tasks run inside the request, so they
@@ -1175,7 +1175,7 @@ The next full review should move these findings to
   `POST /api/settings` both returned 500.
 - **Fix direction:** Reject such tokens in a `Settings` validator, so they
   fail as a 422 in the UI and fail fast at boot.
-- **Resolution (v1.0.0 review):** `Settings._validate_token_characters`
+- **Resolution (#18):** `Settings._validate_token_characters`
   requires printable ASCII for every token sent as is: `GITHUB_TOKEN` while
   GitHub is enabled, and `BITBUCKET_TOKEN` for Bearer auth or a pre-encoded
   Basic value (a `user:secret` token is base64-encoded first, so it is not
@@ -1327,7 +1327,7 @@ The next full review should move these findings to
   Bitbucket and GitHub as 0.1.0. Found in the v1.0.0 pre-release review.
   Fix direction: build the header from `app.__version__` in the v1.0.0
   release commit.
-  *Fixed (v1.0.0 release commit): `app.providers.base.USER_AGENT` is
+  *Fixed (#19): `app.providers.base.USER_AGENT` is
   `f"PipeBoard/{__version__}"`, used by the Bitbucket client and both GitHub
   clients (API and log blobs), so it follows every version bump. Regression
   tests: `test_github_provider_protocol_and_headers` (API and blob clients),
@@ -1403,7 +1403,7 @@ The next full review should move these findings to
   intended; the upgrade notes should list it with the accepted values
   (`DEBUG`, `INFO`, `WARNING`/`WARN`, `ERROR`, `CRITICAL`/`FATAL`). Found in
   the v1.0.0 pre-release review.
-  *Fixed (README overhaul): documented strict `LOG_LEVEL` startup validation
+  *Fixed (#18, README overhaul): documented strict `LOG_LEVEL` startup validation
   and accepted values/aliases (`DEBUG`, `INFO`, `WARNING`/`WARN`, `ERROR`,
   `CRITICAL`/`FATAL`) in the README upgrade notes and Configuration Reference
   table.*
