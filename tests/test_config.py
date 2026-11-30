@@ -311,6 +311,14 @@ def test_log_level_rejects_unknown_names(value: str) -> None:
         "https://api.github.com\n/v3",
         "https://api github.com/v3",
         "https://api.github.com/v3\x00",
+        # PB-046: urlparse takes anything up to the next "/" as the host.
+        "https://<b>x</b>",
+        "https://<script>alert(1)</script>/api",
+        "https://api.github.com\\v3",
+        "https://api%2egithub.com/v3",
+        "https://under_score.example.com/api",
+        "https://-leading-hyphen.example.com/api",
+        "https://api..github.com/v3",
     ],
 )
 def test_api_base_rejects_invalid_urls(value: str):
@@ -358,6 +366,21 @@ def test_api_base_accepts_https_enterprise_url_with_port():
     assert settings.github_api_base == "https://GHES.example.com:8443/api/v3"
     ipv6 = make_settings(github_api_base="https://[::1]:8443/api/v3")
     assert ipv6.github_api_base == "https://[::1]:8443/api/v3"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "https://10.0.0.5/api/v3",
+        "https://localhost:9000/2.0",
+        "https://api.github.com./",  # fully qualified, with the root dot
+        "https://bücher.example/api/v3",  # internationalized name (IDNA)
+        "https://xn--bcher-kva.example/api/v3",
+    ],
+)
+def test_api_base_accepts_ip_literals_and_dns_names(value: str):
+    """PB-046: the host check accepts every valid DNS name and IP literal form."""
+    assert make_settings(github_api_base=value).github_api_base == value.rstrip("/")
 
 
 def test_startup_logs_explain_github_state(caplog: pytest.LogCaptureFixture):

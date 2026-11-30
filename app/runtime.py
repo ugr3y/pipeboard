@@ -552,7 +552,14 @@ class PipeBoardRuntime:
             "BITBUCKET_WORKSPACE + BITBUCKET_TOKEN and/or GITHUB_ENABLED=true + GITHUB_TOKEN.",
         ]
         if self.setup_token is None:
-            lines.append("Setup is open to loopback hosts only; no setup token is required.")
+            lines.extend(
+                [
+                    "Setup is open to loopback hosts only; no setup token is required.",
+                    # Only the Host header is checked, which non-browser clients can set.
+                    "Until setup is done, keep the port off the network (docker run",
+                    "-p 127.0.0.1:8000:8000), or set ALLOWED_HOSTS to require a token.",
+                ]
+            )
         elif self.settings.setup_token:
             lines.append("Setup requires the SETUP_TOKEN configured in the environment.")
         else:

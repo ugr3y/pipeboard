@@ -32,11 +32,12 @@ findings are kept under [Resolved history](#resolved-history).
 | | |
 |---|---|
 | **Date** | 2026-11-30 |
-| **Code** | `main` at `ca9686b` (PR #5 merged) |
-| **Findings** | 59 total: 54 fixed (Batches 1–6, #13 and #14), 2 won't fix (PB-035, PB-043), **3 open** (PB-046, PB-047, PB-048 — scheduled for Phase 5). |
-| **Batches** | Batch 1: `b782f86` · Batch 2: `c5ab15b` · Batch 3: PR #2 · Batch 4: PR #3 · Batch 5: PR #4 · Batch 6: PR #5 |
-| **Tests** | `.venv/bin/pytest -q`: **308 passed** |
-| **Lint** | `.venv/bin/ruff check app tests`: 0 errors |
+| **Code** | `feat/plug-and-play` + #16 (`feat/docker-docs-phase5`, plug-and-play Phase 5); swap in the merge commit once `feat/plug-and-play` lands on `main` |
+| **Findings** | 62 total: 58 fixed (Batches 1–6, #13, #14 and #16), 4 won't fix (PB-035, PB-043, PB-049: mitigated by loopback port binding, PB-051: verbose-only Chrome hint), **0 open**. |
+| **Batches** | Batch 1: `b782f86` · Batch 2: `c5ab15b` · Batch 3: PR #2 · Batch 4: PR #3 · Batch 5: PR #4 · Batch 6: PR #5 · #16: PB-046, PB-047, PB-048, PB-050 |
+| **Tests** | `.venv/bin/pytest -q`: **547 passed** |
+| **Lint** | `.venv/bin/ruff check app tests scripts`: 0 errors |
+| **Docker** | `scripts/smoke-test.sh pipeboard:dev` passes (env-configured, Setup Mode with setup and restart, remote setup token; arm64) |
 | **Known limitation** | The logs drawer's read-only run cache is per process; see the PB-038 resolution note. |
 
 The next full review should move these findings to
@@ -82,6 +83,7 @@ The next full review should move these findings to
 | PB-016 ✔︎ | Non-ASCII Basic Auth credentials or signature headers return 500 | Security | Fixed (Batch 3, #2) |
 | PB-017 ✔︎ | Empty values for a disabled provider's variables fail startup | Config | Fixed (Batch 4, #3) |
 | PB-045 ✔︎ | `LOG_LEVEL` is not validated: `basic_format` crashes a live reload, and `" debug "` silently becomes `INFO` | Config / Runtime | Fixed (#13) |
+| PB-049 ✔︎ | Token-free loopback Setup Mode trusts the `Host` header, so a LAN client can complete setup on a port published on all interfaces | Security / Deployment | Won't fix in code (Docker Desktop hides the client address); mitigated by loopback port binding (#16) |
 
 ### P3
 
@@ -108,7 +110,7 @@ The next full review should move these findings to
 | PB-036 | Expected API errors during the initial sync are logged as unexpected tracebacks | Poller | Fixed (Batch 2, c5ab15b) |
 | PB-043 | YAML 1.1 coercion corrupts Bitbucket variable defaults and allowed values | Bitbucket parser | Won't fix (matches Bitbucket's own YAML 1.1 parsing) |
 | PB-044 | A manual sync still running during a settings reload can write a stale `last_sync_error` | Runtime / Poller | Fixed (#14) |
-| PB-046 | `*_API_BASE` hostnames are not checked for invalid characters (`https://<b>x</b>` is accepted) | Config | Open |
+| PB-046 | `*_API_BASE` hostnames are not checked for invalid characters (`https://<b>x</b>` is accepted) | Config | Fixed (#16) |
 
 ### Nits
 
@@ -120,8 +122,10 @@ The next full review should move these findings to
 | PB-040 | The dispatch toast shows the workflow ID instead of its name | Routes / UI | Fixed (Batch 6, #5) |
 | PB-041 | The `PipelineRun` validator builds `github:<slug>` without the owner when `repo_key` is omitted | Models | Fixed (Batch 5, #4) |
 | PB-042 | `list_branches` / `probe_has_pipelines` silently cap pagination (400 branches) | GitHub provider | Fixed (Batch 5, #4) |
-| PB-047 | Idle `.htmx-indicator` spinner reserves extra left padding inside config Test Connection and Submit buttons | UI | Open |
-| PB-048 | Form-level validation error in `#config-form-error` stays visible while editing fields or running Test Connection | UI | Open |
+| PB-047 | Idle `.htmx-indicator` spinner reserves extra left padding inside config Test Connection and Submit buttons | UI | Fixed (#16) |
+| PB-048 | Form-level validation error in `#config-form-error` stays visible while editing fields or running Test Connection | UI | Fixed (#16) |
+| PB-050 | No favicon is declared, so `GET /favicon.ico` returns 404 on first load | UI | Fixed (#16) |
+| PB-051 | Chrome logs a verbose autofill hint because `#config-form` holds several password inputs | UI | Won't fix (verbose-only Chrome hint; splitting the form would break the single save) |
 
 ### Documentation
 
@@ -590,6 +594,52 @@ The next full review should move these findings to
   `test_invalid_stored_log_level_fails_fast_at_boot`,
   `test_resolve_log_level_falls_back_to_info`.
 
+### PB-049. Token-free loopback Setup Mode trusts the `Host` header
+
+- **Location:** `app/runtime.py` (`start`, setup token only when
+  `not settings.is_loopback_only`), `app/main.py` (`TrustedHostMiddleware`),
+  `docker-compose.yml` and the README's `docker run` examples.
+- **Problem:** With the default `ALLOWED_HOSTS` and no `PUBLIC_ORIGIN`, Setup
+  Mode needs no setup token. That relies on `TrustedHostMiddleware` keeping
+  non-loopback clients out, but it only checks the `Host` header. Browsers
+  can't forge it (which is what stops DNS rebinding), yet any script can:
+  `curl -H 'Host: localhost' http://<lan-ip>:8000/api/setup ...`.
+  `require_same_origin` deliberately lets header-less, non-browser clients
+  through. So when the container port is published on all interfaces
+  (`-p 8000:8000`, the old Compose default), anyone on the network can finish
+  setup before the owner does. They can then lock the owner out with a
+  password, or pre-set a provider's API base so that a token the owner later
+  enters in Settings for that provider (with the base unchanged) goes to
+  their server.
+- **Found:** Plug-and-play Phase 5 review of the Docker defaults (#16).
+  Reproduced on Docker Desktop: a request to the LAN IP returns `400`, but
+  the same request with `Host: localhost` completes setup.
+- **Why not fixed in code:** A fix would need the client's address, which
+  Docker's port publishing doesn't reliably pass through:
+  - **Docker Desktop:** every published-port request, from `localhost` or
+    from the LAN, reaches the container from the VM host address (seen as
+    `192.168.65.1`), so the two can't be told apart.
+  - **Linux Docker:** LAN traffic normally keeps its real source IP (DNAT),
+    while `localhost` traffic arrives through `docker-proxy` from the bridge
+    gateway. A Linux-only partial fix is therefore possible: skip the token
+    only when the peer is loopback or the container's gateway, and otherwise
+    ask for the logged token. It is not implemented, because it would not
+    help Docker Desktop and depends on how the Docker network is set up
+    (userland proxy, rootless runtimes). Not verified on a Linux host.
+
+  Always requiring a token would undo the token-free local setup (design
+  decision 5 in `docs/plug-and-play-setup-plan.md`).
+- **Mitigation (#16):**
+  - `docker-compose.yml` publishes on `${PIPEBOARD_BIND:-127.0.0.1}:8000`.
+  - The README's `docker run` examples use `-p 127.0.0.1:8000:8000`, with a
+    callout explaining why. LAN or proxy access is documented together with
+    `ALLOWED_HOSTS` / `PUBLIC_ORIGIN`, which turns the setup token on.
+  - The Setup Mode log banner says the same when no token is required.
+
+  Regression test: `test_loopback_setup_mode_needs_no_token` (banner).
+  Residual risk: an operator who publishes on all interfaces while keeping
+  the default `ALLOWED_HOSTS` is still exposed until setup is complete.
+
 ## P3 details
 
 ### PB-018. `GITHUB_API_BASE` not validated
@@ -1044,6 +1094,17 @@ The next full review should move these findings to
 - **Fix direction:** Require the hostname to be a valid DNS name (IDNA-encodable
   labels of `[A-Za-z0-9-]`) or an IP literal, and reject anything else with a
   message that names the setting.
+- **Resolution (#16):** `_validate_api_base` now also requires
+  `_is_valid_api_host()`. The host must be an IP literal or a DNS name whose
+  IDNA form has 1–63-character `[a-z0-9-]` labels that don't start or end
+  with `-`, at most 253 characters, with one optional trailing root dot.
+  Anything else fails with `Invalid <NAME> '<value>': the host must be a DNS
+  name or an IP address.`, at startup and as a `422` in Setup/Settings (the
+  value is escaped). Underscores are rejected as well. Regression tests:
+  `test_api_base_rejects_invalid_urls` (new markup, backslash, `%2e`,
+  underscore, hyphen and empty-label cases),
+  `test_api_base_accepts_ip_literals_and_dns_names`,
+  `test_setup_validation_errors_are_escaped_and_change_nothing`.
 
 ## Nit details
 
@@ -1131,6 +1192,11 @@ The next full review should move these findings to
   Found during Phase 4 browser verification. Fix direction: collapse the
   indicator when inactive (e.g. `hidden` / `display: none` until
   `.htmx-request`, or position it without shifting idle button padding).
+  *Fixed (#16): `.htmx-indicator` is now `display: none` until
+  `.htmx-request` makes it `inline-block`, in both `input.css` and the inline
+  `base.html` copy. This also fixes the same gap in the trigger modal's Run
+  button. Regression test: `test_idle_htmx_indicators_collapse_in_both_stylesheets`,
+  which also fails if the two copies drift apart.*
 - **PB-048:** `app/templates/partials/config_form.html:327-331` and
   `app/static/pipeboard.js`. A form-level validation error rendered into
   `#config-form-error` (for example after clicking Save with no provider enabled
@@ -1138,6 +1204,39 @@ The next full review should move these findings to
   or runs **Test Connection**, clearing only when Save is submitted again. Found
   during Phase 4 browser verification. Fix direction: clear `#config-form-error`
   when the user edits form inputs or toggles a provider section.
+  *Fixed (#16): `pipeboard.js` clears the slot on `input` and `change`
+  events (which cover provider toggles) and on `htmx:beforeRequest`
+  (Test Connection) from inside `#config-form`. The form's own submit is left
+  alone, because its response replaces the slot anyway. Regression test:
+  `test_config_form_error_clears_when_the_user_acts`.*
+- **PB-050:** `app/templates/base.html`. No icon is declared (there is no
+  `<link rel="icon">` and no favicon under `app/static/`), so browsers fall
+  back to `GET /favicon.ico`. That returns `404` on first load and shows as a
+  console error. Found during the Phase 5 manual browser walkthrough (#16).
+  Fix direction: add a small SVG icon under `app/static/` and link it from
+  `base.html`, or link an empty `data:` icon. The current CSP only sets
+  `frame-ancestors`, so neither option is blocked.
+  *Fixed (#16): `app/static/favicon.svg` reuses the dashboard header's mark
+  (sky-to-indigo tile with white bars), and `base.html` links it with
+  `<link rel="icon" type="image/svg+xml">`, so browsers that honour the link
+  no longer request `/favicon.ico`. `scripts/smoke-test.sh` also checks that
+  the image serves it. Regression test: `test_pages_declare_a_served_favicon`.*
+- **PB-051:** `app/templates/partials/config_form.html`. On `/setup` and
+  `/settings`, Chrome logs a verbose-level autofill hint ("[DOM] Multiple forms
+  should be contained in their own form elements") because `#config-form` holds
+  several `type="password"` inputs: the provider tokens, the webhook secrets,
+  the dashboard password and, in remote Setup Mode, the setup token. It is
+  only shown with verbose console logging and has no functional impact; the
+  secret fields already set `autocomplete="off"`, and the dashboard password
+  sets `autocomplete="new-password"`. Found during the Phase 5 manual browser
+  walkthrough (#16). Fix direction: splitting the form would break the single
+  atomic save, so the likely outcome is `Won't fix (verbose-only Chrome hint)`.
+  The alternative is to render the non-password secrets as text inputs masked
+  with CSS (`-webkit-text-security`), which costs some browser support.
+  *Won't fix (#16): the hint appears only with verbose console logging and
+  changes nothing for users. Splitting `#config-form` would break the single
+  atomic save, and CSS-masked text inputs would lose the browser's native
+  handling of secret fields to silence a console message.*
 
 ## Documentation details
 

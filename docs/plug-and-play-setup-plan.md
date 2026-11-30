@@ -12,7 +12,7 @@
 3. **Fail-fast preserved for misconfigured env:** Booting into **Setup Mode** happens *only* when zero CI providers are configured (neither in env nor in `/data/config.json`). Partial or invalid configuration (e.g. `BITBUCKET_WORKSPACE` without `BITBUCKET_TOKEN`, `GITHUB_ENABLED=true` without `GITHUB_TOKEN`, `GITHUB_TOKEN` without `GITHUB_ENABLED=true`, invalid regex/URLs, or corrupt `config.json`) still fails fast at startup.
 4. **First-run `/setup` + ongoing `/settings`:** Both views share one form partial, validation pipeline, and hot-reload controller. Once initial setup completes, `/setup` locks immediately (`GET /setup` redirects to `/`, `POST /api/setup*` returns `404`), and future edits move to `/settings`.
 5. **Setup Mode anti-takeover protection:**
-   - **Loopback-only (`ALLOWED_HOSTS` contains only loopback hosts, `PUBLIC_ORIGIN` is empty, and `SETUP_TOKEN` is unset):** Frictionless direct setup on `http://localhost:8000` (protected from external hosts by `TrustedHostMiddleware`).
+   - **Loopback-only (`ALLOWED_HOSTS` contains only loopback hosts, `PUBLIC_ORIGIN` is empty, and `SETUP_TOKEN` is unset):** Frictionless direct setup on `http://localhost:8000` (protected from external hosts by `TrustedHostMiddleware`). `TrustedHostMiddleware` only checks the `Host` header, which non-browser clients can forge, so the published port must also stay on loopback until setup is complete (`-p 127.0.0.1:8000:8000`, the Compose default since Phase 5; see `PB-049`).
    - **Non-loopback (`ALLOWED_HOSTS` includes any non-loopback host, `PUBLIC_ORIGIN` is set, or `SETUP_TOKEN` is set):** Requires a one-time bootstrap token printed once to container logs at startup (or supplied via `SETUP_TOKEN`), validated with `secrets.compare_digest` and rate-limited against brute force (`429`). Cleared from memory immediately when setup finishes.
 6. **Live "Test Connection" checks:** Setup and Settings both offer per-provider read-only connection checks (Bitbucket workspace repo probe; GitHub `/user/repos` or owner repo probe) with actionable `401`/`403`/`404` guidance before saving.
 7. **Password hashing & secret masking:** UI-set `DASHBOARD_PASSWORD` is persisted only as a salted stdlib `hashlib.scrypt` hash (`dashboard_password_hash`), never plaintext. Saved tokens and webhook secrets are never echoed back into HTML form inputs; leaving a secret field blank on Settings save preserves the existing stored secret unless explicitly cleared.
@@ -52,7 +52,7 @@ flowchart LR
 | **Phase 2** | `PipeBoardRuntime` hot-reload, Setup Mode boot & route gating | `app/runtime.py`, `app/main.py`, `app/routes/ui.py`, `app/routes/api.py`, `tests/test_runtime.py` | Phase 1 | Medium | **Complete** |
 | **Phase 3** | Read-only `Test Connection` probes for Bitbucket & GitHub | `app/providers/connection_test.py`, `tests/test_connection_test.py` | Phase 1 | Small–Medium | **Complete** |
 | **Phase 4** | `/setup` & `/settings` routes, shared templates, HTMX & JS helpers | `app/routes/config_routes.py`, `app/templates/**`, `app/static/pipeboard.js`, `tests/test_setup_and_settings.py` | Phases 2, 3 | Medium–Large | **Complete** |
-| **Phase 5** | Docker/Compose polish, Setup Mode smoke test, E2E tests & docs | `.env.example`, `docker-compose.yml`, `scripts/smoke-test.sh`, `README.md`, `tests/test_integration.py` | Phase 4 | Small–Medium | **Pending** |
+| **Phase 5** | Docker/Compose polish, Setup Mode smoke test, E2E tests & docs | `.env.example`, `docker-compose.yml`, `scripts/smoke-test.sh`, `README.md`, `tests/test_integration.py` | Phase 4 | Small–Medium | **Complete** |
 
 ---
 
@@ -228,28 +228,61 @@ flowchart LR
 **Goal:** Polish container UX, verify real Docker builds in both env-configured and zero-env Setup Mode, add end-to-end restart tests, and update docs for `v1.0.0`.
 
 ### Deliverables
-- [ ] **`.env.example`**
+- [x] **`.env.example`**
   - Comment out `# DATABASE_PATH=./data/pipeboard.db` with a clear local-dev note so `docker run --env-file .env` never overrides the container's `/data/pipeboard.db` path.
   - Document optional `CONFIG_PATH` and `SETUP_TOKEN`.
-- [ ] **`docker-compose.yml`**
+- [x] **`docker-compose.yml`**
   - Make `.env` optional (`env_file: [{ path: .env, required: false }]`) so `docker compose up -d --build` boots straight into Setup Mode on a fresh clone while continuing to load `.env` when present.
-- [ ] **`scripts/smoke-test.sh`**
+  - *(Added in Phase 5, `PB-049`)* Publish on `${PIPEBOARD_BIND:-127.0.0.1}:8000:8000`.
+- [x] **`scripts/smoke-test.sh`**
   - Keep the existing env-configured container smoke check intact.
   - Add a zero-env **Setup Mode** smoke check: wait for `/health` (`status == "ok"`, `mode == "setup"`, `providers == []`), verify `GET /` redirects `303 -> /setup`, and verify `GET /setup` + `/static/app.css` + `/static/vendor/htmx.min.js` all return `200`.
-- [ ] **`tests/test_integration.py`**
+- [x] **`tests/test_integration.py`**
   - Add an end-to-end plug-and-play lifecycle test: boot unconfigured app → complete `/setup` with `MockTransport` + password → verify initial sync populates dashboard behind Basic Auth → shut down and boot a second app against the same `/data` directory → verify immediate Running Mode + Basic Auth + `/settings` update.
-- [ ] **Open follow-ups (`docs/known-issues.md`: `PB-046`, `PB-047`, `PB-048`)**
+- [x] **Open follow-ups (`docs/known-issues.md`: `PB-046`, `PB-047`, `PB-048`)**
   - `PB-046` (`app/config.py`): validate `*_API_BASE` hostnames as DNS names (IDNA-encodable `[A-Za-z0-9-]` labels) or IP literals, rejecting invalid characters with a message naming the setting.
   - `PB-047` (`app/templates/partials/config_form.html`, `app/templates/base.html`, `app/static/input.css`): collapse idle `.htmx-indicator` spinners inside config Test Connection and Submit buttons so they don't reserve extra left padding (keep `base.html` and `input.css` in sync for dev and Docker builds).
   - `PB-048` (`app/templates/partials/config_form.html`, `app/static/pipeboard.js`): clear stale `#config-form-error` alerts when the user edits form inputs or toggles a provider section.
   - Refresh the `Current status` table in `docs/known-issues.md` (commit/branch, test count, and closed status for `PB-046`–`PB-048`) as `feat/plug-and-play` lands on `main`.
-- [ ] **`README.md`**
+- [x] **`README.md`**
   - Lead **Quick Start** with the 1-command plug-and-play `docker run` flow (`-v pipeboard_data:/data`, open `http://localhost:8000`, configure in browser).
   - Keep the headless `.env` / environment-variable workflow documented immediately below, explaining precedence (**Env > `.env` > `/data/config.json`**).
   - Document `/data/config.json`, remote Setup Mode bootstrap token (`docker logs` / `SETUP_TOKEN`), `scrypt` password storage, and `/settings` (including `READ_ONLY_MODE` behavior).
 
+### Implementation Notes
+- **`.env.example` pins almost nothing:** every non-empty `.env` value is "Managed by env" and read-only in `/settings`, so a copied example used to lock ~14 fields (including `GITHUB_ENABLED=false`, which kept GitHub from being enabled in the UI, and `READ_ONLY_MODE=false`). Defaults are now listed commented out. Only `BITBUCKET_AUTH_TYPE=basic` stays set, because the code default (`bearer`) would break the recommended Atlassian API token. `GITHUB_ENABLED=` is blank. `test_env_example_loads_cleanly_for_unconfigured_github_only_and_hybrid` asserts that an unedited copy locks only `bitbucket_auth_type`, boots unconfigured, and keeps `/data/pipeboard.db`.
+- **Loopback port binding (`PB-049`):** token-free Setup Mode trusts the `Host` header, so a LAN client could finish setup on a port published on all interfaces. This can't be fixed in code, because Docker's port publishing hides the client address. Instead, Compose binds `127.0.0.1` by default (`PIPEBOARD_BIND` overrides it), every README `docker run` example uses `-p 127.0.0.1:8000:8000` with an explanation, and the Setup Mode log banner says the same.
+- **Smoke test covers more than the plan asked:** besides the env-configured and zero-env Setup Mode checks, `scripts/smoke-test.sh` completes setup through `POST /api/setup` (GitHub at an unreachable `https://127.0.0.1:1`, plus a password). It then checks `/data/config.json` (`0600`, `scrypt$` hash, no plaintext password), restarts the container (Running Mode, `401` without and `200` with Basic Auth, `/setup` → `/`, `/settings` shows the token as **Saved** without echoing it), and boots a remote (`ALLOWED_HOSTS`) Setup Mode container. There it reads the token from `docker logs` and expects `401` without it, `403` with a wrong one and `200` with the right one.
+- **Lifecycle test uses the real poller:** `test_plug_and_play_lifecycle_setup_restart_and_settings` boots with `start_poller=True` and waits for the dashboard rows, so it proves that setup and a Settings save start syncing by themselves without `/api/sync`.
+- **`PB-046`:** a hostname must be an IP literal or an IDNA-encodable DNS name (`[a-z0-9-]` labels, no leading or trailing hyphen, ≤ 253 characters, optional root dot). Underscores are rejected.
+- **`PB-047`:** `.htmx-indicator` is `display: none` until `.htmx-request`. This is a global change, so the trigger modal's Run button loses the same idle gap.
+- **`PB-048`:** `pipeboard.js` clears `#config-form-error` on `input`, `change` and `htmx:beforeRequest` from inside `#config-form`, but not on the form's own submit.
+- **README version:** the Quick Start examples use `1.0.0` (the plug-and-play release), so they're only valid once `v1.0.0` is tagged.
+
+### Decisions (PR #16, resolved 2026-11-30)
+All five were accepted as implemented. Decision 3 carries a release condition.
+
+1. **Compose binds `127.0.0.1` by default (`PB-049`): accepted.** `PB-049` was reproduced: on a port published on all interfaces, a LAN client completed setup with a forged `Host: localhost`. Existing Compose users who open PipeBoard from other machines must set `PIPEBOARD_BIND=0.0.0.0` in `.env`, where LAN access already needed `ALLOWED_HOSTS`. The README upgrade notes and `.env.example` document it. Keeping `0.0.0.0` would leave every fresh `docker compose up` exposed until setup is done. Optional `env_file` also needs Docker Compose 2.24 or later.
+2. **`.env.example` lists defaults commented out: accepted.** Every non-empty `.env` value locks its field in `/settings`, and the old example locked about 14, including `GITHUB_ENABLED=false`. Only `BITBUCKET_AUTH_TYPE=basic` stays set, because the code default (`bearer`) breaks the recommended Atlassian API token. A test pins that an unedited copy locks only that field.
+3. **README examples use `1.0.0`: accepted, on condition.** The release must follow soon after `feat/plug-and-play` lands on `main`: bump `pyproject.toml` and `app/__init__.py` to `1.0.0` and tag `v1.0.0`. Until then, the Quick Start `docker run` and the `.env.example` download fail, and `/health` reports `0.1.0`. If the release may be delayed, keep `0.1.0` on `main` and switch to `1.0.0` in the release commit.
+4. **`PB-049` stays "Won't fix in code (mitigated)": accepted.** Docker Desktop shows local and LAN clients from the same address (`192.168.65.1`), so no code check can tell them apart there. Always requiring a token would undo design decision 5. A Linux-only partial fix is recorded as an option in `docs/known-issues.md`; reopen `PB-049` if it is taken up.
+5. **`PB-046` rejects underscores in API base hostnames: accepted.** Underscores aren't valid in DNS hostnames. The only cost is development-only `http://` mock servers with Compose service names like `mock_server`, which can use `mock-server` or an IP address.
+
 ### Exit Criteria
-- `ruff check app tests scripts` passes.
-- `pytest` passes.
-- `docker build -t pipeboard:dev . && scripts/smoke-test.sh pipeboard:dev` passes both env-configured and Setup Mode checks.
-- Manual walkthrough verified on a live Docker container (compiled Tailwind v4 `app.css` rendering on `/setup` and `/settings`, provider toggle reload & Back-navigation `pageshow` sync, first-run setup, Test Connection, password prompt, container restart persistence, `/settings` update, remote `ALLOWED_HOSTS` setup token, and `PB-047`/`PB-048` fixes).
+- [x] `ruff check app tests scripts` passes.
+- [x] `pytest` passes (547 tests).
+- [x] `docker build -t pipeboard:dev . && scripts/smoke-test.sh pipeboard:dev` passes the env-configured, Setup Mode (with setup, restart and persistence) and remote setup-token checks (verified on arm64; CI runs amd64 and QEMU arm64).
+- [x] Manual walkthrough verified on a live Docker container (completed 2026-11-30). On Compose with no `.env`:
+  - [x] Boots into Setup Mode published on `127.0.0.1:8000` only.
+  - [x] Compiled Tailwind v4 `app.css` renders on `/setup` (headless Chrome screenshot).
+  - [x] `PB-047`: the idle spinner computes to `display: none`, and the buttons have no left gap.
+  - [x] `PB-048`: in headless Chrome over CDP, a form error clears on a provider toggle, on typing, and on Test Connection.
+  - [x] Setup, Test Connection, restart persistence and the remote setup token are covered by the smoke test, through the API.
+
+  Checked by hand in a browser, all passing:
+  - [x] `/settings` rendering and a save on the live container.
+  - [x] Provider toggle reload and Back-navigation `pageshow` sync.
+  - [x] The browser's Basic Auth password prompt.
+  - [x] Walking through the setup wizard UI itself.
+
+  Non-blocking observations from the walkthrough are logged in `docs/known-issues.md` as `PB-050` (missing favicon, `404` on first load; fixed in #16 with `app/static/favicon.svg`) and `PB-051` (Chrome's verbose autofill hint about several password inputs in one form; won't fix).
