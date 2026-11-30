@@ -259,6 +259,13 @@ flowchart LR
 - **`PB-048`:** `pipeboard.js` clears `#config-form-error` on `input`, `change` and `htmx:beforeRequest` from inside `#config-form`, but not on the form's own submit.
 - **README version:** the Quick Start examples use `1.0.0` (the plug-and-play release), so they're only valid once `v1.0.0` is tagged.
 
+### Open Decisions (PR #16)
+1. **Compose binds `127.0.0.1` by default (`PB-049`).** Existing Compose users who open PipeBoard from other machines must set `PIPEBOARD_BIND=0.0.0.0`; the README upgrade notes say so. The alternative is to keep `0.0.0.0` and rely on the docs. Optional `env_file` also needs Docker Compose 2.24 or later.
+2. **`.env.example` lists defaults commented out**, which goes beyond the plan, so a copied file locks only `BITBUCKET_AUTH_TYPE` in `/settings`.
+3. **README examples use `1.0.0`**, so they only work once `v1.0.0` is tagged. `/health` still reports `0.1.0` until the release commit bumps `pyproject.toml` and `app/__init__.py`.
+4. **`PB-049` status:** it is currently "Won't fix in code (mitigated)". Change it to `Open` to keep it in the open count.
+5. **`PB-046` rejects underscores** in API base hostnames, which also rejects Docker Compose mock servers named like `mock_server`.
+
 ### Exit Criteria
 - [x] `ruff check app tests scripts` passes.
 - [x] `pytest` passes (546 tests).
