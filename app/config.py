@@ -139,6 +139,8 @@ def _normalize_bitbucket_workspace(value: str) -> str:
         or slug in {".", ".."}
         or (from_url and slug.lower() in _BITBUCKET_RESERVED_PATHS)
         or any(ch in _INVALID_WORKSPACE_CHARS or ch.isspace() for ch in slug)
+        # Invisible pasted or control characters would be percent-encoded into the path.
+        or not _is_header_safe(slug)
     ):
         raise ValueError(
             "Invalid BITBUCKET_WORKSPACE: enter the workspace slug only, e.g. acme "
@@ -373,7 +375,8 @@ class Settings(BaseSettings):
         # Joined to the token as ``email:token``, so a colon would split it in the wrong place.
         # Printable ASCII only, as for tokens (PB-053): invisible pasted characters would
         # otherwise be encoded into the credential and fail as a 401.
-        malformed = "@" not in value or ":" in value or " " in value
+        local, _, domain = value.partition("@")
+        malformed = not (local and domain) or "@" in domain or ":" in value or " " in value
         if value and (malformed or not _is_header_safe(value)):
             raise ValueError(
                 "Invalid BITBUCKET_EMAIL: expected the email address of your Atlassian account."
@@ -491,12 +494,16 @@ class Settings(BaseSettings):
         )
         if self.github_enabled and not _is_header_safe(self.github_token):
             raise ValueError(f"GITHUB_TOKEN {hint}")
-        # A Basic ``user:secret`` token is base64-encoded first, so only a token sent as is
-        # (Bearer, or Basic already encoded) is limited.
-        sent_as_is = self.bitbucket_auth_type == "bearer" or not (
-            self.bitbucket_email or ":" in self.bitbucket_token
+        # Only a Basic ``user:secret`` token may hold non-ASCII characters (an accented
+        # username): it is base64-encoded as UTF-8 first. Every other token is a raw token,
+        # either sent as is (Bearer, pre-encoded Basic) or an Atlassian API token joined to
+        # BITBUCKET_EMAIL, where an invisible pasted character would fail as a 401.
+        user_secret_pair = (
+            self.bitbucket_auth_type == "basic"
+            and not self.bitbucket_email
+            and ":" in self.bitbucket_token
         )
-        if sent_as_is and not _is_header_safe(self.bitbucket_token):
+        if not user_secret_pair and not _is_header_safe(self.bitbucket_token):
             raise ValueError(f"BITBUCKET_TOKEN {hint}")
         return self
 

@@ -45,6 +45,16 @@ def test_basic_auth_header_joins_email_and_api_token():
     assert settings.bitbucket_auth_header() == f"Basic {expected}"
 
 
+@pytest.mark.parametrize("token", ["ATATT3xFfGF0\u200b", "ATATT3xFfGF0\u00e9"])
+def test_api_token_joined_to_bitbucket_email_must_be_printable_ascii(token: str):
+    """An invisible pasted character would be encoded into the credential and fail as a
+    401, so the token gets the same check as the email."""
+    with pytest.raises(ValidationError, match="BITBUCKET_TOKEN contains invalid characters"):
+        make_settings(
+            bitbucket_auth_type="basic", bitbucket_email="dev@example.com", bitbucket_token=token
+        )
+
+
 def test_bitbucket_email_with_bearer_auth_is_rejected():
     """Bearer is the default, so an env API token without BITBUCKET_AUTH_TYPE=basic would
     otherwise be sent as a Bearer token and fail as a 401."""
@@ -86,7 +96,17 @@ def test_basic_token_with_email_and_bitbucket_email_is_rejected(token: str):
 
 @pytest.mark.parametrize(
     "email",
-    ["dev", "dev@example.com:x", "dev @example.com", "dev\u200b@example.com", "dév@example.com"],
+    [
+        "dev",
+        "@",
+        "@example.com",
+        "dev@",
+        "a@b@example.com",
+        "dev@example.com:x",
+        "dev @example.com",
+        "dev\u200b@example.com",
+        "dév@example.com",
+    ],
 )
 def test_invalid_bitbucket_email_is_rejected(email: str):
     with pytest.raises(ValidationError, match="Invalid BITBUCKET_EMAIL"):
@@ -123,6 +143,9 @@ def test_bitbucket_workspace_url_is_trimmed_to_slug(value: str):
         "https://bitbucket.org/dashboard/overview",
         "bitbucket.org/account/settings/",
         "https://bitbucket.org/Workspaces",
+        "acme\u200b",
+        "ac\x00me",
+        "https://bitbucket.org/acme\x7f/",
     ],
 )
 def test_bitbucket_workspace_rejects_non_slugs(value: str):
