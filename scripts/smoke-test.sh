@@ -110,6 +110,7 @@ expect_static_assets() {
   expect 200 -- "${base}/static/app.css"
   expect 200 -- "${base}/static/vendor/htmx.min.js"
   expect 200 -- "${base}/static/pipeboard.js"
+  expect 200 -- "${base}/static/favicon.svg"
 }
 
 # --- 1. Env-configured ---------------------------------------------------------------

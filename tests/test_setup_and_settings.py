@@ -1119,3 +1119,19 @@ def test_config_form_error_clears_when_the_user_acts() -> None:
         "formSubmit": False,
         "outsideForm": False,
     }
+
+
+@pytest.mark.asyncio
+async def test_pages_declare_a_served_favicon(
+    data_dir: Path, bitbucket: Upstream, github: Upstream
+) -> None:
+    """PB-050: pages link an icon that is served, so browsers don't request /favicon.ico."""
+    async with _running(bitbucket, github) as (client, _):
+        page = await client.get("/setup")
+        assert page.status_code == 200
+        assert '<link rel="icon" href="/static/favicon.svg" type="image/svg+xml" />' in page.text
+
+        icon = await client.get("/static/favicon.svg")
+        assert icon.status_code == 200
+        assert icon.headers["content-type"].startswith("image/svg+xml")
+        assert icon.text.lstrip().startswith("<svg")

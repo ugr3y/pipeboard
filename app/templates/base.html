@@ -4,6 +4,8 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>{% block title %}PipeBoard — Bitbucket Pipelines Dashboard{% endblock %}</title>
+  {#- Declared so browsers don't fall back to GET /favicon.ico, which 404s (PB-050). -#}
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml" />
   <style>
     :root { color-scheme: dark; }
     dialog.pb-dialog {

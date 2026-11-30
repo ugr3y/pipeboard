@@ -270,7 +270,7 @@ All five were accepted as implemented. Decision 3 carries a release condition.
 
 ### Exit Criteria
 - [x] `ruff check app tests scripts` passes.
-- [x] `pytest` passes (546 tests).
+- [x] `pytest` passes (547 tests).
 - [x] `docker build -t pipeboard:dev . && scripts/smoke-test.sh pipeboard:dev` passes the env-configured, Setup Mode (with setup, restart and persistence) and remote setup-token checks (verified on arm64; CI runs amd64 and QEMU arm64).
 - [x] Manual walkthrough verified on a live Docker container (completed 2026-11-30). On Compose with no `.env`:
   - [x] Boots into Setup Mode published on `127.0.0.1:8000` only.
@@ -285,4 +285,4 @@ All five were accepted as implemented. Decision 3 carries a release condition.
   - [x] The browser's Basic Auth password prompt.
   - [x] Walking through the setup wizard UI itself.
 
-  Non-blocking observations from the walkthrough are logged in `docs/known-issues.md` as `PB-050` (missing favicon, `404` on first load) and `PB-051` (Chrome's verbose autofill hint about several password inputs in one form).
+  Non-blocking observations from the walkthrough are logged in `docs/known-issues.md` as `PB-050` (missing favicon, `404` on first load; fixed in #16 with `app/static/favicon.svg`) and `PB-051` (Chrome's verbose autofill hint about several password inputs in one form; won't fix).

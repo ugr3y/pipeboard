@@ -33,9 +33,9 @@ findings are kept under [Resolved history](#resolved-history).
 |---|---|
 | **Date** | 2026-11-30 |
 | **Code** | `feat/plug-and-play` + #16 (`feat/docker-docs-phase5`, plug-and-play Phase 5); swap in the merge commit once `feat/plug-and-play` lands on `main` |
-| **Findings** | 62 total: 57 fixed (Batches 1–6, #13, #14 and #16), 3 won't fix (PB-035, PB-043, PB-049: mitigated by loopback port binding), **2 open** (PB-050, PB-051: nits from the Phase 5 browser walkthrough). |
-| **Batches** | Batch 1: `b782f86` · Batch 2: `c5ab15b` · Batch 3: PR #2 · Batch 4: PR #3 · Batch 5: PR #4 · Batch 6: PR #5 · #16: PB-046, PB-047, PB-048 |
-| **Tests** | `.venv/bin/pytest -q`: **546 passed** |
+| **Findings** | 62 total: 58 fixed (Batches 1–6, #13, #14 and #16), 4 won't fix (PB-035, PB-043, PB-049: mitigated by loopback port binding, PB-051: verbose-only Chrome hint), **0 open**. |
+| **Batches** | Batch 1: `b782f86` · Batch 2: `c5ab15b` · Batch 3: PR #2 · Batch 4: PR #3 · Batch 5: PR #4 · Batch 6: PR #5 · #16: PB-046, PB-047, PB-048, PB-050 |
+| **Tests** | `.venv/bin/pytest -q`: **547 passed** |
 | **Lint** | `.venv/bin/ruff check app tests scripts`: 0 errors |
 | **Docker** | `scripts/smoke-test.sh pipeboard:dev` passes (env-configured, Setup Mode with setup and restart, remote setup token; arm64) |
 | **Known limitation** | The logs drawer's read-only run cache is per process; see the PB-038 resolution note. |
@@ -124,8 +124,8 @@ The next full review should move these findings to
 | PB-042 | `list_branches` / `probe_has_pipelines` silently cap pagination (400 branches) | GitHub provider | Fixed (Batch 5, #4) |
 | PB-047 | Idle `.htmx-indicator` spinner reserves extra left padding inside config Test Connection and Submit buttons | UI | Fixed (#16) |
 | PB-048 | Form-level validation error in `#config-form-error` stays visible while editing fields or running Test Connection | UI | Fixed (#16) |
-| PB-050 | No favicon is declared, so `GET /favicon.ico` returns 404 on first load | UI | Open |
-| PB-051 | Chrome logs a verbose autofill hint because `#config-form` holds several password inputs | UI | Open |
+| PB-050 | No favicon is declared, so `GET /favicon.ico` returns 404 on first load | UI | Fixed (#16) |
+| PB-051 | Chrome logs a verbose autofill hint because `#config-form` holds several password inputs | UI | Won't fix (verbose-only Chrome hint; splitting the form would break the single save) |
 
 ### Documentation
 
@@ -1216,6 +1216,11 @@ The next full review should move these findings to
   Fix direction: add a small SVG icon under `app/static/` and link it from
   `base.html`, or link an empty `data:` icon. The current CSP only sets
   `frame-ancestors`, so neither option is blocked.
+  *Fixed (#16): `app/static/favicon.svg` reuses the dashboard header's mark
+  (sky-to-indigo tile with white bars), and `base.html` links it with
+  `<link rel="icon" type="image/svg+xml">`, so browsers that honour the link
+  no longer request `/favicon.ico`. `scripts/smoke-test.sh` also checks that
+  the image serves it. Regression test: `test_pages_declare_a_served_favicon`.*
 - **PB-051:** `app/templates/partials/config_form.html`. On `/setup` and
   `/settings`, Chrome logs a verbose-level autofill hint ("[DOM] Multiple forms
   should be contained in their own form elements") because `#config-form` holds
@@ -1228,6 +1233,10 @@ The next full review should move these findings to
   atomic save, so the likely outcome is `Won't fix (verbose-only Chrome hint)`.
   The alternative is to render the non-password secrets as text inputs masked
   with CSS (`-webkit-text-security`), which costs some browser support.
+  *Won't fix (#16): the hint appears only with verbose console logging and
+  changes nothing for users. Splitting `#config-form` would break the single
+  atomic save, and CSS-masked text inputs would lose the browser's native
+  handling of secret fields to silence a console message.*
 
 ## Documentation details
 
