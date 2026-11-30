@@ -14,16 +14,11 @@ from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from app import __version__
-from app.bitbucket_client import BitbucketClient
 from app.config import Settings
-from app.database import Database
-from app.models import ProviderType
-from app.poller import PipelinePoller
-from app.providers.base import CIProvider
-from app.providers.bitbucket import BitbucketProvider
-from app.providers.github import GitHubProvider
+from app.config_store import ConfigStore, read_env_overrides, resolve_merged_settings
 from app.routes.api import router as api_router
 from app.routes.ui import router as ui_router
+from app.runtime import PipeBoardRuntime, resolve_log_level, snapshot_from_settings
 from app.security import SECURITY_HEADERS, SecurityHeadersMiddleware
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -31,10 +26,9 @@ logger = logging.getLogger(__name__)
 
 
 def _configure_logging(level: str) -> None:
-    logging.basicConfig(
-        level=getattr(logging, level.upper(), logging.INFO),
-        format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
-    )
+    logging.basicConfig(format="%(asctime)s %(levelname)s [%(name)s] %(message)s")
+    # Set explicitly: basicConfig ignores ``level`` once the root logger has handlers.
+    logging.getLogger().setLevel(resolve_log_level(level))
 
 
 def _log_github_configuration(settings: Settings) -> None:
@@ -60,64 +54,36 @@ def create_app(
     github_transport: httpx.AsyncBaseTransport | None = None,
     github_blob_transport: httpx.AsyncBaseTransport | None = None,
 ) -> FastAPI:
-    """Create and configure the FastAPI application instance."""
-    resolved_settings = settings or Settings()  # type: ignore[call-arg]
+    """Create and configure the FastAPI application instance.
+
+    Without ``settings``, configuration resolves as process env > ``.env`` > config.json >
+    defaults; zero configured providers boots into Setup Mode, while partial or invalid
+    settings and a corrupt config.json raise here (fail fast). Explicit ``settings`` are
+    used as-is, standing in for the environment: config.json is neither read nor written.
+    """
+    if settings is None:
+        env_snapshot = read_env_overrides()
+        config_store = ConfigStore.from_env(env_snapshot)
+        stored_config = config_store.load()
+        resolved_settings = resolve_merged_settings(
+            env_snapshot, stored_config, allow_unconfigured=True
+        )
+    else:
+        resolved_settings = settings
+        env_snapshot = snapshot_from_settings(settings)
+        config_store = ConfigStore(None)
+        stored_config = {}
     _configure_logging(resolved_settings.log_level)
     _log_github_configuration(resolved_settings)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        db = Database(resolved_settings.database_path)
-        await db.connect()
-
-        providers: dict[ProviderType, CIProvider] = {}
-        bitbucket_client: BitbucketClient | None = None
-
-        if resolved_settings.bitbucket_enabled:
-            bb_provider = BitbucketProvider(
-                resolved_settings,
-                transport=bitbucket_transport,
-            )
-            providers[ProviderType.BITBUCKET] = bb_provider
-            bitbucket_client = bb_provider.client
-
-        if resolved_settings.github_enabled:
-            gh_provider = GitHubProvider(
-                resolved_settings,
-                transport=github_transport,
-                blob_transport=github_blob_transport,
-            )
-            providers[ProviderType.GITHUB] = gh_provider
-
-        poller = PipelinePoller(resolved_settings, db, providers)
-        for ptype, provider in providers.items():
-            provider.on_rate_limit = poller.make_rate_limit_callback(ptype)
-
-        app.state.settings = resolved_settings
-        app.state.db = db
-        app.state.providers = providers
-        app.state.bitbucket_client = bitbucket_client
-        app.state.poller = poller
-
-        if start_poller:
-            poller.start()
-
+        runtime: PipeBoardRuntime = app.state.runtime
         try:
+            await runtime.start()
             yield
         finally:
-            try:
-                await poller.stop()
-            except Exception:
-                logger.exception("Error stopping background poller during shutdown")
-            for ptype, provider in providers.items():
-                try:
-                    await provider.aclose()
-                except Exception:
-                    logger.exception("Error closing %s provider during shutdown", ptype.value)
-            try:
-                await db.close()
-            except Exception:
-                logger.exception("Error closing database during shutdown")
+            await runtime.shutdown()
 
     app = FastAPI(
         title="PipeBoard",
@@ -149,21 +115,36 @@ def create_app(
 
     app.add_exception_handler(Exception, _unhandled_error)
 
+    PipeBoardRuntime(
+        app.state,
+        resolved_settings,
+        env_snapshot=env_snapshot,
+        config_store=config_store,
+        stored_config=stored_config,
+        start_poller=start_poller,
+        bitbucket_transport=bitbucket_transport,
+        github_transport=github_transport,
+        github_blob_transport=github_blob_transport,
+    )
+
     STATIC_DIR.mkdir(parents=True, exist_ok=True)
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
     @app.get("/health", tags=["health"])
-    async def health() -> dict[str, object]:
+    async def health(request: Request) -> dict[str, object]:
+        # Read per request: a live reload swaps app.state.settings.
+        current: Settings = request.app.state.settings
         payload: dict[str, object] = {
             "status": "ok",
             "version": __version__,
-            "providers": [p.value for p in resolved_settings.enabled_providers],
-            "read_only_mode": resolved_settings.read_only_mode,
+            "mode": "running" if current.is_configured else "setup",
+            "providers": [p.value for p in current.enabled_providers],
+            "read_only_mode": current.read_only_mode,
         }
-        if resolved_settings.bitbucket_enabled:
-            payload["workspace"] = resolved_settings.bitbucket_workspace
-        if resolved_settings.github_enabled:
-            payload["github_owner"] = resolved_settings.github_owner or None
+        if current.bitbucket_enabled:
+            payload["workspace"] = current.bitbucket_workspace
+        if current.github_enabled:
+            payload["github_owner"] = current.github_owner or None
         return payload
 
     app.include_router(ui_router)

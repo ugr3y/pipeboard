@@ -6,8 +6,8 @@ import asyncio
 from datetime import UTC, datetime
 from typing import Any
 
-from fastapi import APIRouter, Depends, Query, Request
-from fastapi.responses import HTMLResponse
+from fastapi import APIRouter, Depends, Query, Request, Response
+from fastapi.responses import HTMLResponse, RedirectResponse
 
 from app.config import Settings
 from app.database import Database
@@ -20,7 +20,7 @@ from app.providers.base import (
     ProviderRateLimitError,
 )
 from app.routes._helpers import resolve_repo_and_provider
-from app.security import require_dashboard_auth, require_writable
+from app.security import require_configured, require_dashboard_auth, require_writable
 from app.templating import templates
 
 router = APIRouter(tags=["ui"], dependencies=[Depends(require_dashboard_auth)])
@@ -117,9 +117,11 @@ async def dashboard(
     status: str = Query(default="all"),
     branch: str = Query(default=""),
     provider: str = Query(default="all"),
-) -> HTMLResponse:
-    """Render the main PipeBoard dashboard shell."""
+) -> Response:
+    """Render the main PipeBoard dashboard shell (or send Setup Mode to /setup)."""
     settings: Settings = request.app.state.settings
+    if not settings.is_configured:
+        return RedirectResponse("/setup", status_code=303)
     db: Database = request.app.state.db
     provider = _normalize_provider_filter(request, provider)
 
@@ -151,7 +153,11 @@ async def dashboard(
     )
 
 
-@router.get("/partials/pipelines", response_class=HTMLResponse)
+@router.get(
+    "/partials/pipelines",
+    response_class=HTMLResponse,
+    dependencies=[Depends(require_configured)],
+)
 async def pipelines_partial(
     request: Request,
     q: str = Query(default=""),
@@ -201,7 +207,7 @@ def _trigger_config_noun(provider: CIProvider) -> str:
 @router.get(
     "/partials/repos/{repo_key:path}/trigger-modal",
     response_class=HTMLResponse,
-    dependencies=[Depends(require_writable)],
+    dependencies=[Depends(require_configured), Depends(require_writable)],
 )
 async def trigger_modal(
     repo_key: str,
@@ -282,7 +288,7 @@ async def trigger_modal(
 @router.get(
     "/partials/repos/{repo_key:path}/trigger-vars",
     response_class=HTMLResponse,
-    dependencies=[Depends(require_writable)],
+    dependencies=[Depends(require_configured), Depends(require_writable)],
 )
 async def trigger_vars_partial(
     repo_key: str,
@@ -322,7 +328,11 @@ async def trigger_vars_partial(
     )
 
 
-@router.get("/partials/repos/{repo_key:path}/logs-modal", response_class=HTMLResponse)
+@router.get(
+    "/partials/repos/{repo_key:path}/logs-modal",
+    response_class=HTMLResponse,
+    dependencies=[Depends(require_configured)],
+)
 async def logs_modal(
     repo_key: str,
     request: Request,
@@ -383,6 +393,7 @@ async def logs_modal(
 @router.get(
     "/partials/repos/{repo_key:path}/pipelines/{pipeline_uuid}/steps/{step_uuid}/log",
     response_class=HTMLResponse,
+    dependencies=[Depends(require_configured)],
 )
 async def step_log_partial(
     repo_key: str,
@@ -437,6 +448,7 @@ async def step_log_partial(
 @router.get(
     "/partials/repos/{repo_key:path}/pipelines/{pipeline_uuid}/steps",
     response_class=HTMLResponse,
+    dependencies=[Depends(require_configured)],
 )
 async def logs_steps_partial(
     repo_key: str,
