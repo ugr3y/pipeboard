@@ -1,0 +1,223 @@
+# Plug-and-Play Containerized Deployment — Architecture & Phase-by-Phase Spec
+
+> **Target Release:** `v1.0.0` (package version bump handled in a dedicated release commit before tagging)
+> **Goal:** Make PipeBoard deployable from a single `docker run` (or `docker compose up`) command with zero pre-created `.env` files, opening a browser Setup Wizard on first boot and a Settings page afterward, while keeping environment-variable deployments first-class and headless.
+
+---
+
+## Confirmed Design Decisions
+
+1. **Dual-mode config precedence:** **Process Env > `.env` > `/data/config.json` > Defaults**. Any non-empty setting provided via environment variables or `.env` is authoritative and locked as *"Managed by environment"* in the UI. Blank entries (`VAR=`) do not lock fields or override `config.json`.
+2. **Persistence in `/data/config.json`:** Stored alongside `/data/pipeboard.db` inside the `/data` Docker volume, written atomically with `0600` permissions and a versioned schema (`{"version": 1, "settings": {...}}`). Keeping config separate from SQLite lets users wipe cached runs without losing credentials, or delete `config.json` to re-run setup. Tests using `DATABASE_PATH=:memory:` disable file persistence unless `CONFIG_PATH` is explicitly set.
+3. **Fail-fast preserved for misconfigured env:** Booting into **Setup Mode** happens *only* when zero CI providers are configured (neither in env nor in `/data/config.json`). Partial or invalid configuration (e.g. `BITBUCKET_WORKSPACE` without `BITBUCKET_TOKEN`, `GITHUB_ENABLED=true` without `GITHUB_TOKEN`, `GITHUB_TOKEN` without `GITHUB_ENABLED=true`, invalid regex/URLs, or corrupt `config.json`) still fails fast at startup.
+4. **First-run `/setup` + ongoing `/settings`:** Both views share one form partial, validation pipeline, and hot-reload controller. Once initial setup completes, `/setup` locks immediately (`GET /setup` redirects to `/`, `POST /api/setup*` returns `404`), and future edits move to `/settings`.
+5. **Setup Mode anti-takeover protection:**
+   - **Loopback-only (`ALLOWED_HOSTS` contains only loopback hosts, `PUBLIC_ORIGIN` is empty, and `SETUP_TOKEN` is unset):** Frictionless direct setup on `http://localhost:8000` (protected from external hosts by `TrustedHostMiddleware`).
+   - **Non-loopback (`ALLOWED_HOSTS` includes any non-loopback host, `PUBLIC_ORIGIN` is set, or `SETUP_TOKEN` is set):** Requires a one-time bootstrap token printed once to container logs at startup (or supplied via `SETUP_TOKEN`), validated with `secrets.compare_digest` and rate-limited against brute force (`429`). Cleared from memory immediately when setup finishes.
+6. **Live "Test Connection" checks:** Setup and Settings both offer per-provider read-only connection checks (Bitbucket workspace repo probe; GitHub `/user/repos` or owner repo probe) with actionable `401`/`403`/`404` guidance before saving.
+7. **Password hashing & secret masking:** UI-set `DASHBOARD_PASSWORD` is persisted only as a salted stdlib `hashlib.scrypt` hash (`dashboard_password_hash`), never plaintext. Saved tokens and webhook secrets are never echoed back into HTML form inputs; leaving a secret field blank on Settings save preserves the existing stored secret unless explicitly cleared.
+8. **Security boundaries:**
+   - `READ_ONLY_MODE=true` keeps `/settings` viewable (non-secret values only) while blocking `POST /api/settings` and `POST /api/settings/test` with `403 Forbidden` via `require_writable`.
+   - Infrastructure-only settings (`DATABASE_PATH`, `CONFIG_PATH`, `ALLOWED_HOSTS`, `PUBLIC_ORIGIN`, `ALLOW_INSECURE_API_BASE`, `SETUP_TOKEN`) are env-only and rendered read-only in `/settings`.
+   - All mutating Setup/Settings endpoints enforce `require_same_origin` (stateless CSRF protection).
+
+---
+
+## Architecture & Phase Dependency Map
+
+```mermaid
+flowchart LR
+    P1["Phase 1: Config Store,\nPrecedence & Password Hashing"]
+    P2["Phase 2: Live Runtime,\nSetup Boot & Route Gating"]
+    P3["Phase 3: Provider\nConnection Tests"]
+    P4["Phase 4: Setup & Settings\nRoutes, Templates & JS"]
+    P5["Phase 5: Docker, Smoke Tests,\nIntegration Tests & Docs"]
+
+    P1 --> P2
+    P1 --> P3
+    P2 --> P4
+    P3 --> P4
+    P4 --> P5
+```
+
+> **Parallelization note:** After **Phase 1** lands, **Phase 2** (runtime/lifecycle) and **Phase 3** (provider connection verification) touch disjoint files and can be worked on in parallel.
+
+---
+
+## Implementation Progress
+
+| Phase | Scope | Primary Files | Depends On | Effort | Status |
+| :--- | :--- | :--- | :--- | :---: | :---: |
+| **Phase 1** | Config store (`/data/config.json`), env precedence & `scrypt` auth | `app/config.py`, `app/config_store.py`, `app/security.py`, `tests/test_config_store.py` | — | Medium | **Complete** |
+| **Phase 2** | `PipeBoardRuntime` hot-reload, Setup Mode boot & route gating | `app/runtime.py`, `app/main.py`, `app/routes/ui.py`, `app/routes/api.py`, `tests/test_runtime.py` | Phase 1 | Medium | **Pending** |
+| **Phase 3** | Read-only `Test Connection` probes for Bitbucket & GitHub | `app/providers/connection_test.py`, `tests/test_connection_test.py` | Phase 1 | Small–Medium | **Pending** |
+| **Phase 4** | `/setup` & `/settings` routes, shared templates, HTMX & JS helpers | `app/routes/config_routes.py`, `app/templates/**`, `app/static/pipeboard.js`, `tests/test_setup_and_settings.py` | Phases 2, 3 | Medium–Large | **Pending** |
+| **Phase 5** | Docker/Compose polish, Setup Mode smoke test, E2E tests & docs | `.env.example`, `docker-compose.yml`, `scripts/smoke-test.sh`, `README.md`, `tests/test_integration.py` | Phase 4 | Small–Medium | **Pending** |
+
+---
+
+## Phase 1: Config Store, Env Precedence & Password Hashing
+
+**Goal:** Build the persistence, merging, validation, and password-hashing foundation with zero UI or route dependencies.
+
+### Deliverables
+- [x] **`app/config.py`**
+  - Add optional fields: `config_path: str = ""`, `setup_token: str = ""`, `dashboard_password_hash: str = ""`.
+  - Keep direct `Settings()` strict (all existing tests pass unchanged).
+  - Support Pydantic validation context `{"allow_unconfigured": True}` in `_validate_providers`: permits zero providers configured (`is_configured == False`) while still rejecting partial Bitbucket config, `GITHUB_ENABLED=true` without `GITHUB_TOKEN`, and `GITHUB_TOKEN` without `GITHUB_ENABLED=true`.
+  - Add properties: `is_configured`, `is_loopback_only`, and update `auth_enabled` to check `bool(self.dashboard_password or self.dashboard_password_hash)`.
+- [x] **`app/config_store.py` *(new)***
+  - Define field sets: `UI_CONFIG_FIELDS`, `SECRET_CONFIG_FIELDS`, `INFRA_ONLY_FIELDS`.
+  - Implement `ConfigStore` with default path resolution (`CONFIG_PATH` or `Path(database_path).parent / "config.json"`, `None` for `:memory:` when `CONFIG_PATH` is unset).
+  - Implement `load()` (schema version `1`, returns `{}` when missing, raises `ConfigStoreError` on corrupt JSON or unsupported schema version).
+  - Implement atomic `save()` (strips infra/unknown/plaintext-password keys, writes sibling temp file via `os.open(..., 0o600)`, `fsync`, `os.replace`).
+  - Implement `EnvConfigSnapshot`, `read_env_overrides()`, and `resolve_merged_settings()` enforcing **Process Env > `.env` > `config.json` > Defaults** and tracking `env_locked_fields`.
+- [x] **`app/security.py`**
+  - Implement `hash_dashboard_password()` and `verify_dashboard_password()` using stdlib `hashlib.scrypt` (`n=16384, r=8, p=1, dklen=32`, format `scrypt$16384$8$1$<b64salt>$<b64digest>`).
+  - Add a bounded in-memory verified-credential cache keyed by `(stored_hash, hmac_sha256(ephemeral_key, password_bytes))` (max 16 entries, cleared on reload) so 10s HTMX polls don't re-run `scrypt` repeatedly while storing zero plaintext passwords.
+  - Update `verify_basic_credentials()` to support env plaintext `dashboard_password` (priority) and `dashboard_password_hash`.
+  - Add `require_configured(request: Request)` dependency (`503` when unconfigured) and `SetupTokenThrottle` (`429` after repeated failed setup-token attempts).
+- [x] **Tests (`tests/test_config_store.py` *(new)* & `tests/test_security.py`)**
+  - Atomic write & `0o600` permissions, corrupt file fail-fast, `:memory:` isolation.
+  - Precedence matrix (Process Env > `.env` > `config.json` > Defaults), blank `VAR=` non-locking behavior, `env_locked_fields`.
+  - `allow_unconfigured=True` edge cases (zero providers vs partial/invalid providers).
+  - `scrypt` hashing/verification, env password overriding stored hash, `SetupTokenThrottle`.
+
+### Implementation Notes
+- **Validation context:** `BaseSettings.__init__` re-reads the environment/`.env` and re-validates *without* a context, so `Settings.model_validate(..., context=...)` cannot honor `allow_unconfigured`. `app/config.py` therefore exposes `validate_merged_settings(values, *, allow_unconfigured)`, which validates through a private `Settings` subclass that restores `BaseModel.__init__`: exactly the merged values are validated (no env/`.env` re-read) and the context reaches `_validate_providers`. Direct `Settings()` is unchanged and strict.
+- **Blank values fall through every layer:** a blank process variable (`VAR=`) no longer hides a non-blank `.env` value (previously pydantic-settings let the blank process value win). Each field resolves to the first non-blank of process env → `.env` → `config.json` → default.
+- **Password fields lock together:** setting either `DASHBOARD_PASSWORD` or `DASHBOARD_PASSWORD_HASH` in the environment locks both, and an env plaintext password drops the stored hash from the merged settings.
+- **`DASHBOARD_PASSWORD_HASH`** is format- and bounds-checked at startup (`parse_password_hash`: `scrypt` only, power-of-two `n`, ≤ 64 MiB memory cost), so a corrupt or tampered hash fails fast instead of failing every login or exhausting memory.
+- **Hash verification off the event loop:** `require_dashboard_auth` runs hash-based checks in the threadpool; successful checks are cached (16 entries, HMAC-keyed), failures are not.
+- **`SetupTokenThrottle`** is a per-client sliding window (default 5 failures / 5 min, `Retry-After` on `429`), bounded to 1024 tracked clients. Behind a reverse proxy all clients share the proxy's address. `setup_token_matches()` provides the constant-time comparison.
+- **`python-dotenv`** is now a direct dependency (already pulled in by `pydantic-settings`), used by `read_env_overrides()` to read `.env`.
+
+### Exit Criteria
+- [x] `ruff check app tests scripts` passes.
+- [x] `pytest` passes (all existing tests + new Phase 1 unit tests).
+
+---
+
+## Phase 2: Live Runtime Manager, Setup Mode Boot & Route Gating
+
+**Goal:** Refactor app lifecycle into a hot-reloadable runtime controller so PipeBoard boots cleanly into Setup Mode when unconfigured and transitions live to Running Mode without restarting.
+
+### Deliverables
+- [ ] **`app/runtime.py` *(new)***
+  - Implement `PipeBoardRuntime` owning `db`, `config_store`, `env_snapshot`, `settings`, `providers`, `bitbucket_client`, `poller`, `setup_token`, `setup_throttle`, `_reload_lock`, and optional test transports.
+  - `start()`: connects DB; starts providers + poller if `settings.is_configured`; otherwise enters Setup Mode (`providers={}`, `poller=None`), generates `setup_token` if `not settings.is_loopback_only or settings.setup_token`, and logs a clear startup banner.
+  - `apply_ui_config(updates, *, from_setup)`: serialized by `_reload_lock`; rejects concurrent second setup with `SetupAlreadyCompletedError` (`409`); strips `env_locked_fields` and `INFRA_ONLY_FIELDS`; preserves existing secrets unless cleared; hashes new `dashboard_password`; validates strict `Settings`; writes `config.json` atomically before mutating live state; tears down old poller/providers; clears stale `last_sync_error` / `rate_limit_*` DB state; clears `setup_token` and auth cache; swaps `app.state.*` and starts new poller.
+  - `shutdown()`: cleanly stops poller, closes providers, closes DB.
+- [ ] **`app/main.py`**
+  - When `settings is None`, boot via `read_env_overrides` + `ConfigStore` + `resolve_merged_settings(..., allow_unconfigured=True)`.
+  - Wire `lifespan` through `PipeBoardRuntime` and expose `app.state.runtime`.
+  - Update `GET /health` to read `request.app.state.settings` dynamically and include `"mode": "running" if settings.is_configured else "setup"`.
+- [ ] **`app/routes/ui.py` & `app/routes/api.py`**
+  - `GET /`: redirect `303 -> /setup` when `not settings.is_configured`.
+  - Attach `Depends(require_configured)` to `/partials/*`, `/api/sync`, `/api/repos/*`, and `/api/webhooks/*` so Setup Mode never dereferences `poller is None`.
+- [ ] **Tests (`tests/test_runtime.py` *(new)*)**
+  - Boot in Setup Mode with zero env vars → `/health` returns `200` (`mode: "setup"`, `providers: []`), `/` redirects `303 -> /setup`, `/partials/pipelines`, `/api/sync`, `/api/webhooks/*` return `503`.
+  - Loopback-only Setup Mode generates no setup token; non-loopback `ALLOWED_HOSTS`, `PUBLIC_ORIGIN`, or explicit `SETUP_TOKEN` sets `setup_token`.
+  - `apply_ui_config()` transitions Setup → Running live, updates `/health` (`mode: "running"`), clears `setup_token`, persists `config.json`, rejects second `from_setup=True` with `SetupAlreadyCompletedError`.
+  - Subsequent `apply_ui_config(from_setup=False)` swaps providers/poller cleanly, respects `env_locked_fields`, preserves blank secrets, and restarts cleanly on a fresh `create_app()` instance.
+
+### Exit Criteria
+- `ruff check app tests scripts` passes.
+- `pytest` passes (all existing tests + Phase 2 runtime tests).
+
+---
+
+## Phase 3: Provider Connection Verification (`Test Connection`)
+
+**Goal:** Provide lightweight, read-only upstream connectivity checks for Bitbucket Cloud and GitHub Actions with actionable error messages and zero secret leakage.
+
+*(Can be implemented in parallel with Phase 2 once Phase 1 is merged.)*
+
+### Deliverables
+- [ ] **`app/providers/connection_test.py` *(new)***
+  - Define `ConnectionTestResult(ok: bool, provider: ProviderType, message: str, details: str | None = None)`.
+  - Implement `test_bitbucket_connection(settings: Settings, *, transport=None) -> ConnectionTestResult`:
+    - Temporary `BitbucketClient(..., max_retries=0, transport=transport)` with 10s timeout, always closed in `finally`.
+    - Probes `GET /repositories/{workspace}?pagelen=1`.
+    - Actionable messages for `200` (with/without repos), `401` (Basic `email:token` vs Bearer Premium hint), `403` (missing `read:repository:bitbucket` / `read:pipeline:bitbucket`), `404` (workspace slug), `429` (rate limited), and network/TLS errors.
+  - Implement `test_github_connection(settings: Settings, *, transport=None) -> ConnectionTestResult`:
+    - Temporary `GitHubProvider(..., max_retries=0, transport=transport)` with 10s timeout, always closed in `finally`.
+    - Probes owner repos (`/orgs/{owner}/repos?per_page=1` or `/users/{owner}/repos?per_page=1`, honoring `github_owner_type` auto/org/user) when `github_owner` is set, or `GET /user/repos?per_page=1&affiliation=owner,collaborator,organization_member` when empty.
+    - Actionable messages for `200`, `401` (invalid/expired PAT), `403` (SSO approval / missing Metadata permission / rate limit), `404` (unknown owner or wrong `GITHUB_OWNER_TYPE`), and network/TLS errors.
+  - Never echo tokens or raw upstream response bodies in returned messages.
+- [ ] **Tests (`tests/test_connection_test.py` *(new)*)**
+  - `httpx.MockTransport` coverage for Bitbucket (`200` with repos, `200` empty, `401`, `403`, `404`, `429`, connect/timeout error).
+  - `httpx.MockTransport` coverage for GitHub (unscoped `/user/repos`, org owner, user owner, `auto` owner resolution, `401`, `403`, `404`, rate limit, connect/timeout error).
+  - Assert token strings never appear in `ConnectionTestResult.message` or `details`.
+
+### Exit Criteria
+- `ruff check app tests scripts` passes.
+- `pytest` passes (all existing tests + Phase 3 connection test suite).
+
+---
+
+## Phase 4: Setup Wizard (`/setup`), Settings Page (`/settings`) & Form UI
+
+**Goal:** Deliver the complete browser Setup Wizard, post-setup Settings page, HTMX Test Connection flow, secret masking, and access controls.
+
+### Deliverables
+- [ ] **`app/routes/config_routes.py` *(new)* & register in `app/main.py`**
+  - **Setup routes** (active only while unconfigured; `GET /setup` → `303 /`, `POST /api/setup*` → `404` once configured):
+    - `GET /setup`
+    - `POST /api/setup/test` (`require_same_origin`, setup-token check + throttle when required)
+    - `POST /api/setup` (`require_same_origin`, setup-token check + throttle when required; `HX-Redirect: /` on success, `422` HTML error partial on validation failure, `409` if already configured)
+  - **Settings routes** (active only while configured; `GET /settings` → `303 /setup`, `POST /api/settings*` → `503` while unconfigured):
+    - `GET /settings` (`require_dashboard_auth`)
+    - `POST /api/settings/test` (`require_dashboard_auth`, `require_same_origin`, `require_writable`; merges blank secret inputs with saved secrets)
+    - `POST /api/settings` (`require_dashboard_auth`, `require_same_origin`, `require_writable`; preserves blank secrets unless cleared, applies live reload)
+- [ ] **Templates**
+  - `app/templates/setup.html` *(new)* — centered first-run onboarding page with PipeBoard branding and 3-step guidance.
+  - `app/templates/settings.html` *(new)* — post-setup Settings page with Back-to-Dashboard header, Read-Only banner (when active), and read-only **Runtime Environment** card (`DATABASE_PATH`, `CONFIG_PATH`, `ALLOWED_HOSTS`, `PUBLIC_ORIGIN`).
+  - `app/templates/partials/config_form.html` *(new)* — shared accessible form (`<fieldset>`/`<legend>`, `<label for>`, `aria-describedby`, `aria-live="polite"`):
+    - Conditional Setup Token section when required.
+    - Toggleable Bitbucket Cloud & GitHub Actions cards with defaults (`basic` for Bitbucket in UI), masked `"Saved"` indicators + Clear checkboxes, collapsible advanced API base URLs, and inline **Test Connection** HTMX buttons.
+    - Security card (`DASHBOARD_USERNAME`, `DASHBOARD_PASSWORD` with Basic Auth reload note & non-loopback warning, `READ_ONLY_MODE` with lock warning, collapsible webhook secrets).
+    - Polling & Filtering card (`POLL_INTERVAL_ACTIVE`, `POLL_INTERVAL_IDLE`, `REPO_FILTER_REGEX`, `LOG_LEVEL`).
+    - `"Managed by env"` badges + `disabled` inputs for `env_locked_fields`.
+  - `app/templates/partials/config_test_result.html` *(new)* — emerald/rose connection-test status partial.
+  - `app/templates/partials/config_form_error.html` *(new)* — escaped validation/auth error list partial.
+  - `app/templates/index.html` — add **Settings** link button (`/settings`) next to **Sync Now** in the dashboard header.
+- [ ] **`app/static/pipeboard.js`**
+  - Allow `4xx` HTML error fragments to swap into `config-form-error`, `bitbucket-test-result`, and `github-test-result` in `htmx:beforeSwap`.
+  - Add `PipeBoard.toggleProviderSection()` and `PipeBoard.toggleSecretVisibility()` helpers.
+- [ ] **Tests (`tests/test_setup_and_settings.py` *(new)*)**
+  - Full Setup flow (loopback without token, remote with token, wrong/missing token `401`/`403`, brute-force `429`, CSRF `403`, Test Connection pass/fail, Save & Start → `/setup` locked).
+  - Full Settings flow (Basic Auth enforced when password set, CSRF enforced, `READ_ONLY_MODE=true` returns `403` on POST while GET stays readable, secrets never echoed in HTML, blank secrets preserved on update, optional secrets clearable, `env_locked_fields` tampering ignored, live provider add/switch updates dashboard).
+  - Concurrent `POST /api/setup` race test (`409` for loser).
+
+### Exit Criteria
+- `ruff check app tests scripts` passes.
+- `pytest` passes (all existing tests + Phase 4 UI/route/security tests).
+
+---
+
+## Phase 5: Docker/Compose Polish, Dual-Mode Smoke Tests & Documentation
+
+**Goal:** Polish container UX, verify real Docker builds in both env-configured and zero-env Setup Mode, add end-to-end restart tests, and update docs for `v1.0.0`.
+
+### Deliverables
+- [ ] **`.env.example`**
+  - Comment out `# DATABASE_PATH=./data/pipeboard.db` with a clear local-dev note so `docker run --env-file .env` never overrides the container's `/data/pipeboard.db` path.
+  - Document optional `CONFIG_PATH` and `SETUP_TOKEN`.
+- [ ] **`docker-compose.yml`**
+  - Make `.env` optional (`env_file: [{ path: .env, required: false }]`) so `docker compose up -d --build` boots straight into Setup Mode on a fresh clone while continuing to load `.env` when present.
+- [ ] **`scripts/smoke-test.sh`**
+  - Keep the existing env-configured container smoke check intact.
+  - Add a zero-env **Setup Mode** smoke check: wait for `/health` (`status == "ok"`, `mode == "setup"`, `providers == []`), verify `GET /` redirects `303 -> /setup`, and verify `GET /setup` + `/static/app.css` + `/static/vendor/htmx.min.js` all return `200`.
+- [ ] **`tests/test_integration.py`**
+  - Add an end-to-end plug-and-play lifecycle test: boot unconfigured app → complete `/setup` with `MockTransport` + password → verify initial sync populates dashboard behind Basic Auth → shut down and boot a second app against the same `/data` directory → verify immediate Running Mode + Basic Auth + `/settings` update.
+- [ ] **`README.md`**
+  - Lead **Quick Start** with the 1-command plug-and-play `docker run` flow (`-v pipeboard_data:/data`, open `http://localhost:8000`, configure in browser).
+  - Keep the headless `.env` / environment-variable workflow documented immediately below, explaining precedence (**Env > `.env` > `/data/config.json`**).
+  - Document `/data/config.json`, remote Setup Mode bootstrap token (`docker logs` / `SETUP_TOKEN`), `scrypt` password storage, and `/settings` (including `READ_ONLY_MODE` behavior).
+
+### Exit Criteria
+- `ruff check app tests scripts` passes.
+- `pytest` passes.
+- `docker build -t pipeboard:dev . && scripts/smoke-test.sh pipeboard:dev` passes both env-configured and Setup Mode checks.
+- Manual walkthrough verified on a live Docker container (first-run setup, Test Connection, password prompt, container restart persistence, `/settings` update, remote `ALLOWED_HOSTS` setup token).

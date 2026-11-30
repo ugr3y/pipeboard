@@ -10,11 +10,24 @@ from contextlib import asynccontextmanager
 
 import httpx
 import pytest
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI, HTTPException
 
+from app import security
+from app.config import validate_merged_settings
 from app.main import create_app
 from app.models import PipelineRun, PipelineStatus, Repository
-from app.security import SHA256_ONLY, verify_webhook_signature
+from app.security import (
+    SHA256_ONLY,
+    SetupTokenThrottle,
+    clear_password_cache,
+    hash_dashboard_password,
+    parse_password_hash,
+    require_configured,
+    setup_token_matches,
+    verify_basic_credentials,
+    verify_dashboard_password,
+    verify_webhook_signature,
+)
 from tests.conftest import make_settings
 from tests.test_routes import _mock_bitbucket_transport
 
@@ -384,3 +397,223 @@ def test_verify_webhook_signature_enforces_allowed_algorithms():
     )
     assert not verify_webhook_signature(body, "sha256=ünïcode", "k")
     assert not verify_webhook_signature(body, None, "k")
+
+
+# ---------------------------------------------------------------------------
+# Plug-and-play Phase 1: scrypt dashboard passwords
+# ---------------------------------------------------------------------------
+
+UI_PASSWORD = "correct horse battery"
+UI_PASSWORD_HASH = hash_dashboard_password(UI_PASSWORD)
+
+
+def _basic(user: str, password: str) -> str:
+    return "Basic " + base64.b64encode(f"{user}:{password}".encode()).decode("ascii")
+
+
+@pytest.fixture
+def scrypt_calls(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Count real scrypt invocations, starting from an empty verification cache."""
+    clear_password_cache()
+    calls: list[int] = []
+    real = security._scrypt
+
+    def counting(*args: object, **kwargs: object) -> bytes:
+        calls.append(1)
+        return real(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(security, "_scrypt", counting)
+    yield calls
+    clear_password_cache()
+
+
+def test_hash_dashboard_password_format_and_unique_salts():
+    parts = UI_PASSWORD_HASH.split("$")
+    assert parts[:4] == ["scrypt", "16384", "8", "1"]
+    parsed = parse_password_hash(UI_PASSWORD_HASH)
+    assert (parsed.n, parsed.r, parsed.p) == (16384, 8, 1)
+    assert len(parsed.salt) == 16 and len(parsed.digest) == 32
+    assert UI_PASSWORD not in UI_PASSWORD_HASH
+    assert hash_dashboard_password(UI_PASSWORD) != UI_PASSWORD_HASH
+    with pytest.raises(ValueError):
+        hash_dashboard_password("")
+
+
+def test_verify_dashboard_password():
+    assert verify_dashboard_password(UI_PASSWORD, UI_PASSWORD_HASH)
+    assert not verify_dashboard_password("wrong", UI_PASSWORD_HASH)
+    assert not verify_dashboard_password(UI_PASSWORD, "")
+    unicode_hash = hash_dashboard_password("pässwörd")
+    assert verify_dashboard_password("pässwörd", unicode_hash)
+    assert not verify_dashboard_password("passwort", unicode_hash)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "md5$abc",
+        "scrypt$16384$8$1$c2FsdHNhbHQ=",
+        "scrypt$abc$8$1$c2FsdHNhbHQ=$ZGlnZXN0ZGlnZXN0ZGlnZXN0",
+        "scrypt$1000$8$1$c2FsdHNhbHQ=$ZGlnZXN0ZGlnZXN0ZGlnZXN0",  # n not a power of two
+        "scrypt$1048576$8$1$c2FsdHNhbHQ=$ZGlnZXN0ZGlnZXN0ZGlnZXN0",  # needs 1 GiB
+        "scrypt$16384$8$1$!!!$ZGlnZXN0ZGlnZXN0ZGlnZXN0",
+        "scrypt$16384$8$1$c2FsdA==$ZGlnZXN0ZGlnZXN0ZGlnZXN0",  # salt too short
+    ],
+)
+def test_malformed_password_hashes_are_rejected(value: str):
+    with pytest.raises(ValueError, match="DASHBOARD_PASSWORD_HASH"):
+        parse_password_hash(value)
+    assert not verify_dashboard_password("anything", value)
+
+
+def test_successful_verifications_are_cached(scrypt_calls: list[int]):
+    for _ in range(3):
+        assert verify_dashboard_password(UI_PASSWORD, UI_PASSWORD_HASH)
+    assert len(scrypt_calls) == 1
+
+    # Failures are never cached.
+    for _ in range(2):
+        assert not verify_dashboard_password("wrong", UI_PASSWORD_HASH)
+    assert len(scrypt_calls) == 3
+
+    clear_password_cache()
+    assert verify_dashboard_password(UI_PASSWORD, UI_PASSWORD_HASH)
+    assert len(scrypt_calls) == 4
+
+
+def test_password_cache_is_bounded_and_holds_no_plaintext(
+    scrypt_calls: list[int], monkeypatch: pytest.MonkeyPatch
+):
+    # Cheap hashes keep the test fast; the cache logic is independent of cost parameters.
+    monkeypatch.setattr(security, "SCRYPT_N", 16)
+    hashes = [(f"pw-{i}", hash_dashboard_password(f"pw-{i}")) for i in range(20)]
+    for password, stored in hashes:
+        assert verify_dashboard_password(password, stored)
+    assert len(security._password_cache) == 16
+    for _stored_hash, tag in security._password_cache:
+        assert isinstance(tag, bytes) and len(tag) == 32
+        assert b"pw-" not in tag
+    # The oldest entries were evicted, the newest are still cached.
+    scrypt_calls.clear()
+    assert verify_dashboard_password(*hashes[-1])
+    assert scrypt_calls == []
+    assert verify_dashboard_password(*hashes[0])
+    assert scrypt_calls == [1]
+
+
+def _auth_settings(**overrides: object):
+    return validate_merged_settings(
+        {"bitbucket_workspace": "acme", "bitbucket_token": "tok", **overrides}
+    )
+
+
+def test_verify_basic_credentials_with_stored_hash():
+    settings = _auth_settings(dashboard_password_hash=UI_PASSWORD_HASH)
+    assert settings.auth_enabled is True
+    assert verify_basic_credentials(_basic("admin", UI_PASSWORD), settings)
+    assert not verify_basic_credentials(_basic("admin", "wrong"), settings)
+    assert not verify_basic_credentials(_basic("root", UI_PASSWORD), settings)
+    assert not verify_basic_credentials(None, settings)
+
+
+def test_env_plaintext_password_takes_priority_over_stored_hash():
+    settings = _auth_settings(
+        dashboard_password="env-pass", dashboard_password_hash=UI_PASSWORD_HASH
+    )
+    assert verify_basic_credentials(_basic("admin", "env-pass"), settings)
+    assert not verify_basic_credentials(_basic("admin", UI_PASSWORD), settings)
+
+
+def test_no_password_never_verifies():
+    settings = _auth_settings()
+    assert settings.auth_enabled is False
+    assert not verify_basic_credentials(_basic("admin", ""), settings)
+
+
+@pytest.mark.asyncio
+async def test_dashboard_basic_auth_with_ui_password_hash():
+    async with _app(dashboard_password_hash=UI_PASSWORD_HASH) as app, _client(app) as client:
+        assert (await client.get("/")).status_code == 401
+        bad = await client.get("/", headers={"Authorization": _basic("admin", "nope")})
+        assert bad.status_code == 401
+        ok = await client.get("/", headers={"Authorization": _basic("admin", UI_PASSWORD)})
+        assert ok.status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# Plug-and-play Phase 1: Setup Mode guards
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_require_configured_returns_503_in_setup_mode():
+    app = FastAPI()
+
+    @app.get("/guarded", dependencies=[Depends(require_configured)])
+    async def guarded() -> dict[str, bool]:
+        return {"ok": True}
+
+    app.state.settings = validate_merged_settings(
+        {"database_path": ":memory:"}, allow_unconfigured=True
+    )
+    async with _client(app) as client:
+        resp = await client.get("/guarded")
+        assert resp.status_code == 503
+        assert "/setup" in resp.json()["detail"]
+
+        app.state.settings = _auth_settings()
+        assert (await client.get("/guarded")).status_code == 200
+
+
+def test_setup_token_matches():
+    assert setup_token_matches("abc123", "abc123")
+    assert setup_token_matches("  abc123 ", "abc123")
+    assert not setup_token_matches("abc124", "abc123")
+    assert not setup_token_matches("", "abc123")
+    assert not setup_token_matches(None, "abc123")
+    assert not setup_token_matches("abc123", "")
+    assert not setup_token_matches("äbc", "abc")
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def test_setup_token_throttle_blocks_after_repeated_failures():
+    clock = _Clock()
+    throttle = SetupTokenThrottle(max_failures=3, window_seconds=60, clock=clock)
+    for _ in range(3):
+        throttle.check("1.2.3.4")
+        throttle.record_failure("1.2.3.4")
+        clock.now += 1
+
+    with pytest.raises(HTTPException) as excinfo:
+        throttle.check("1.2.3.4")
+    assert excinfo.value.status_code == 429
+    assert excinfo.value.headers == {"Retry-After": "57"}
+    # Other clients are unaffected.
+    throttle.check("5.6.7.8")
+
+    # The window slides: once the oldest failure expires, one more attempt is allowed.
+    clock.now = 1000.0 + 60
+    throttle.check("1.2.3.4")
+    throttle.record_failure("1.2.3.4")
+    with pytest.raises(HTTPException):
+        throttle.check("1.2.3.4")
+
+    throttle.reset()
+    throttle.check("1.2.3.4")
+    assert throttle.retry_after("1.2.3.4") == 0
+
+
+def test_setup_token_throttle_bounds_tracked_clients():
+    clock = _Clock()
+    throttle = SetupTokenThrottle(max_failures=1, window_seconds=60, max_clients=4, clock=clock)
+    for i in range(10):
+        throttle.record_failure(f"10.0.0.{i}")
+    assert len(throttle._failures) == 4
+    assert throttle.retry_after("10.0.0.9") > 0
