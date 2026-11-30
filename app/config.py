@@ -5,11 +5,12 @@ from __future__ import annotations
 import base64
 import ipaddress
 import re
+from collections.abc import Mapping
 from functools import cached_property
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import urlparse
 
-from pydantic import Field, ValidationInfo, field_validator, model_validator
+from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.models import ProviderType
@@ -208,7 +209,23 @@ class Settings(BaseSettings):
     webhook_secret: str = Field(default="")
     read_only_mode: bool = Field(default=False)
 
+    dashboard_password_hash: str = Field(
+        default="",
+        description=(
+            "scrypt hash of the dashboard password set in the browser UI "
+            "(DASHBOARD_PASSWORD takes priority when both are set)."
+        ),
+    )
+    setup_token: str = Field(
+        default="",
+        description="Fixed one-time bootstrap token for remote Setup Mode (env only).",
+    )
+
     database_path: str = Field(default="/data/pipeboard.db")
+    config_path: str = Field(
+        default="",
+        description="Path to the UI-managed config.json (defaults to next to DATABASE_PATH).",
+    )
     repo_filter_regex: str = Field(default=".*")
     log_level: str = Field(default="INFO")
 
@@ -219,10 +236,23 @@ class Settings(BaseSettings):
         "github_owner",
         "webhook_secret",
         "github_webhook_secret",
+        "dashboard_password_hash",
+        "setup_token",
+        "config_path",
     )
     @classmethod
     def _strip_whitespace(cls, value: str) -> str:
         return value.strip()
+
+    @field_validator("dashboard_password_hash")
+    @classmethod
+    def _validate_password_hash(cls, value: str) -> str:
+        if value:
+            # Imported here: app.security imports this module.
+            from app.security import parse_password_hash
+
+            parse_password_hash(value)
+        return value
 
     @field_validator(*_BLANK_MEANS_DEFAULT, mode="before")
     @classmethod
@@ -303,7 +333,10 @@ class Settings(BaseSettings):
         return self
 
     @model_validator(mode="after")
-    def _validate_providers(self) -> Settings:
+    def _validate_providers(self, info: ValidationInfo) -> Settings:
+        # Setup Mode only tolerates *zero* providers; partial or contradictory provider
+        # settings still fail fast so a typo in the environment never looks like a fresh install.
+        allow_unconfigured = bool((info.context or {}).get("allow_unconfigured"))
         if bool(self.bitbucket_workspace) != bool(self.bitbucket_token):
             raise ValueError(
                 "Both BITBUCKET_WORKSPACE and BITBUCKET_TOKEN must be set "
@@ -318,6 +351,8 @@ class Settings(BaseSettings):
                     "GITHUB_ENABLED=true to use GitHub (or configure "
                     "BITBUCKET_WORKSPACE + BITBUCKET_TOKEN)."
                 )
+            if allow_unconfigured:
+                return self
             raise ValueError(
                 "At least one CI provider must be configured: set "
                 "BITBUCKET_WORKSPACE + BITBUCKET_TOKEN and/or "
@@ -364,9 +399,25 @@ class Settings(BaseSettings):
         return list(dict.fromkeys(hosts))
 
     @property
+    def is_configured(self) -> bool:
+        """Whether at least one CI provider is configured (False means Setup Mode)."""
+        return bool(self.enabled_providers)
+
+    @property
+    def is_loopback_only(self) -> bool:
+        """Whether PipeBoard only answers to loopback hosts and has no PUBLIC_ORIGIN.
+
+        Only then can Setup Mode skip the bootstrap token: TrustedHostMiddleware keeps any
+        non-loopback Host (LAN IP, DNS-rebinding domain) from reaching the setup routes.
+        """
+        if self.public_origin:
+            return False
+        return all(host in LOOPBACK_HOSTS for host in self.parsed_allowed_hosts)
+
+    @property
     def auth_enabled(self) -> bool:
         """Whether HTTP Basic Auth is enabled for dashboard routes."""
-        return bool(self.dashboard_password)
+        return bool(self.dashboard_password or self.dashboard_password_hash)
 
     def is_repo_in_scope(
         self,
@@ -403,3 +454,27 @@ class Settings(BaseSettings):
             encoded = base64.b64encode(self.bitbucket_token.encode("utf-8")).decode("ascii")
             return f"Basic {encoded}"
         return f"Basic {self.bitbucket_token}"
+
+
+class _MergedSettings(Settings):
+    """Settings validated from an explicit, already-merged mapping.
+
+    ``BaseSettings.__init__`` re-reads the process environment and ``.env`` and validates
+    without a validation context. Restoring ``BaseModel.__init__`` makes ``model_validate``
+    take exactly the given values and honor ``context`` (e.g. ``allow_unconfigured``).
+    """
+
+    __init__ = BaseModel.__init__  # type: ignore[assignment]
+
+
+def validate_merged_settings(
+    values: Mapping[str, Any], *, allow_unconfigured: bool = False
+) -> Settings:
+    """Validate merged config values without reading the environment or ``.env`` again.
+
+    With ``allow_unconfigured=True`` zero configured providers is accepted (Setup Mode);
+    partial or invalid provider settings are still rejected.
+    """
+    return _MergedSettings.model_validate(
+        dict(values), context={"allow_unconfigured": allow_unconfigured}
+    )
