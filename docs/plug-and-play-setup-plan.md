@@ -51,7 +51,7 @@ flowchart LR
 | **Phase 1** | Config store (`/data/config.json`), env precedence & `scrypt` auth | `app/config.py`, `app/config_store.py`, `app/security.py`, `tests/test_config_store.py` | — | Medium | **Complete** |
 | **Phase 2** | `PipeBoardRuntime` hot-reload, Setup Mode boot & route gating | `app/runtime.py`, `app/main.py`, `app/routes/ui.py`, `app/routes/api.py`, `tests/test_runtime.py` | Phase 1 | Medium | **Complete** |
 | **Phase 3** | Read-only `Test Connection` probes for Bitbucket & GitHub | `app/providers/connection_test.py`, `tests/test_connection_test.py` | Phase 1 | Small–Medium | **Complete** |
-| **Phase 4** | `/setup` & `/settings` routes, shared templates, HTMX & JS helpers | `app/routes/config_routes.py`, `app/templates/**`, `app/static/pipeboard.js`, `tests/test_setup_and_settings.py` | Phases 2, 3 | Medium–Large | **Pending** |
+| **Phase 4** | `/setup` & `/settings` routes, shared templates, HTMX & JS helpers | `app/routes/config_routes.py`, `app/templates/**`, `app/static/pipeboard.js`, `tests/test_setup_and_settings.py` | Phases 2, 3 | Medium–Large | **Complete** |
 | **Phase 5** | Docker/Compose polish, Setup Mode smoke test, E2E tests & docs | `.env.example`, `docker-compose.yml`, `scripts/smoke-test.sh`, `README.md`, `tests/test_integration.py` | Phase 4 | Small–Medium | **Pending** |
 
 ---
@@ -174,7 +174,7 @@ flowchart LR
 **Goal:** Deliver the complete browser Setup Wizard, post-setup Settings page, HTMX Test Connection flow, secret masking, and access controls.
 
 ### Deliverables
-- [ ] **`app/routes/config_routes.py` *(new)* & register in `app/main.py`**
+- [x] **`app/routes/config_routes.py` *(new)* & register in `app/main.py`**
   - **Setup routes** (active only while unconfigured; `GET /setup` → `303 /`, `POST /api/setup*` → `404` once configured):
     - `GET /setup`
     - `POST /api/setup/test` (`require_same_origin`, setup-token check + throttle when required)
@@ -183,7 +183,7 @@ flowchart LR
     - `GET /settings` (`require_dashboard_auth`)
     - `POST /api/settings/test` (`require_dashboard_auth`, `require_same_origin`, `require_writable`; merges blank secret inputs with saved secrets)
     - `POST /api/settings` (`require_dashboard_auth`, `require_same_origin`, `require_writable`; preserves blank secrets unless cleared, applies live reload)
-- [ ] **Templates**
+- [x] **Templates**
   - `app/templates/setup.html` *(new)* — centered first-run onboarding page with PipeBoard branding and 3-step guidance.
   - `app/templates/settings.html` *(new)* — post-setup Settings page with Back-to-Dashboard header, Read-Only banner (when active), and read-only **Runtime Environment** card (`DATABASE_PATH`, `CONFIG_PATH`, `ALLOWED_HOSTS`, `PUBLIC_ORIGIN`).
   - `app/templates/partials/config_form.html` *(new)* — shared accessible form (`<fieldset>`/`<legend>`, `<label for>`, `aria-describedby`, `aria-live="polite"`):
@@ -195,17 +195,31 @@ flowchart LR
   - `app/templates/partials/config_test_result.html` *(new)* — emerald/rose connection-test status partial.
   - `app/templates/partials/config_form_error.html` *(new)* — escaped validation/auth error list partial.
   - `app/templates/index.html` — add **Settings** link button (`/settings`) next to **Sync Now** in the dashboard header.
-- [ ] **`app/static/pipeboard.js`**
+- [x] **`app/static/pipeboard.js`**
   - Allow `4xx` HTML error fragments to swap into `config-form-error`, `bitbucket-test-result`, and `github-test-result` in `htmx:beforeSwap`.
   - Add `PipeBoard.toggleProviderSection()` and `PipeBoard.toggleSecretVisibility()` helpers.
-- [ ] **Tests (`tests/test_setup_and_settings.py` *(new)*)**
+- [x] **Tests (`tests/test_setup_and_settings.py` *(new)*)**
   - Full Setup flow (loopback without token, remote with token, wrong/missing token `401`/`403`, brute-force `429`, CSRF `403`, Test Connection pass/fail, Save & Start → `/setup` locked).
   - Full Settings flow (Basic Auth enforced when password set, CSRF enforced, `READ_ONLY_MODE=true` returns `403` on POST while GET stays readable, secrets never echoed in HTML, blank secrets preserved on update, optional secrets clearable, `env_locked_fields` tampering ignored, live provider add/switch updates dashboard).
   - Concurrent `POST /api/setup` race test (`409` for loser).
 
+### Implementation Notes
+- **Response shapes:** HTMX requests get HTML fragments: `partials/config_form_error.html` with the error status (`401`/`403`/`409`/`422`/`429`/`500`), and `partials/config_test_result.html` with `200` for every completed probe (pass or fail). Plain form posts and API clients get `303` redirects on success (`/` after setup, `/settings` after a save) and JSON `{"detail": ...}` errors; `POST /api/*/test` returns JSON `{ok, provider, message, details}`. A successful HTMX Settings save re-renders the whole form (`HX-Retarget: #config-form`, `HX-Reswap: outerHTML`) so saved indicators, toggles and read-only state stay current, plus a success toast.
+- **Setup routes honor an env dashboard password:** all six routes depend on `require_dashboard_auth` (a no-op when no password is configured), so `DASHBOARD_PASSWORD` set in the environment also protects `/setup`. `READ_ONLY_MODE` never blocks setup, otherwise it could not be completed.
+- **Setup token:** checked after the throttle (`429` with `Retry-After`, even for the right token), missing → `401` (no `WWW-Authenticate`, so no browser prompt), wrong → `403` and a recorded failure. Test Connection needs the token too, since it makes outbound requests.
+- **Setup Mode is re-checked after the body is read (PR #15 review):** `_require_setup_mode` runs before a possibly slow body arrives. If setup completed meanwhile (clearing the setup token), `POST /api/setup/test` returns `404` and `POST /api/setup` returns `409` instead of skipping the token check. Setup-mode connection tests also never merge saved config.json values (`preview_ui_config(..., use_saved=False)`).
+- **Provider toggles:** `bitbucket_enabled` is a UI-only checkbox. Unchecking a provider drops its submitted fields and clears its credentials (`bitbucket_workspace` + `bitbucket_token`, or `github_token`), so a disabled provider keeps no token in config.json. An env value for either Bitbucket credential forces the toggle on; an env `GITHUB_ENABLED` decides GitHub. Clear checkboxes exist for the optional secrets (`dashboard_password`, `webhook_secret`, `github_webhook_secret`); provider tokens are removed by disabling the provider.
+- **Saved tokens stay with their API base (added in Phase 4):** if `*_API_BASE` changes, the provider token must be typed in the same submission (or, when the token comes from the environment, the base must change there too); otherwise both Test Connection and Save return `422` before any request is made. Without this, anyone able to reach Settings could point the API base at their own server and have PipeBoard send it the saved token. The check lives in `PipeBoardRuntime.check_token_destinations()` and `apply_ui_config()` runs it under the reload lock (raising `TokenDestinationError`), so two concurrent saves (e.g. a stale tab) cannot get a token past it (PR #15 review).
+- **Test Connection requires the provider's credentials** (Bitbucket workspace + token, or the GitHub token) and returns `422` when any is blank, including both Bitbucket fields at once.
+- **Bitbucket auth type defaults to `basic`** whenever Bitbucket is being added (in Setup or later in Settings) and no auth type was saved or set in the environment.
+- **Read-only banner** sits inside `#config-form`, so it appears as soon as a Settings save turns `READ_ONLY_MODE` on. Provider toggles use `autocomplete="off"` and are re-synced with their sections on `pageshow` (browser form restoration). Show/Hide buttons keep `aria-label` in step with their visible text.
+- **Test Connection validates only the tested provider's fields** (plus `ALLOW_INSECURE_API_BASE`), merged through `PipeBoardRuntime.preview_ui_config()` (blank secrets resolve to the saved value; the password is never hashed). It runs through `PipeBoardRuntime.test_connection()`, which uses the runtime's injected test transports.
+- **`require_writable`**'s `403` message now covers settings as well as pipeline triggers.
+- **Follow-up:** `PB-046` (`*_API_BASE` hostnames not checked for invalid characters; predates this phase) and Phase 4 browser-check UI nits `PB-047` / `PB-048` are tracked in `docs/known-issues.md` and scheduled for Phase 5 below.
+
 ### Exit Criteria
-- `ruff check app tests scripts` passes.
-- `pytest` passes (all existing tests + Phase 4 UI/route/security tests).
+- [x] `ruff check app tests scripts` passes.
+- [x] `pytest` passes (all existing tests + Phase 4 UI/route/security tests).
 
 ---
 
@@ -224,6 +238,11 @@ flowchart LR
   - Add a zero-env **Setup Mode** smoke check: wait for `/health` (`status == "ok"`, `mode == "setup"`, `providers == []`), verify `GET /` redirects `303 -> /setup`, and verify `GET /setup` + `/static/app.css` + `/static/vendor/htmx.min.js` all return `200`.
 - [ ] **`tests/test_integration.py`**
   - Add an end-to-end plug-and-play lifecycle test: boot unconfigured app → complete `/setup` with `MockTransport` + password → verify initial sync populates dashboard behind Basic Auth → shut down and boot a second app against the same `/data` directory → verify immediate Running Mode + Basic Auth + `/settings` update.
+- [ ] **Open follow-ups (`docs/known-issues.md`: `PB-046`, `PB-047`, `PB-048`)**
+  - `PB-046` (`app/config.py`): validate `*_API_BASE` hostnames as DNS names (IDNA-encodable `[A-Za-z0-9-]` labels) or IP literals, rejecting invalid characters with a message naming the setting.
+  - `PB-047` (`app/templates/partials/config_form.html`, `app/templates/base.html`, `app/static/input.css`): collapse idle `.htmx-indicator` spinners inside config Test Connection and Submit buttons so they don't reserve extra left padding (keep `base.html` and `input.css` in sync for dev and Docker builds).
+  - `PB-048` (`app/templates/partials/config_form.html`, `app/static/pipeboard.js`): clear stale `#config-form-error` alerts when the user edits form inputs or toggles a provider section.
+  - Refresh the `Current status` table in `docs/known-issues.md` (commit/branch, test count, and closed status for `PB-046`–`PB-048`) as `feat/plug-and-play` lands on `main`.
 - [ ] **`README.md`**
   - Lead **Quick Start** with the 1-command plug-and-play `docker run` flow (`-v pipeboard_data:/data`, open `http://localhost:8000`, configure in browser).
   - Keep the headless `.env` / environment-variable workflow documented immediately below, explaining precedence (**Env > `.env` > `/data/config.json`**).
@@ -233,4 +252,4 @@ flowchart LR
 - `ruff check app tests scripts` passes.
 - `pytest` passes.
 - `docker build -t pipeboard:dev . && scripts/smoke-test.sh pipeboard:dev` passes both env-configured and Setup Mode checks.
-- Manual walkthrough verified on a live Docker container (first-run setup, Test Connection, password prompt, container restart persistence, `/settings` update, remote `ALLOWED_HOSTS` setup token).
+- Manual walkthrough verified on a live Docker container (compiled Tailwind v4 `app.css` rendering on `/setup` and `/settings`, provider toggle reload & Back-navigation `pageshow` sync, first-run setup, Test Connection, password prompt, container restart persistence, `/settings` update, remote `ALLOWED_HOSTS` setup token, and `PB-047`/`PB-048` fixes).

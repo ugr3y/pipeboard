@@ -32,6 +32,11 @@ from app.models import ProviderType
 from app.poller import PipelinePoller
 from app.providers.base import CIProvider
 from app.providers.bitbucket import BitbucketProvider
+from app.providers.connection_test import (
+    ConnectionTestResult,
+    test_bitbucket_connection,
+    test_github_connection,
+)
 from app.providers.github import GitHubProvider
 from app.security import SetupTokenThrottle, clear_password_cache, hash_dashboard_password
 
@@ -56,6 +61,23 @@ _PROVIDER_IDENTITY_FIELDS: dict[ProviderType, tuple[str, ...]] = {
 # Written by older releases for Bitbucket only; still read by the poller and dashboard.
 _LEGACY_RATE_LIMIT_KEY = "rate_limit_until"
 
+# (token field, API base field, token label, API base label) per provider. A saved token is
+# only ever sent to the API base it was saved with.
+_PROVIDER_CREDENTIALS: dict[ProviderType, tuple[str, str, str, str]] = {
+    ProviderType.BITBUCKET: (
+        "bitbucket_token",
+        "bitbucket_api_base",
+        "Bitbucket token",
+        "Bitbucket API base URL",
+    ),
+    ProviderType.GITHUB: (
+        "github_token",
+        "github_api_base",
+        "GitHub token",
+        "GitHub API base URL",
+    ),
+}
+
 _SETUP_TOKEN_BYTES = 24
 
 
@@ -79,6 +101,22 @@ class SetupAlreadyCompletedError(RuntimeError):
 
     def __init__(self) -> None:
         super().__init__("PipeBoard is already configured; use /settings to change it.")
+
+
+class TokenDestinationError(ValueError):
+    """A saved provider token would be sent to a different API base URL.
+
+    Otherwise anyone who can change settings could point the API base at their own server
+    and have PipeBoard deliver the saved token there. Changing the API base therefore
+    requires entering the token in the same submission.
+    """
+
+    status_code = 422
+
+
+def _normalized_api_base(value: Any, field: str) -> str:
+    text = str(value or "").strip().rstrip("/")
+    return text or str(Settings.model_fields[field].default)
 
 
 def snapshot_from_settings(settings: Settings) -> EnvConfigSnapshot:
@@ -165,6 +203,63 @@ class PipeBoardRuntime:
         """A copy of the UI-managed values (what config.json holds)."""
         return dict(self._stored)
 
+    async def preview_ui_config(
+        self,
+        updates: Mapping[str, Any],
+        *,
+        clear: Collection[str] = (),
+        use_saved: bool = True,
+    ) -> dict[str, Any]:
+        """Return the merged values ``apply_ui_config`` would validate, without saving.
+
+        Used by "Test Connection" so a blank secret input tests the saved secret.
+        ``use_saved=False`` merges only the environment and ``updates`` (Setup Mode must
+        never reach values someone else just saved). The dashboard password is ignored
+        here (hashing it is slow and nothing needs it).
+        """
+        updates = {k: v for k, v in updates.items() if k != "dashboard_password"}
+        stored, _ = await self._next_stored_config(updates, clear, base=None if use_saved else {})
+        return merge_config_values(self.env_snapshot, stored)
+
+    def check_token_destinations(
+        self,
+        updates: Mapping[str, Any],
+        merged: Mapping[str, Any],
+        providers: Collection[ProviderType] = tuple(_PROVIDER_CREDENTIALS),
+    ) -> None:
+        """Raise ``TokenDestinationError`` if a token not typed in ``updates`` would be
+        sent to an API base other than the live one (see ``TokenDestinationError``).
+
+        ``merged`` is the candidate configuration (env over config.json). Called under the
+        reload lock by ``apply_ui_config``, so a concurrent save cannot slip in between.
+        """
+        locked = self.env_snapshot.locked_fields
+        for provider in providers:
+            token_field, base_field, token_label, base_label = _PROVIDER_CREDENTIALS[provider]
+            if not str(merged.get(token_field) or "").strip():
+                continue  # no token would be sent
+            current = _normalized_api_base(getattr(self.settings, base_field), base_field)
+            if _normalized_api_base(merged.get(base_field), base_field) == current:
+                continue
+            if token_field in locked:
+                raise TokenDestinationError(
+                    f"{token_field.upper()} is set in the environment, so "
+                    f"{base_field.upper()} must be changed there too."
+                )
+            if not str(updates.get(token_field) or "").strip():
+                raise TokenDestinationError(
+                    f"Re-enter the {token_label} to use it with a different {base_label}: "
+                    "a saved token is only sent to the API it was saved for."
+                )
+
+    async def test_connection(
+        self, provider: ProviderType, settings: Settings
+    ) -> ConnectionTestResult:
+        """Run the read-only connection probe for ``provider`` (with any test transport)."""
+        if provider == ProviderType.BITBUCKET:
+            return await test_bitbucket_connection(settings, transport=self._bitbucket_transport)
+        return await test_github_connection(settings, transport=self._github_transport)
+
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
@@ -237,7 +332,8 @@ class PipeBoardRuntime:
         Environment-locked, infrastructure-only and unknown fields are ignored.
 
         Raises ``SetupAlreadyCompletedError`` when ``from_setup`` and setup already
-        finished, ``pydantic.ValidationError`` for invalid settings and ``ConfigStoreError``
+        finished, ``TokenDestinationError`` when a saved token would go to a changed API
+        base, ``pydantic.ValidationError`` for invalid settings and ``ConfigStoreError``
         when config.json cannot be written. Nothing changes live when any of them is raised.
         """
         async with self._reload_lock:
@@ -247,9 +343,9 @@ class PipeBoardRuntime:
                 raise RuntimeError("PipeBoard is not running; configuration cannot be applied.")
 
             stored, touched = await self._next_stored_config(updates, clear)
-            new_settings = validate_merged_settings(
-                merge_config_values(self.env_snapshot, stored), allow_unconfigured=False
-            )
+            merged = merge_config_values(self.env_snapshot, stored)
+            self.check_token_destinations(updates, merged)
+            new_settings = validate_merged_settings(merged, allow_unconfigured=False)
             # Save the normalized form (e.g. "BASIC" -> "basic", "20" -> 20).
             for name in touched:
                 stored[name] = getattr(new_settings, name)
@@ -328,16 +424,23 @@ class PipeBoardRuntime:
         )
 
     async def _next_stored_config(
-        self, updates: Mapping[str, Any], clear: Collection[str]
+        self,
+        updates: Mapping[str, Any],
+        clear: Collection[str],
+        *,
+        base: Mapping[str, Any] | None = None,
     ) -> tuple[dict[str, Any], set[str]]:
-        """Return the config.json contents after ``updates``/``clear`` and the keys set."""
+        """Return the config.json contents after ``updates``/``clear`` and the keys set.
+
+        ``base`` replaces the saved config.json values as the starting point.
+        """
         locked = self.env_snapshot.locked_fields
         editable = UI_CONFIG_FIELDS - INFRA_ONLY_FIELDS - locked
         ignored = sorted((set(updates) | set(clear)) & (locked | INFRA_ONLY_FIELDS))
         if ignored:
             logger.info("Ignoring environment-managed settings in UI update: %s", ignored)
 
-        stored = dict(self._stored)
+        stored = dict(self._stored if base is None else base)
         for name in clear:
             if name not in editable:
                 continue

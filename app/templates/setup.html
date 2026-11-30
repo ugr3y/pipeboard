@@ -1,0 +1,43 @@
+{% extends "base.html" %}
+{% from "partials/_macros.html" import brand_logo %}
+
+{% block title %}PipeBoard · Setup{% endblock %}
+
+{% block content %}
+<div class="mx-auto flex min-h-screen max-w-3xl flex-col px-4 py-10 sm:px-6">
+  <header class="flex flex-col items-center text-center">
+    {{ brand_logo("lg") }}
+    <h1 class="mt-4 text-2xl font-semibold tracking-tight text-white">Welcome to PipeBoard</h1>
+    <p class="mt-2 max-w-xl text-sm text-slate-400">
+      Connect Bitbucket Cloud Pipelines, GitHub Actions, or both. Settings are saved to
+      <code class="font-mono text-slate-300">config.json</code> next to the database and take effect immediately.
+    </p>
+  </header>
+
+  <ol class="mt-8 grid gap-3 sm:grid-cols-3" aria-label="Setup steps">
+    {% set steps = [
+      ("Connect a provider", "Enable Bitbucket and/or GitHub, add a token and test the connection."),
+      ("Secure the dashboard", "Set a password if anyone besides you can reach PipeBoard."),
+      ("Save & start", "PipeBoard starts syncing right away; change anything later in Settings."),
+    ] %}
+    {% for title, text in steps %}
+    <li class="flex gap-3 rounded-xl border border-slate-800/80 bg-slate-900/40 p-4">
+      <span class="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-sky-500/15 text-xs font-semibold text-sky-300 ring-1 ring-sky-500/30" aria-hidden="true">{{ loop.index }}</span>
+      <div>
+        <p class="text-sm font-medium text-slate-100">{{ title }}</p>
+        <p class="mt-0.5 text-xs text-slate-400">{{ text }}</p>
+      </div>
+    </li>
+    {% endfor %}
+  </ol>
+
+  <main class="mt-8">
+    {% include "partials/config_form.html" %}
+  </main>
+
+  <footer class="mt-10 border-t border-slate-800/60 pt-4 text-center text-xs text-slate-500">
+    Prefer environment variables? Set <code class="font-mono">BITBUCKET_WORKSPACE</code> + <code class="font-mono">BITBUCKET_TOKEN</code>
+    and/or <code class="font-mono">GITHUB_ENABLED=true</code> + <code class="font-mono">GITHUB_TOKEN</code> and restart; they always take precedence.
+  </footer>
+</div>
+{% endblock %}

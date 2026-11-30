@@ -33,7 +33,7 @@ findings are kept under [Resolved history](#resolved-history).
 |---|---|
 | **Date** | 2026-11-30 |
 | **Code** | `main` at `ca9686b` (PR #5 merged) |
-| **Findings** | All 56 closed: 54 fixed (Batches 1–6, #13 and #14), 2 won't fix (PB-035, PB-043). No open items. |
+| **Findings** | 59 total: 54 fixed (Batches 1–6, #13 and #14), 2 won't fix (PB-035, PB-043), **3 open** (PB-046, PB-047, PB-048 — scheduled for Phase 5). |
 | **Batches** | Batch 1: `b782f86` · Batch 2: `c5ab15b` · Batch 3: PR #2 · Batch 4: PR #3 · Batch 5: PR #4 · Batch 6: PR #5 |
 | **Tests** | `.venv/bin/pytest -q`: **308 passed** |
 | **Lint** | `.venv/bin/ruff check app tests`: 0 errors |
@@ -108,6 +108,7 @@ The next full review should move these findings to
 | PB-036 | Expected API errors during the initial sync are logged as unexpected tracebacks | Poller | Fixed (Batch 2, c5ab15b) |
 | PB-043 | YAML 1.1 coercion corrupts Bitbucket variable defaults and allowed values | Bitbucket parser | Won't fix (matches Bitbucket's own YAML 1.1 parsing) |
 | PB-044 | A manual sync still running during a settings reload can write a stale `last_sync_error` | Runtime / Poller | Fixed (#14) |
+| PB-046 | `*_API_BASE` hostnames are not checked for invalid characters (`https://<b>x</b>` is accepted) | Config | Open |
 
 ### Nits
 
@@ -119,6 +120,8 @@ The next full review should move these findings to
 | PB-040 | The dispatch toast shows the workflow ID instead of its name | Routes / UI | Fixed (Batch 6, #5) |
 | PB-041 | The `PipelineRun` validator builds `github:<slug>` without the owner when `repo_key` is omitted | Models | Fixed (Batch 5, #4) |
 | PB-042 | `list_branches` / `probe_has_pipelines` silently cap pagination (400 branches) | GitHub provider | Fixed (Batch 5, #4) |
+| PB-047 | Idle `.htmx-indicator` spinner reserves extra left padding inside config Test Connection and Submit buttons | UI | Open |
+| PB-048 | Form-level validation error in `#config-form-error` stays visible while editing fields or running Test Connection | UI | Open |
 
 ### Documentation
 
@@ -1027,6 +1030,21 @@ The next full review should move these findings to
   `test_reload_interrupts_manual_sync_without_stale_state`,
   `test_reload_clears_old_state_before_publishing`.
 
+### PB-046. `*_API_BASE` hostnames are not checked for invalid characters
+
+- **Location:** `app/config.py` (`_validate_api_base`).
+- **Problem:** The validator checks the scheme, that a host is present, the
+  port, credentials, whitespace and `?#;`, but not the characters in the
+  hostname. `https://<script>alert(1)</script>` passes: `urlparse` reads
+  `<script>alert(1)<` as the host. The value is harmless where it is used
+  today (Jinja autoescapes it in `/settings`, and requests to it fail as a
+  network error), but a typo such as `https://api.github.com\v3` is only
+  reported by the first sync instead of by validation.
+- **Found:** Writing the Phase 4 (`/setup` / `/settings`) escaping test.
+- **Fix direction:** Require the hostname to be a valid DNS name (IDNA-encodable
+  labels of `[A-Za-z0-9-]`) or an IP literal, and reject anything else with a
+  message that names the setting.
+
 ## Nit details
 
 - **PB-037:** `app/providers/github.py:179`. For tag-push runs, `head_branch`
@@ -1105,6 +1123,21 @@ The next full review should move these findings to
   `INFO` truncation notice when `max_pages` is hit with a remaining `next` link,
   and the caps are documented in `docs/github-actions-plan.md`. Regression test:
   `test_pagination_caps_log_truncation_notice`.*
+- **PB-047:** `app/templates/partials/config_form.html:143-147`, `:338-342`,
+  `app/templates/base.html:21-29`, and `app/static/input.css:27-36`. Because `.htmx-indicator` hides via
+  `opacity: 0` rather than collapsing layout, the `h-4 w-4` spinner SVG plus
+  `gap-2` reserve ~24 px of empty space on the left of the **Test Bitbucket
+  connection**, **Test GitHub connection**, and **Save** buttons when idle.
+  Found during Phase 4 browser verification. Fix direction: collapse the
+  indicator when inactive (e.g. `hidden` / `display: none` until
+  `.htmx-request`, or position it without shifting idle button padding).
+- **PB-048:** `app/templates/partials/config_form.html:327-331` and
+  `app/static/pipeboard.js`. A form-level validation error rendered into
+  `#config-form-error` (for example after clicking Save with no provider enabled
+  on `/setup`) remains visible while the user enables a provider, edits fields,
+  or runs **Test Connection**, clearing only when Save is submitted again. Found
+  during Phase 4 browser verification. Fix direction: clear `#config-form-error`
+  when the user edits form inputs or toggles a provider section.
 
 ## Documentation details
 
