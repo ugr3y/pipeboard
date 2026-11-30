@@ -20,6 +20,7 @@ from app.providers.base import ProviderAPIError, ProviderRateLimitError
 from app.routes._helpers import resolve_repo_and_provider
 from app.security import (
     SHA256_ONLY,
+    require_configured,
     require_dashboard_auth,
     require_same_origin,
     require_writable,
@@ -115,7 +116,14 @@ async def _parse_trigger_request(request: Request) -> TriggerPipelineRequest:
     )
 
 
-@router.post("/sync", dependencies=[Depends(require_dashboard_auth), Depends(require_same_origin)])
+@router.post(
+    "/sync",
+    dependencies=[
+        Depends(require_dashboard_auth),
+        Depends(require_configured),
+        Depends(require_same_origin),
+    ],
+)
 async def sync_now(request: Request) -> Response:
     """Trigger an immediate repository and pipeline sync across all configured providers."""
     poller: PipelinePoller = request.app.state.poller
@@ -209,6 +217,7 @@ async def sync_now(request: Request) -> Response:
     "/repos/{repo_key:path}/trigger",
     dependencies=[
         Depends(require_dashboard_auth),
+        Depends(require_configured),
         Depends(require_same_origin),
         Depends(require_writable),
     ],
@@ -349,6 +358,7 @@ async def trigger_pipeline(
     "/repos/{repo_key:path}/rerun",
     dependencies=[
         Depends(require_dashboard_auth),
+        Depends(require_configured),
         Depends(require_same_origin),
         Depends(require_writable),
     ],
@@ -473,7 +483,7 @@ async def rerun_pipeline(
 
 @router.get(
     "/repos/{repo_key:path}/pipelines/{pipeline_uuid}/steps/{step_uuid}/log",
-    dependencies=[Depends(require_dashboard_auth)],
+    dependencies=[Depends(require_dashboard_auth), Depends(require_configured)],
 )
 async def get_step_log(
     repo_key: str,
@@ -492,7 +502,7 @@ async def get_step_log(
 
 @router.get(
     "/repos/{repo_key:path}/pipelines/{pipeline_uuid}/steps",
-    dependencies=[Depends(require_dashboard_auth)],
+    dependencies=[Depends(require_dashboard_auth), Depends(require_configured)],
 )
 async def list_steps(
     repo_key: str,
@@ -611,7 +621,12 @@ def _github_push_touches_workflows(payload: dict[str, Any]) -> bool:
     return False
 
 
-@router.post("/webhooks/bitbucket", status_code=status.HTTP_202_ACCEPTED)
+# Setup Mode answers 503 (so the sender retries later) before any webhook auth or body read.
+@router.post(
+    "/webhooks/bitbucket",
+    status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(require_configured)],
+)
 async def bitbucket_webhook(
     request: Request,
     background_tasks: BackgroundTasks,
@@ -688,7 +703,7 @@ async def bitbucket_webhook(
     return {"status": "accepted", "event": event_key, "repo": repo_slug}
 
 
-@router.post("/webhooks/github")
+@router.post("/webhooks/github", dependencies=[Depends(require_configured)])
 async def github_webhook(
     request: Request,
     background_tasks: BackgroundTasks,
