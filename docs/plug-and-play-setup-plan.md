@@ -284,3 +284,5 @@ All five were accepted as implemented. Decision 3 carries a release condition.
   - [x] Provider toggle reload and Back-navigation `pageshow` sync.
   - [x] The browser's Basic Auth password prompt.
   - [x] Walking through the setup wizard UI itself.
+
+  Non-blocking observations from the walkthrough are logged in `docs/known-issues.md` as `PB-050` (missing favicon, `404` on first load) and `PB-051` (Chrome's verbose autofill hint about several password inputs in one form).

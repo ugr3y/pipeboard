@@ -33,7 +33,7 @@ findings are kept under [Resolved history](#resolved-history).
 |---|---|
 | **Date** | 2026-11-30 |
 | **Code** | `feat/plug-and-play` + #16 (`feat/docker-docs-phase5`, plug-and-play Phase 5); swap in the merge commit once `feat/plug-and-play` lands on `main` |
-| **Findings** | 60 total: 57 fixed (Batches 1–6, #13, #14 and #16), 3 won't fix (PB-035, PB-043, PB-049: mitigated by loopback port binding), **0 open**. |
+| **Findings** | 62 total: 57 fixed (Batches 1–6, #13, #14 and #16), 3 won't fix (PB-035, PB-043, PB-049: mitigated by loopback port binding), **2 open** (PB-050, PB-051: nits from the Phase 5 browser walkthrough). |
 | **Batches** | Batch 1: `b782f86` · Batch 2: `c5ab15b` · Batch 3: PR #2 · Batch 4: PR #3 · Batch 5: PR #4 · Batch 6: PR #5 · #16: PB-046, PB-047, PB-048 |
 | **Tests** | `.venv/bin/pytest -q`: **546 passed** |
 | **Lint** | `.venv/bin/ruff check app tests scripts`: 0 errors |
@@ -124,6 +124,8 @@ The next full review should move these findings to
 | PB-042 | `list_branches` / `probe_has_pipelines` silently cap pagination (400 branches) | GitHub provider | Fixed (Batch 5, #4) |
 | PB-047 | Idle `.htmx-indicator` spinner reserves extra left padding inside config Test Connection and Submit buttons | UI | Fixed (#16) |
 | PB-048 | Form-level validation error in `#config-form-error` stays visible while editing fields or running Test Connection | UI | Fixed (#16) |
+| PB-050 | No favicon is declared, so `GET /favicon.ico` returns 404 on first load | UI | Open |
+| PB-051 | Chrome logs a verbose autofill hint because `#config-form` holds several password inputs | UI | Open |
 
 ### Documentation
 
@@ -1207,6 +1209,25 @@ The next full review should move these findings to
   (Test Connection) from inside `#config-form`. The form's own submit is left
   alone, because its response replaces the slot anyway. Regression test:
   `test_config_form_error_clears_when_the_user_acts`.*
+- **PB-050:** `app/templates/base.html`. No icon is declared (there is no
+  `<link rel="icon">` and no favicon under `app/static/`), so browsers fall
+  back to `GET /favicon.ico`. That returns `404` on first load and shows as a
+  console error. Found during the Phase 5 manual browser walkthrough (#16).
+  Fix direction: add a small SVG icon under `app/static/` and link it from
+  `base.html`, or link an empty `data:` icon. The current CSP only sets
+  `frame-ancestors`, so neither option is blocked.
+- **PB-051:** `app/templates/partials/config_form.html`. On `/setup` and
+  `/settings`, Chrome logs a verbose-level autofill hint ("[DOM] Multiple forms
+  should be contained in their own form elements") because `#config-form` holds
+  several `type="password"` inputs: the provider tokens, the webhook secrets,
+  the dashboard password and, in remote Setup Mode, the setup token. It is
+  only shown with verbose console logging and has no functional impact; the
+  secret fields already set `autocomplete="off"`, and the dashboard password
+  sets `autocomplete="new-password"`. Found during the Phase 5 manual browser
+  walkthrough (#16). Fix direction: splitting the form would break the single
+  atomic save, so the likely outcome is `Won't fix (verbose-only Chrome hint)`.
+  The alternative is to render the non-password secrets as text inputs masked
+  with CSS (`-webkit-text-security`), which costs some browser support.
 
 ## Documentation details
 
