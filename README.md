@@ -46,7 +46,7 @@
 
 ## Quick Start
 
-Prebuilt `amd64` and `arm64` images are published to Docker Hub as [`ugr3y/pipeboard`](https://hub.docker.com/r/ugr3y/pipeboard). Pick a version from the [releases page](https://github.com/ugr3y/pipeboard/releases); the examples below use `1.0.0`.
+Prebuilt `amd64` and `arm64` images are published to Docker Hub as [`ugr3y/pipeboard`](https://hub.docker.com/r/ugr3y/pipeboard). Pick a version from the [releases page](https://github.com/ugr3y/pipeboard/releases); the examples below use `1.1.0`.
 
 ### Start in one command (no config file)
 
@@ -54,7 +54,7 @@ Prebuilt `amd64` and `arm64` images are published to Docker Hub as [`ugr3y/pipeb
 docker run -d --name pipeboard --restart unless-stopped \
   -p 127.0.0.1:8000:8000 \
   -v pipeboard_data:/data \
-  ugr3y/pipeboard:1.0.0
+  ugr3y/pipeboard:1.1.0
 ```
 
 Open `http://localhost:8000`. With nothing configured, PipeBoard starts in **Setup Mode** and walks you through three steps:
@@ -75,11 +75,11 @@ Every setting can also be supplied via environment variables or a `.env` file. W
 1. Download that version's example config as `.env`:
 
    ```bash
-   curl -fsSL -o .env https://raw.githubusercontent.com/ugr3y/pipeboard/v1.0.0/.env.example
+   curl -fsSL -o .env https://raw.githubusercontent.com/ugr3y/pipeboard/v1.1.0/.env.example
    ```
 
 2. Edit `.env` and configure **at least one** provider:
-   - **Bitbucket Cloud:** `BITBUCKET_WORKSPACE` + `BITBUCKET_TOKEN`. An Atlassian API token goes in as `email:api_token` (from 1.1.0, the email can go in `BITBUCKET_EMAIL` instead).
+   - **Bitbucket Cloud:** `BITBUCKET_WORKSPACE` + `BITBUCKET_TOKEN`, plus `BITBUCKET_EMAIL` and `BITBUCKET_AUTH_TYPE=basic` for an Atlassian API token.
    - **GitHub Actions:** `GITHUB_ENABLED=true` + `GITHUB_TOKEN`, and optionally `GITHUB_OWNER`.
    - **Both:** set all of the above.
 
@@ -92,7 +92,7 @@ Every setting can also be supplied via environment variables or a `.env` file. W
      -p 127.0.0.1:8000:8000 \
      --env-file .env \
      -v pipeboard_data:/data \
-     ugr3y/pipeboard:1.0.0
+     ugr3y/pipeboard:1.1.0
    ```
 
    To open PipeBoard from other machines, publish `-p 8000:8000` and set `ALLOWED_HOSTS` or `PUBLIC_ORIGIN` (see [Security & Networking](#security--networking)).
@@ -130,7 +130,7 @@ docker run -d --name pipeboard --restart unless-stopped \
   -p 8000:8000 \
   -e ALLOWED_HOSTS=pipeboard.lan,192.168.1.20 \
   -v pipeboard_data:/data \
-  ugr3y/pipeboard:1.0.0
+  ugr3y/pipeboard:1.1.0
 
 docker logs pipeboard   # look for "one-time setup token: ..."
 ```
@@ -248,9 +248,10 @@ PipeBoard supports two Bitbucket Cloud authentication modes:
    ```env
    BITBUCKET_WORKSPACE=your-workspace-slug
    BITBUCKET_AUTH_TYPE=basic
-   BITBUCKET_TOKEN=your_atlassian_email@example.com:your_atlassian_api_token
+   BITBUCKET_EMAIL=your_atlassian_email@example.com
+   BITBUCKET_TOKEN=your_atlassian_api_token
    ```
-   *(`BITBUCKET_WORKSPACE` is the slug from `bitbucket.org/<workspace>`. The email is the one of the Atlassian account that created the token. `BITBUCKET_TOKEN` also accepts `email:api_token` pre-encoded as Base64. From 1.1.0, you can instead set `BITBUCKET_EMAIL=your_atlassian_email@example.com` and only the token in `BITBUCKET_TOKEN`, and a pasted workspace URL is trimmed to its slug. The browser form has separate email and token fields.)*
+   *(`BITBUCKET_WORKSPACE` is the slug from `bitbucket.org/<workspace>`; a pasted URL is trimmed to it. `BITBUCKET_EMAIL` is the email of the Atlassian account that created the token. Instead of `BITBUCKET_EMAIL`, `BITBUCKET_TOKEN` also accepts `email:api_token` or that pair pre-encoded as Base64, which is the only form 1.0.0 understands.)*
 
 #### Option 2: Workspace Access Token (Bitbucket Cloud Premium)
 
