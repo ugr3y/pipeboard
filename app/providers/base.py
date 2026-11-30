@@ -10,6 +10,7 @@ from collections.abc import Awaitable, Callable
 from typing import Protocol, runtime_checkable
 from urllib.parse import ParseResult, unquote, urlparse
 
+from app import __version__
 from app.models import (
     ParsedPipelinesYaml,
     PipelineRun,
@@ -19,6 +20,9 @@ from app.models import (
     Repository,
     TriggerPipelineRequest,
 )
+
+# Sent with every provider API request; follows the package version (PB-054).
+USER_AGENT = f"PipeBoard/{__version__}"
 
 ANSI_ESCAPE_RE = re.compile(
     r"\x1B(?:"

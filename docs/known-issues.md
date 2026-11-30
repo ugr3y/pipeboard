@@ -33,9 +33,9 @@ findings are kept under [Resolved history](#resolved-history).
 |---|---|
 | **Date** | 2026-11-30 |
 | **Code** | `feat/plug-and-play` + #16 (`feat/docker-docs-phase5`, plug-and-play Phase 5) + the v1.0.0 pre-release review fixes; swap in the merge commit once `feat/plug-and-play` lands on `main` |
-| **Findings** | 66 total: 61 fixed (Batches 1–6, #13, #14, #16, the v1.0.0 review and the README overhaul), 4 won't fix (PB-035, PB-043, PB-049: mitigated by loopback port binding, PB-051: verbose-only Chrome hint), **1 open** (PB-054 for the v1.0.0 release commit). |
-| **Batches** | Batch 1: `b782f86` · Batch 2: `c5ab15b` · Batch 3: PR #2 · Batch 4: PR #3 · Batch 5: PR #4 · Batch 6: PR #5 · #16: PB-046, PB-047, PB-048, PB-050 · v1.0.0 review: PB-052, PB-053 · README overhaul: DOC-12 |
-| **Tests** | `.venv/bin/pytest -q`: **557 passed** |
+| **Findings** | 66 total: 62 fixed (Batches 1–6, #13, #14, #16, the v1.0.0 review, the README overhaul and the v1.0.0 release commit), 4 won't fix (PB-035, PB-043, PB-049: mitigated by loopback port binding, PB-051: verbose-only Chrome hint), **0 open**. |
+| **Batches** | Batch 1: `b782f86` · Batch 2: `c5ab15b` · Batch 3: PR #2 · Batch 4: PR #3 · Batch 5: PR #4 · Batch 6: PR #5 · #16: PB-046, PB-047, PB-048, PB-050 · v1.0.0 review: PB-052, PB-053 · README overhaul: DOC-12 · v1.0.0 release commit: PB-054 |
+| **Tests** | `.venv/bin/pytest -q`: **558 passed** |
 | **Lint** | `.venv/bin/ruff check app tests scripts`: 0 errors |
 | **Docker** | `scripts/smoke-test.sh pipeboard:dev` passes (env-configured, Setup Mode with setup and restart, remote setup token; arm64) |
 | **Known limitation** | The logs drawer's read-only run cache is per process; see the PB-038 resolution note. |
@@ -128,7 +128,7 @@ The next full review should move these findings to
 | PB-048 | Form-level validation error in `#config-form-error` stays visible while editing fields or running Test Connection | UI | Fixed (#16) |
 | PB-050 | No favicon is declared, so `GET /favicon.ico` returns 404 on first load | UI | Fixed (#16) |
 | PB-051 | Chrome logs a verbose autofill hint because `#config-form` holds several password inputs | UI | Won't fix (verbose-only Chrome hint; splitting the form would break the single save) |
-| PB-054 | The provider `User-Agent` is hardcoded as `PipeBoard/0.1.0` | Providers | Open (v1.0.0 release commit) |
+| PB-054 | The provider `User-Agent` is hardcoded as `PipeBoard/0.1.0` | Providers | Fixed (v1.0.0 release commit) |
 
 ### Documentation
 
@@ -1327,6 +1327,11 @@ The next full review should move these findings to
   Bitbucket and GitHub as 0.1.0. Found in the v1.0.0 pre-release review.
   Fix direction: build the header from `app.__version__` in the v1.0.0
   release commit.
+  *Fixed (v1.0.0 release commit): `app.providers.base.USER_AGENT` is
+  `f"PipeBoard/{__version__}"`, used by the Bitbucket client and both GitHub
+  clients (API and log blobs), so it follows every version bump. Regression
+  tests: `test_github_provider_protocol_and_headers` (API and blob clients),
+  `test_requests_send_the_package_version_as_user_agent` (Bitbucket).*
 
 ## Documentation details
 
