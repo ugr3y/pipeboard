@@ -4,9 +4,16 @@ services:
     container_name: pipeboard
     restart: unless-stopped
     ports:
-      - "8000:8000"
+      # Published on 127.0.0.1 by default. Until setup is complete, PipeBoard with the default
+      # ALLOWED_HOSTS accepts browser setup without a token, and only the Host header is
+      # checked, so the port must not be reachable from other machines. For LAN or proxy
+      # access set PIPEBOARD_BIND=0.0.0.0 (in .env or your shell) together with
+      # ALLOWED_HOSTS or PUBLIC_ORIGIN, which makes setup require a one-time token.
+      - "${PIPEBOARD_BIND:-127.0.0.1}:8000:8000"
+    # Optional: without .env, PipeBoard starts in Setup Mode and is configured in the browser.
     env_file:
-      - .env
+      - path: .env
+        required: false
     environment:
       DATABASE_PATH: /data/pipeboard.db
     volumes:

@@ -7,6 +7,7 @@ import json
 import httpx
 import pytest
 
+from app import __version__
 from app.bitbucket_client import (
     BitbucketClient,
     BitbucketRateLimitError,
@@ -469,3 +470,17 @@ async def test_bitbucket_rejects_path_traversal_in_pipeline_and_step_uuids():
             with pytest.raises(BitbucketAPIError, match="Invalid Bitbucket"):
                 await client.get_step_log("svc-auth", "{pipe-1}", bad)
 
+
+@pytest.mark.asyncio
+async def test_requests_send_the_package_version_as_user_agent() -> None:
+    # PB-054: the User-Agent was hardcoded as PipeBoard/0.1.0.
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers["User-Agent"])
+        return httpx.Response(200, json={"values": []})
+
+    async with BitbucketClient(make_settings(), transport=httpx.MockTransport(handler)) as client:
+        await client.list_repositories()
+
+    assert seen and set(seen) == {f"PipeBoard/{__version__}"}

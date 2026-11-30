@@ -346,6 +346,41 @@
     }
   }
 
+  /** Enable or disable a Setup/Settings provider card when its "Enable" box changes. */
+  function toggleProviderSection(checkbox) {
+    const section = document.getElementById(checkbox.getAttribute("aria-controls") || "");
+    if (!section) return;
+    section.disabled = !checkbox.checked;
+    if (!checkbox.checked) {
+      // A stale "Connected" result must not suggest the disabled provider is configured.
+      section.querySelectorAll("[data-test-result-slot]").forEach((slot) => {
+        slot.innerHTML = "";
+      });
+    }
+  }
+
+  /**
+   * Match every provider card to its "Enable" box. Browsers restore checkbox state on
+   * reload or Back navigation without firing `change`, which would leave a checked
+   * provider's fields disabled (or the reverse).
+   */
+  function syncProviderSections() {
+    document.querySelectorAll("input[data-provider-toggle]").forEach(toggleProviderSection);
+  }
+
+  /** Show or hide the secret input named by the button's aria-controls. */
+  function toggleSecretVisibility(button) {
+    const input = document.getElementById(button.getAttribute("aria-controls") || "");
+    if (!input) return;
+    const reveal = input.type === "password";
+    input.type = reveal ? "text" : "password";
+    const action = reveal ? "Hide" : "Show";
+    button.textContent = action;
+    // Keep the accessible name in step with the visible text (voice control users say it).
+    const label = button.dataset.secretLabel;
+    if (label) button.setAttribute("aria-label", `${action} ${label}`);
+  }
+
   function setStatusFilter(value) {
     setPillFilter("filter-status-input", "data-status-pill", value);
   }
@@ -363,6 +398,8 @@
     setStatusFilter,
     setProviderFilter,
     showToast,
+    toggleProviderSection,
+    toggleSecretVisibility,
   };
 
   document.body.addEventListener("htmx:afterSwap", (event) => {
@@ -377,14 +414,22 @@
     }
   });
 
-  // htmx 2 does not swap 4xx/5xx responses by default. Trigger failures return an
-  // escaped HTML fragment meant for the modal's error slot, so let those swap in.
+  // htmx 2 does not swap 4xx/5xx responses by default. Trigger failures and Setup/Settings
+  // errors return an escaped HTML fragment meant for these slots, so let those swap in
+  // (JSON errors, e.g. CSRF or auth failures, still become a toast).
+  const ERROR_FRAGMENT_TARGETS = new Set([
+    "trigger-form-error",
+    "config-form-error",
+    "bitbucket-test-result",
+    "github-test-result",
+  ]);
+
   document.body.addEventListener("htmx:beforeSwap", (event) => {
     const detail = event.detail || {};
     const xhr = detail.xhr;
     if (!xhr || xhr.status < 400) return;
     const contentType = xhr.getResponseHeader("Content-Type") || "";
-    if (detail.target?.id === "trigger-form-error" && contentType.includes("text/html")) {
+    if (ERROR_FRAGMENT_TARGETS.has(detail.target?.id) && contentType.includes("text/html")) {
       detail.shouldSwap = true;
       detail.isError = false;
     }
@@ -414,6 +459,25 @@
     if (trigger.includes("every")) return;
     showToast(errorMessageFromResponse(xhr), "error");
   });
+
+  /**
+   * Clear the Setup/Settings form-level alert once the user acts on it (PB-048): editing a
+   * field, toggling a provider, or running Test Connection. Otherwise an error such as "At
+   * least one CI provider" stays on screen after it has been fixed. The form's own submit
+   * is left alone: its response replaces the slot anyway.
+   */
+  function clearConfigFormError(event) {
+    const source = event.target;
+    if (!source || source.id === "config-form" || !source.closest?.("#config-form")) return;
+    const slot = document.getElementById("config-form-error");
+    if (slot && slot.hasChildNodes()) slot.replaceChildren();
+  }
+
+  document.body.addEventListener("input", clearConfigFormError);
+  document.body.addEventListener("change", clearConfigFormError);
+  document.body.addEventListener("htmx:beforeRequest", clearConfigFormError);
+
+  window.addEventListener("pageshow", syncProviderSections);
 
   document.body.addEventListener("close-modal", () => {
     closeActiveDialog();

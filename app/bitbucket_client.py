@@ -25,6 +25,7 @@ from app.models import (
     make_repo_key,
 )
 from app.providers.base import (
+    USER_AGENT,
     ProviderAPIError,
     ProviderNotFoundError,
     ProviderRateLimitError,
@@ -168,7 +169,7 @@ class BitbucketClient:
             headers={
                 "Authorization": settings.bitbucket_auth_header(),
                 "Accept": "application/json",
-                "User-Agent": "PipeBoard/0.1.0",
+                "User-Agent": USER_AGENT,
             },
             timeout=httpx.Timeout(connect=10.0, read=30.0, write=15.0, pool=10.0),
             follow_redirects=True,

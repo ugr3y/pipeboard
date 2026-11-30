@@ -267,6 +267,64 @@ def test_empty_disabled_provider_variables_start_cleanly(tmp_path):
 
 
 @pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("debug", "DEBUG"),
+        (" Info ", "INFO"),
+        ("WARNING", "WARNING"),
+        ("warn", "WARNING"),
+        ("error", "ERROR"),
+        ("critical", "CRITICAL"),
+        ("fatal", "CRITICAL"),
+    ],
+)
+def test_log_level_is_normalized(value: str, expected: str) -> None:
+    assert make_settings(log_level=value).log_level == expected
+
+
+@pytest.mark.parametrize("value", ["basic_format", "NOTSET", "verbose", "10", "debug info"])
+def test_log_level_rejects_unknown_names(value: str) -> None:
+    # BASIC_FORMAT is a logging attribute but not a level; NOTSET on root logs everything.
+    with pytest.raises(ValidationError, match="Invalid LOG_LEVEL"):
+        make_settings(log_level=value)
+
+
+@pytest.mark.parametrize("bad", ["\u200b", "\u00e9", "\x00", "\n", "\x7f"])
+def test_tokens_sent_in_headers_must_be_printable_ascii(bad: str) -> None:
+    # PB-053: httpx cannot send these in a header, so building the provider crashed with a
+    # 500 instead of a validation error. The token itself is never echoed.
+    token = f"secret{bad}token"
+    for overrides, name in (
+        ({"bitbucket_token": token, "bitbucket_auth_type": "bearer"}, "BITBUCKET_TOKEN"),
+        ({"bitbucket_token": token, "bitbucket_auth_type": "basic"}, "BITBUCKET_TOKEN"),
+        (
+            {
+                "bitbucket_workspace": "",
+                "bitbucket_token": "",
+                "github_enabled": True,
+                "github_token": token,
+            },
+            "GITHUB_TOKEN",
+        ),
+    ):
+        with pytest.raises(ValidationError, match=f"{name} contains invalid characters") as exc:
+            make_settings(**overrides)
+        assert token not in str(exc.value)
+
+
+def test_token_character_rules_only_cover_what_is_sent_as_is() -> None:
+    # A Basic user:secret token is base64-encoded (UTF-8) before it goes in the header.
+    settings = make_settings(
+        bitbucket_token="j\u00f6rg@example.com:secret", bitbucket_auth_type="basic"
+    )
+    assert settings.bitbucket_auth_header().isascii()
+    # A GitHub token is never sent while GitHub is disabled.
+    assert not make_settings(github_token="ghp_\u200b").github_enabled
+    # Printable ASCII, spaces included, is accepted.
+    make_settings(bitbucket_token="abc ~!@#$%^&*()_+{}|:\"<>?", bitbucket_auth_type="bearer")
+
+
+@pytest.mark.parametrize(
     "value",
     [
         "ftp://github.example.com/api/v3",
@@ -288,6 +346,14 @@ def test_empty_disabled_provider_variables_start_cleanly(tmp_path):
         "https://api.github.com\n/v3",
         "https://api github.com/v3",
         "https://api.github.com/v3\x00",
+        # PB-046: urlparse takes anything up to the next "/" as the host.
+        "https://<b>x</b>",
+        "https://<script>alert(1)</script>/api",
+        "https://api.github.com\\v3",
+        "https://api%2egithub.com/v3",
+        "https://under_score.example.com/api",
+        "https://-leading-hyphen.example.com/api",
+        "https://api..github.com/v3",
     ],
 )
 def test_api_base_rejects_invalid_urls(value: str):
@@ -335,6 +401,21 @@ def test_api_base_accepts_https_enterprise_url_with_port():
     assert settings.github_api_base == "https://GHES.example.com:8443/api/v3"
     ipv6 = make_settings(github_api_base="https://[::1]:8443/api/v3")
     assert ipv6.github_api_base == "https://[::1]:8443/api/v3"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "https://10.0.0.5/api/v3",
+        "https://localhost:9000/2.0",
+        "https://api.github.com./",  # fully qualified, with the root dot
+        "https://bücher.example/api/v3",  # internationalized name (IDNA)
+        "https://xn--bcher-kva.example/api/v3",
+    ],
+)
+def test_api_base_accepts_ip_literals_and_dns_names(value: str):
+    """PB-046: the host check accepts every valid DNS name and IP literal form."""
+    assert make_settings(github_api_base=value).github_api_base == value.rstrip("/")
 
 
 def test_startup_logs_explain_github_state(caplog: pytest.LogCaptureFixture):

@@ -1,0 +1,14 @@
+{#- Outcome of a read-only provider connection test. Autoescaped; messages never contain secrets. -#}
+<div
+  role="status"
+  data-test-result="{{ 'ok' if result.ok else 'error' }}"
+  class="rounded-lg border px-3 py-2 text-sm {% if result.ok %}border-emerald-500/40 bg-emerald-500/10 text-emerald-200{% else %}border-rose-500/40 bg-rose-500/10 text-rose-200{% endif %}"
+>
+  <p class="flex items-start gap-2 font-medium">
+    <span aria-hidden="true">{% if result.ok %}✓{% else %}✕{% endif %}</span>
+    <span>{{ result.message }}</span>
+  </p>
+  {% if result.details %}
+  <p class="mt-1 pl-5 text-xs opacity-80">{{ result.details }}</p>
+  {% endif %}
+</div>

@@ -15,11 +15,12 @@ from pydantic import ValidationError
 from app.config import Settings
 from app.database import Database
 from app.models import ProviderType, TriggerPipelineRequest, TriggerVariableInput, make_repo_key
-from app.poller import PipelinePoller
+from app.poller import PipelinePoller, SyncInterruptedError
 from app.providers.base import ProviderAPIError, ProviderRateLimitError
 from app.routes._helpers import resolve_repo_and_provider
 from app.security import (
     SHA256_ONLY,
+    require_configured,
     require_dashboard_auth,
     require_same_origin,
     require_writable,
@@ -32,6 +33,8 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api", tags=["api"])
 
 _GITHUB_REFRESH_EVENTS = frozenset({"workflow_run", "workflow_job", "push"})
+# The replacement poller begins its own sync immediately; API clients may retry soon.
+_SYNC_INTERRUPTED_RETRY_AFTER = "5"
 
 
 def _is_htmx(request: Request) -> bool:
@@ -115,12 +118,45 @@ async def _parse_trigger_request(request: Request) -> TriggerPipelineRequest:
     )
 
 
-@router.post("/sync", dependencies=[Depends(require_dashboard_auth), Depends(require_same_origin)])
+@router.post(
+    "/sync",
+    dependencies=[
+        Depends(require_dashboard_auth),
+        Depends(require_configured),
+        Depends(require_same_origin),
+    ],
+)
 async def sync_now(request: Request) -> Response:
     """Trigger an immediate repository and pipeline sync across all configured providers."""
     poller: PipelinePoller = request.app.state.poller
     try:
         result = await poller.sync_all()
+    except SyncInterruptedError as exc:
+        # A settings reload replaced the poller mid-sync (PB-044). Not an error for the
+        # user: the new poller starts its own full sync straight away.
+        if _is_htmx(request):
+            return Response(
+                status_code=status.HTTP_200_OK,
+                headers={
+                    "HX-Trigger": json.dumps(
+                        {
+                            "refresh-pipelines": True,
+                            "show-toast": {
+                                "message": (
+                                    "Settings changed during the sync; a fresh sync has "
+                                    "started automatically."
+                                ),
+                                "type": "info",
+                            },
+                        }
+                    )
+                },
+            )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+            headers={"Retry-After": _SYNC_INTERRUPTED_RETRY_AFTER},
+        ) from exc
     except ProviderRateLimitError as exc:
         if _is_htmx(request):
             toast_msg = (
@@ -209,6 +245,7 @@ async def sync_now(request: Request) -> Response:
     "/repos/{repo_key:path}/trigger",
     dependencies=[
         Depends(require_dashboard_auth),
+        Depends(require_configured),
         Depends(require_same_origin),
         Depends(require_writable),
     ],
@@ -349,6 +386,7 @@ async def trigger_pipeline(
     "/repos/{repo_key:path}/rerun",
     dependencies=[
         Depends(require_dashboard_auth),
+        Depends(require_configured),
         Depends(require_same_origin),
         Depends(require_writable),
     ],
@@ -473,7 +511,7 @@ async def rerun_pipeline(
 
 @router.get(
     "/repos/{repo_key:path}/pipelines/{pipeline_uuid}/steps/{step_uuid}/log",
-    dependencies=[Depends(require_dashboard_auth)],
+    dependencies=[Depends(require_dashboard_auth), Depends(require_configured)],
 )
 async def get_step_log(
     repo_key: str,
@@ -492,7 +530,7 @@ async def get_step_log(
 
 @router.get(
     "/repos/{repo_key:path}/pipelines/{pipeline_uuid}/steps",
-    dependencies=[Depends(require_dashboard_auth)],
+    dependencies=[Depends(require_dashboard_auth), Depends(require_configured)],
 )
 async def list_steps(
     repo_key: str,
@@ -611,7 +649,12 @@ def _github_push_touches_workflows(payload: dict[str, Any]) -> bool:
     return False
 
 
-@router.post("/webhooks/bitbucket", status_code=status.HTTP_202_ACCEPTED)
+# Setup Mode answers 503 (so the sender retries later) before any webhook auth or body read.
+@router.post(
+    "/webhooks/bitbucket",
+    status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(require_configured)],
+)
 async def bitbucket_webhook(
     request: Request,
     background_tasks: BackgroundTasks,
@@ -688,7 +731,7 @@ async def bitbucket_webhook(
     return {"status": "accepted", "event": event_key, "repo": repo_slug}
 
 
-@router.post("/webhooks/github")
+@router.post("/webhooks/github", dependencies=[Depends(require_configured)])
 async def github_webhook(
     request: Request,
     background_tasks: BackgroundTasks,

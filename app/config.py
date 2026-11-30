@@ -5,11 +5,12 @@ from __future__ import annotations
 import base64
 import ipaddress
 import re
+from collections.abc import Mapping
 from functools import cached_property
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import urlparse
 
-from pydantic import Field, ValidationInfo, field_validator, model_validator
+from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.models import ProviderType
@@ -57,6 +58,15 @@ def _host_for_allowlist(hostname: str) -> str:
     return f"[{hostname}]" if ":" in hostname else hostname
 
 
+# Accepted LOG_LEVEL values (case-insensitive), stored by their canonical name. NOTSET is
+# excluded: on the root logger it means "log everything", which is never what is meant.
+LOG_LEVELS: tuple[str, ...] = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
+_LOG_LEVEL_ALIASES: dict[str, str] = {
+    **{name: name for name in LOG_LEVELS},
+    "WARN": "WARNING",
+    "FATAL": "CRITICAL",
+}
+
 # Settings with a non-empty default, where an empty value (``VAR=``) means "use the default"
 # instead of failing validation (or, for DATABASE_PATH, silently using a temporary database).
 # Secrets are not listed: their default is already empty.
@@ -76,6 +86,11 @@ _BLANK_MEANS_DEFAULT: tuple[str, ...] = (
     "repo_filter_regex",
     "log_level",
 )
+
+
+def _is_header_safe(token: str) -> bool:
+    """Whether ``token`` can be sent verbatim in an HTTP header: printable ASCII only."""
+    return all(" " <= char <= "~" for char in token)
 
 
 def _validate_api_base(name: str, value: str, *, allow_insecure: bool) -> None:
@@ -112,6 +127,35 @@ def _validate_api_base(name: str, value: str, *, allow_insecure: bool) -> None:
         raise ValueError(
             f"Invalid {name} {value!r}: ;params, query strings and fragments are not allowed."
         )
+    if not _is_valid_api_host(hostname):
+        raise ValueError(
+            f"Invalid {name} {value!r}: the host must be a DNS name or an IP address."
+        )
+
+
+_DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+
+
+def _is_valid_api_host(hostname: str) -> bool:
+    """Whether a URL hostname (lowercased by urlparse) is an IP literal or a DNS name.
+
+    urlparse takes everything between ``//`` and the next ``/`` as the host, so without this
+    ``https://<b>x</b>`` or a typo such as ``https://api.github.com\\v3`` would pass and fail
+    only on the first request. Internationalized names are accepted in their IDNA form.
+    """
+    try:
+        ipaddress.ip_address(hostname)
+        return True
+    except ValueError:
+        pass
+    name = hostname[:-1] if hostname.endswith(".") else hostname  # allow one FQDN root dot
+    try:
+        ascii_name = name.encode("idna").decode("ascii")
+    except UnicodeError:  # empty or over-long labels, invalid code points
+        return False
+    if len(ascii_name) > 253:
+        return False
+    return all(_DNS_LABEL.fullmatch(label) for label in ascii_name.split("."))
 
 
 class Settings(BaseSettings):
@@ -208,7 +252,23 @@ class Settings(BaseSettings):
     webhook_secret: str = Field(default="")
     read_only_mode: bool = Field(default=False)
 
+    dashboard_password_hash: str = Field(
+        default="",
+        description=(
+            "scrypt hash of the dashboard password set in the browser UI "
+            "(DASHBOARD_PASSWORD takes priority when both are set)."
+        ),
+    )
+    setup_token: str = Field(
+        default="",
+        description="Fixed one-time bootstrap token for remote Setup Mode (env only).",
+    )
+
     database_path: str = Field(default="/data/pipeboard.db")
+    config_path: str = Field(
+        default="",
+        description="Path to the UI-managed config.json (defaults to next to DATABASE_PATH).",
+    )
     repo_filter_regex: str = Field(default=".*")
     log_level: str = Field(default="INFO")
 
@@ -219,10 +279,23 @@ class Settings(BaseSettings):
         "github_owner",
         "webhook_secret",
         "github_webhook_secret",
+        "dashboard_password_hash",
+        "setup_token",
+        "config_path",
     )
     @classmethod
     def _strip_whitespace(cls, value: str) -> str:
         return value.strip()
+
+    @field_validator("dashboard_password_hash")
+    @classmethod
+    def _validate_password_hash(cls, value: str) -> str:
+        if value:
+            # Imported here: app.security imports this module.
+            from app.security import parse_password_hash
+
+            parse_password_hash(value)
+        return value
 
     @field_validator(*_BLANK_MEANS_DEFAULT, mode="before")
     @classmethod
@@ -288,6 +361,18 @@ class Settings(BaseSettings):
             raise ValueError(f"Invalid REPO_FILTER_REGEX: {exc}") from exc
         return value
 
+    @field_validator("log_level")
+    @classmethod
+    def _validate_log_level(cls, value: str) -> str:
+        # Normalized to one spelling so config.json and the Settings form agree. Not
+        # getattr(logging, ...): that also resolves non-levels such as BASIC_FORMAT.
+        level = _LOG_LEVEL_ALIASES.get(value.strip().upper())
+        if level is None:
+            raise ValueError(
+                f"Invalid LOG_LEVEL {value.strip()!r}: expected one of {', '.join(LOG_LEVELS)}."
+            )
+        return level
+
     @field_validator("bitbucket_api_base", "github_api_base")
     @classmethod
     def _strip_trailing_slash(cls, value: str) -> str:
@@ -303,7 +388,28 @@ class Settings(BaseSettings):
         return self
 
     @model_validator(mode="after")
-    def _validate_providers(self) -> Settings:
+    def _validate_token_characters(self) -> Settings:
+        # PB-053: httpx sends header values as ASCII, so such a token would crash building
+        # the provider (a 500 on save, a traceback at boot) instead of failing validation.
+        # Invisible characters usually come from copy and paste. Never echo the token.
+        hint = (
+            "contains invalid characters. Tokens must contain only printable ASCII "
+            "characters (no invisible or smart-paste characters); re-copy it as plain text."
+        )
+        if self.github_enabled and not _is_header_safe(self.github_token):
+            raise ValueError(f"GITHUB_TOKEN {hint}")
+        # A Basic ``user:secret`` token is base64-encoded first, so only a token sent as is
+        # (Bearer, or Basic already encoded) is limited.
+        sent_as_is = self.bitbucket_auth_type == "bearer" or ":" not in self.bitbucket_token
+        if sent_as_is and not _is_header_safe(self.bitbucket_token):
+            raise ValueError(f"BITBUCKET_TOKEN {hint}")
+        return self
+
+    @model_validator(mode="after")
+    def _validate_providers(self, info: ValidationInfo) -> Settings:
+        # Setup Mode only tolerates *zero* providers; partial or contradictory provider
+        # settings still fail fast so a typo in the environment never looks like a fresh install.
+        allow_unconfigured = bool((info.context or {}).get("allow_unconfigured"))
         if bool(self.bitbucket_workspace) != bool(self.bitbucket_token):
             raise ValueError(
                 "Both BITBUCKET_WORKSPACE and BITBUCKET_TOKEN must be set "
@@ -318,6 +424,8 @@ class Settings(BaseSettings):
                     "GITHUB_ENABLED=true to use GitHub (or configure "
                     "BITBUCKET_WORKSPACE + BITBUCKET_TOKEN)."
                 )
+            if allow_unconfigured:
+                return self
             raise ValueError(
                 "At least one CI provider must be configured: set "
                 "BITBUCKET_WORKSPACE + BITBUCKET_TOKEN and/or "
@@ -364,9 +472,25 @@ class Settings(BaseSettings):
         return list(dict.fromkeys(hosts))
 
     @property
+    def is_configured(self) -> bool:
+        """Whether at least one CI provider is configured (False means Setup Mode)."""
+        return bool(self.enabled_providers)
+
+    @property
+    def is_loopback_only(self) -> bool:
+        """Whether PipeBoard only answers to loopback hosts and has no PUBLIC_ORIGIN.
+
+        Only then can Setup Mode skip the bootstrap token: TrustedHostMiddleware keeps any
+        non-loopback Host (LAN IP, DNS-rebinding domain) from reaching the setup routes.
+        """
+        if self.public_origin:
+            return False
+        return all(host in LOOPBACK_HOSTS for host in self.parsed_allowed_hosts)
+
+    @property
     def auth_enabled(self) -> bool:
         """Whether HTTP Basic Auth is enabled for dashboard routes."""
-        return bool(self.dashboard_password)
+        return bool(self.dashboard_password or self.dashboard_password_hash)
 
     def is_repo_in_scope(
         self,
@@ -403,3 +527,27 @@ class Settings(BaseSettings):
             encoded = base64.b64encode(self.bitbucket_token.encode("utf-8")).decode("ascii")
             return f"Basic {encoded}"
         return f"Basic {self.bitbucket_token}"
+
+
+class _MergedSettings(Settings):
+    """Settings validated from an explicit, already-merged mapping.
+
+    ``BaseSettings.__init__`` re-reads the process environment and ``.env`` and validates
+    without a validation context. Restoring ``BaseModel.__init__`` makes ``model_validate``
+    take exactly the given values and honor ``context`` (e.g. ``allow_unconfigured``).
+    """
+
+    __init__ = BaseModel.__init__  # type: ignore[assignment]
+
+
+def validate_merged_settings(
+    values: Mapping[str, Any], *, allow_unconfigured: bool = False
+) -> Settings:
+    """Validate merged config values without reading the environment or ``.env`` again.
+
+    With ``allow_unconfigured=True`` zero configured providers is accepted (Setup Mode);
+    partial or invalid provider settings are still rejected.
+    """
+    return _MergedSettings.model_validate(
+        dict(values), context={"allow_unconfigured": allow_unconfigured}
+    )

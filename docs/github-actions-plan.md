@@ -97,7 +97,7 @@ Implemented and verified (`ruff check app tests` + 25 passing tests):
   - `capabilities = ProviderCapabilities(supports_live_logs=False, supports_secured_vars=False, supports_adhoc_vars=False, supports_native_rerun=True, supports_default_pipeline=False)`
 - **HTTP Client Details:**
   - Base URL from `settings.github_api_base` (default `https://api.github.com`).
-  - Headers: `Authorization: Bearer <token>`, `Accept: application/vnd.github+json`, `X-GitHub-Api-Version: 2022-11-28`, `User-Agent: PipeBoard/0.1.0`.
+  - Headers: `Authorization: Bearer <token>`, `Accept: application/vnd.github+json`, `X-GitHub-Api-Version: 2022-11-28`, `User-Agent: PipeBoard/<version>`.
   - Pagination: parse RFC 5988 `Link` header for `rel="next"`, validating normalized `(scheme, hostname, effective_port)` and the configured API base path prefix (e.g. `/api/v3/` on GHES).
   - Rate limits: inspect HTTP `429`, HTTP `403` when `X-RateLimit-Remaining == "0"` or `Retry-After` is present, and secondary/abuse HTTP `403` bodies mentioning `"secondary rate limit"` or `"abuse detection"`; compute the full delay from `Retry-After` or `X-RateLimit-Reset - now` (capped at 86,400 s, 60 s fallback), invoke `on_rate_limit(delay)`, and fail fast with `ProviderRateLimitError` rather than sleeping inline beyond 5 s.
 - **Endpoints & Mapping:**
