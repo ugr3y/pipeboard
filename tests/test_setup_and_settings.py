@@ -635,6 +635,55 @@ async def test_settings_validation_error_changes_nothing(
         assert runtime.settings is before
 
 
+async def test_unsendable_token_characters_are_a_form_error_not_a_500(
+    data_dir: Path, bitbucket: Upstream, github: Upstream
+) -> None:
+    # PB-053: a pasted zero-width space or accented character used to crash building the
+    # provider (UnicodeEncodeError, bare 500). It is now a 422 and nothing is saved.
+    zwsp_token = "ghp_pasted\u200btoken"
+    async with _running(bitbucket, github) as (client, runtime):
+        resp = await client.post(
+            "/api/setup", data={**GITHUB_FORM, "github_token": zwsp_token}, headers=HTMX
+        )
+        assert resp.status_code == 422, resp.text
+        assert "GITHUB_TOKEN contains invalid characters" in resp.text
+        assert "ghp_pasted" not in resp.text
+        assert not runtime.is_configured
+        assert not (data_dir / "config.json").exists()
+
+        await _complete_setup(client, BITBUCKET_FORM)
+        before, stored = runtime.settings, _stored(data_dir)
+        resp = await client.post(
+            "/api/settings",
+            data={
+                **BITBUCKET_FORM,
+                "bitbucket_token": "bb-secret-t\u00f6ken",
+                "bitbucket_auth_type": "bearer",
+            },
+            headers=HTMX,
+        )
+        assert resp.status_code == 422, resp.text
+        assert "BITBUCKET_TOKEN contains invalid characters" in resp.text
+        assert "bb-secret-t" not in resp.text
+        assert runtime.settings is before
+        assert _stored(data_dir) == stored
+
+        # Test Connection reports the same error before probing anything.
+        sent = len(bitbucket.requests)
+        resp = await client.post(
+            "/api/settings/test?provider=bitbucket",
+            data={
+                **BITBUCKET_FORM,
+                "bitbucket_token": "bb-secret-t\u00f6ken",
+                "bitbucket_auth_type": "bearer",
+            },
+            headers=HTMX,
+        )
+        assert resp.status_code == 422, resp.text
+        assert "BITBUCKET_TOKEN contains invalid characters" in resp.text
+        assert len(bitbucket.requests) == sent
+
+
 async def test_read_only_mode_blocks_settings_changes(
     data_dir: Path, monkeypatch: pytest.MonkeyPatch, bitbucket: Upstream, github: Upstream
 ) -> None:

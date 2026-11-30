@@ -784,9 +784,12 @@ async def test_github_never_leaks_tokens_or_raw_body_across_statuses(status_code
 @pytest.mark.asyncio
 async def test_non_ascii_tokens_invalid_urls_and_unexpected_errors_return_results() -> None:
     # Zero-width space pasted into a Bearer token must return a safe ConnectionTestResult,
-    # never escape as UnicodeEncodeError.
+    # never escape as UnicodeEncodeError. Settings now rejects such tokens (PB-053), so
+    # model_copy() bypasses validation to keep this defence in depth covered.
     bb_zwsp = "bb-secret-token\u200b"
-    bb_settings = make_settings(bitbucket_token=bb_zwsp, bitbucket_auth_type="bearer")
+    bb_settings = make_settings(bitbucket_auth_type="bearer").model_copy(
+        update={"bitbucket_token": bb_zwsp}
+    )
     bb_res = await test_bitbucket_connection(bb_settings)
     assert bb_res.ok is False
     assert bb_res.provider == ProviderType.BITBUCKET
@@ -796,7 +799,7 @@ async def test_non_ascii_tokens_invalid_urls_and_unexpected_errors_return_result
     _assert_no_secrets_leaked(bb_res, bb_zwsp, "bb-secret-token")
 
     gh_zwsp = "ghp_secret_token\u200b"
-    gh_settings = _make_github_settings(github_token=gh_zwsp)
+    gh_settings = _make_github_settings().model_copy(update={"github_token": gh_zwsp})
     gh_res = await test_github_connection(gh_settings)
     assert gh_res.ok is False
     assert gh_res.provider == ProviderType.GITHUB

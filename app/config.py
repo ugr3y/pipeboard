@@ -88,6 +88,11 @@ _BLANK_MEANS_DEFAULT: tuple[str, ...] = (
 )
 
 
+def _is_header_safe(token: str) -> bool:
+    """Whether ``token`` can be sent verbatim in an HTTP header: printable ASCII only."""
+    return all(" " <= char <= "~" for char in token)
+
+
 def _validate_api_base(name: str, value: str, *, allow_insecure: bool) -> None:
     """Require an https:// (or opted-in http://) URL with a host and no credentials."""
     # Checked on the raw value, before anything echoes it: a scheme-less ``user:token@host``
@@ -380,6 +385,24 @@ class Settings(BaseSettings):
             "BITBUCKET_API_BASE", self.bitbucket_api_base, allow_insecure=allow_insecure
         )
         _validate_api_base("GITHUB_API_BASE", self.github_api_base, allow_insecure=allow_insecure)
+        return self
+
+    @model_validator(mode="after")
+    def _validate_token_characters(self) -> Settings:
+        # PB-053: httpx sends header values as ASCII, so such a token would crash building
+        # the provider (a 500 on save, a traceback at boot) instead of failing validation.
+        # Invisible characters usually come from copy and paste. Never echo the token.
+        hint = (
+            "contains invalid characters. Tokens must contain only printable ASCII "
+            "characters (no invisible or smart-paste characters); re-copy it as plain text."
+        )
+        if self.github_enabled and not _is_header_safe(self.github_token):
+            raise ValueError(f"GITHUB_TOKEN {hint}")
+        # A Basic ``user:secret`` token is base64-encoded first, so only a token sent as is
+        # (Bearer, or Basic already encoded) is limited.
+        sent_as_is = self.bitbucket_auth_type == "bearer" or ":" not in self.bitbucket_token
+        if sent_as_is and not _is_header_safe(self.bitbucket_token):
+            raise ValueError(f"BITBUCKET_TOKEN {hint}")
         return self
 
     @model_validator(mode="after")
