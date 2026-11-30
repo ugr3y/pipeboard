@@ -120,6 +120,8 @@ The next full review should move these findings to
 | PB-040 | The dispatch toast shows the workflow ID instead of its name | Routes / UI | Fixed (Batch 6, #5) |
 | PB-041 | The `PipelineRun` validator builds `github:<slug>` without the owner when `repo_key` is omitted | Models | Fixed (Batch 5, #4) |
 | PB-042 | `list_branches` / `probe_has_pipelines` silently cap pagination (400 branches) | GitHub provider | Fixed (Batch 5, #4) |
+| PB-047 | Idle `.htmx-indicator` spinner reserves extra left padding inside config Test Connection and Submit buttons | UI | Open |
+| PB-048 | Form-level validation error in `#config-form-error` stays visible while editing fields or running Test Connection | UI | Open |
 
 ### Documentation
 
@@ -1121,6 +1123,21 @@ The next full review should move these findings to
   `INFO` truncation notice when `max_pages` is hit with a remaining `next` link,
   and the caps are documented in `docs/github-actions-plan.md`. Regression test:
   `test_pagination_caps_log_truncation_notice`.*
+- **PB-047:** `app/templates/partials/config_form.html:143-147`, `:338-342` and
+  `app/templates/base.html:21-29`. Because `.htmx-indicator` hides via
+  `opacity: 0` rather than collapsing layout, the `h-4 w-4` spinner SVG plus
+  `gap-2` reserve ~24 px of empty space on the left of the **Test Bitbucket
+  connection**, **Test GitHub connection**, and **Save** buttons when idle.
+  Found during Phase 4 browser verification. Fix direction: collapse the
+  indicator when inactive (e.g. `hidden` / `display: none` until
+  `.htmx-request`, or position it without shifting idle button padding).
+- **PB-048:** `app/templates/partials/config_form.html:327-331` and
+  `app/static/pipeboard.js`. A form-level validation error rendered into
+  `#config-form-error` (for example after clicking Save with no provider enabled
+  on `/setup`) remains visible while the user enables a provider, edits fields,
+  or runs **Test Connection**, clearing only when Save is submitted again. Found
+  during Phase 4 browser verification. Fix direction: clear `#config-form-error`
+  when the user edits form inputs or toggles a provider section.
 
 ## Documentation details
 

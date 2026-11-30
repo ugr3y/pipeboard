@@ -39,6 +39,7 @@ PRD.md
 *implementation_plan*.md
 *.plan.md
 docs/specs/
+docs/browser-verification-report.md
 .agent/
 .agents/
 .antigravity/
