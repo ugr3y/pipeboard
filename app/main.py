@@ -17,6 +17,7 @@ from app import __version__
 from app.config import Settings
 from app.config_store import ConfigStore, read_env_overrides, resolve_merged_settings
 from app.routes.api import router as api_router
+from app.routes.config_routes import router as config_router
 from app.routes.ui import router as ui_router
 from app.runtime import PipeBoardRuntime, resolve_log_level, snapshot_from_settings
 from app.security import SECURITY_HEADERS, SecurityHeadersMiddleware
@@ -149,4 +150,5 @@ def create_app(
 
     app.include_router(ui_router)
     app.include_router(api_router)
+    app.include_router(config_router)
     return app

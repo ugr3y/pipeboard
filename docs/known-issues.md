@@ -108,6 +108,7 @@ The next full review should move these findings to
 | PB-036 | Expected API errors during the initial sync are logged as unexpected tracebacks | Poller | Fixed (Batch 2, c5ab15b) |
 | PB-043 | YAML 1.1 coercion corrupts Bitbucket variable defaults and allowed values | Bitbucket parser | Won't fix (matches Bitbucket's own YAML 1.1 parsing) |
 | PB-044 | A manual sync still running during a settings reload can write a stale `last_sync_error` | Runtime / Poller | Fixed (#14) |
+| PB-046 | `*_API_BASE` hostnames are not checked for invalid characters (`https://<b>x</b>` is accepted) | Config | Open |
 
 ### Nits
 
@@ -1026,6 +1027,21 @@ The next full review should move these findings to
   `test_stopped_poller_drops_sync_state_writes_and_refuses_syncs`,
   `test_reload_interrupts_manual_sync_without_stale_state`,
   `test_reload_clears_old_state_before_publishing`.
+
+### PB-046. `*_API_BASE` hostnames are not checked for invalid characters
+
+- **Location:** `app/config.py` (`_validate_api_base`).
+- **Problem:** The validator checks the scheme, that a host is present, the
+  port, credentials, whitespace and `?#;`, but not the characters in the
+  hostname. `https://<script>alert(1)</script>` passes: `urlparse` reads
+  `<script>alert(1)<` as the host. The value is harmless where it is used
+  today (Jinja autoescapes it in `/settings`, and requests to it fail as a
+  network error), but a typo such as `https://api.github.com\v3` is only
+  reported by the first sync instead of by validation.
+- **Found:** Writing the Phase 4 (`/setup` / `/settings`) escaping test.
+- **Fix direction:** Require the hostname to be a valid DNS name (IDNA-encodable
+  labels of `[A-Za-z0-9-]`) or an IP literal, and reject anything else with a
+  message that names the setting.
 
 ## Nit details
 

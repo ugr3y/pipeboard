@@ -350,12 +350,15 @@ class SetupTokenThrottle:
 
 
 async def require_writable(request: Request) -> None:
-    """FastAPI dependency blocking pipeline triggers when READ_ONLY_MODE is enabled."""
+    """FastAPI dependency blocking triggers and settings changes when READ_ONLY_MODE is on."""
     settings: Settings = request.app.state.settings
     if settings.read_only_mode:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="PipeBoard is running in read-only mode; triggering pipelines is disabled.",
+            detail=(
+                "PipeBoard is running in read-only mode; triggering pipelines and changing "
+                "settings are disabled."
+            ),
         )
 
 

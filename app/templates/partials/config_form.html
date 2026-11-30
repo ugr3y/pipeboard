@@ -1,0 +1,336 @@
+{#-
+  Shared Setup Wizard / Settings form. Secret inputs are always rendered empty: a blank
+  secret keeps the saved value. Fields managed by the environment are disabled (their
+  inputs are not submitted, and the server ignores them anyway).
+-#}
+{%- set input_cls = "w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder-slate-500 focus:border-sky-500 focus:outline-none disabled:cursor-not-allowed disabled:opacity-60" -%}
+{%- set card_cls = "rounded-xl border border-slate-800/80 bg-slate-900/50 p-5" -%}
+{%- set badge_env_cls = "rounded-md border border-slate-600/60 bg-slate-800/80 px-1.5 py-px text-[10px] font-medium text-slate-300" -%}
+{%- set badge_saved_cls = "rounded-md border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-px text-[10px] font-medium text-emerald-300" -%}
+{%- set secondary_btn_cls = "inline-flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-sm font-medium text-slate-200 transition hover:border-slate-600 hover:bg-slate-800 hover:text-white focus:outline-none focus:ring-2 focus:ring-sky-500/50 disabled:cursor-not-allowed disabled:opacity-60" -%}
+
+{%- macro field_label(name, label, f) -%}
+<div class="flex items-center justify-between gap-2">
+  <label for="cfg-{{ name }}" class="text-xs font-medium text-slate-300">
+    {{ label }}<span class="ml-1.5 font-mono text-[10px] font-normal text-slate-500">{{ name | upper }}</span>
+  </label>
+  {%- if f.locked %}
+  <span id="cfg-{{ name }}-env" class="{{ badge_env_cls }}" title="Set by an environment variable or .env, which overrides anything saved here." data-env-locked="{{ name }}">Managed by env</span>
+  {%- elif f.saved %}
+  <span id="cfg-{{ name }}-saved" class="{{ badge_saved_cls }}" data-saved="{{ name }}">Saved</span>
+  {%- endif %}
+</div>
+{%- endmacro -%}
+
+{%- macro described_by(name, f, help) -%}
+{%- set ids = [] -%}
+{%- if help %}{% set _ = ids.append("cfg-" ~ name ~ "-help") %}{% endif -%}
+{%- if f.locked %}{% set _ = ids.append("cfg-" ~ name ~ "-env") %}{% elif f.saved %}{% set _ = ids.append("cfg-" ~ name ~ "-saved") %}{% endif -%}
+{%- if ids %} aria-describedby="{{ ids | join(' ') }}"{% endif -%}
+{%- endmacro -%}
+
+{%- macro help_text(name, help) -%}
+{%- if help %}<p id="cfg-{{ name }}-help" class="mt-1 text-xs text-slate-500">{{ help }}</p>{% endif -%}
+{%- endmacro -%}
+
+{%- macro text_field(name, label, f, help="", type="text", placeholder="", inputmode="", min="") -%}
+<div>
+  {{ field_label(name, label, f) }}
+  <input
+    id="cfg-{{ name }}"
+    name="{{ name }}"
+    type="{{ type }}"
+    value="{{ f.value }}"
+    {%- if placeholder %} placeholder="{{ placeholder }}"{% endif %}
+    {%- if inputmode %} inputmode="{{ inputmode }}"{% endif %}
+    {%- if min %} min="{{ min }}"{% endif %}
+    autocomplete="off"
+    spellcheck="false"
+    {%- if f.locked %} disabled{% endif %}
+    {{- described_by(name, f, help) }}
+    class="mt-1.5 {{ input_cls }}"
+  />
+  {{ help_text(name, help) }}
+</div>
+{%- endmacro -%}
+
+{%- macro secret_field(name, label, f, help="", clearable=false, autocomplete="off") -%}
+<div>
+  {{ field_label(name, label, f) }}
+  <div class="mt-1.5 flex gap-2">
+    <input
+      id="cfg-{{ name }}"
+      name="{{ name }}"
+      type="password"
+      value=""
+      autocomplete="{{ autocomplete }}"
+      spellcheck="false"
+      {%- if f.locked %} placeholder="Managed by the environment" disabled{% elif f.saved %} placeholder="Saved · leave blank to keep"{% endif %}
+      {{- described_by(name, f, help) }}
+      class="min-w-0 flex-1 {{ input_cls }}"
+    />
+    <button
+      type="button"
+      aria-controls="cfg-{{ name }}"
+      aria-pressed="false"
+      aria-label="Show {{ label | lower }}"
+      onclick="PipeBoard.toggleSecretVisibility(this)"
+      {%- if f.locked %} disabled{% endif %}
+      class="w-16 shrink-0 rounded-lg border border-slate-700 bg-slate-900 px-2 text-xs font-medium text-slate-300 transition hover:bg-slate-800 hover:text-white focus:outline-none focus:ring-2 focus:ring-sky-500/50 disabled:cursor-not-allowed disabled:opacity-60"
+    >Show</button>
+  </div>
+  {%- if clearable and f.saved and not f.locked %}
+  <label class="mt-1.5 inline-flex cursor-pointer items-center gap-2 text-xs text-slate-400">
+    <input type="checkbox" name="{{ name }}_clear" value="on" class="h-3.5 w-3.5 rounded border-slate-600 bg-slate-950 text-rose-500 focus:ring-rose-500" />
+    Clear the saved {{ label | lower }}
+  </label>
+  {%- endif %}
+  {{ help_text(name, help) }}
+</div>
+{%- endmacro -%}
+
+{%- macro select_field(name, label, f, options, help="") -%}
+<div>
+  {{ field_label(name, label, f) }}
+  <select
+    id="cfg-{{ name }}"
+    name="{{ name }}"
+    {%- if f.locked %} disabled{% endif %}
+    {{- described_by(name, f, help) }}
+    class="mt-1.5 {{ input_cls }}"
+  >
+    {%- for value, text in options %}
+    <option value="{{ value }}"{% if value == f.value | string %} selected{% endif %}>{{ text }}</option>
+    {%- endfor %}
+  </select>
+  {{ help_text(name, help) }}
+</div>
+{%- endmacro -%}
+
+{%- macro provider_toggle(provider, name, value, on, locked, label) -%}
+<label class="inline-flex cursor-pointer items-center gap-2 text-sm font-medium text-slate-300">
+  <input
+    type="checkbox"
+    id="cfg-{{ name }}"
+    name="{{ name }}"
+    value="{{ value }}"
+    aria-controls="cfg-{{ provider }}-fields"
+    onchange="PipeBoard.toggleProviderSection(this)"
+    {%- if on %} checked{% endif %}
+    {%- if locked %} disabled{% endif %}
+    class="h-4 w-4 rounded border-slate-600 bg-slate-950 text-sky-500 focus:ring-sky-500"
+  />
+  Enable {{ label }}
+  {%- if locked %}<span class="{{ badge_env_cls }}" data-env-locked="{{ name }}">Managed by env</span>{% endif %}
+</label>
+{%- endmacro -%}
+
+{%- macro test_connection(provider, label) -%}
+{%- if not read_only %}
+<div class="flex flex-wrap items-center gap-3 border-t border-slate-800/80 pt-4">
+  <button
+    type="button"
+    hx-post="{{ test_url }}?provider={{ provider }}"
+    hx-include="closest form"
+    hx-target="#{{ provider }}-test-result"
+    hx-swap="innerHTML"
+    hx-disabled-elt="this"
+    hx-indicator="#{{ provider }}-test-spinner"
+    class="{{ secondary_btn_cls }}"
+  >
+    <svg id="{{ provider }}-test-spinner" class="htmx-indicator h-4 w-4 animate-spin text-sky-400" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="3" class="opacity-25"></circle>
+      <path d="M21 12a9 9 0 0 0-9-9" stroke="currentColor" stroke-width="3" stroke-linecap="round"></path>
+    </svg>
+    Test {{ label }} connection
+  </button>
+  <span class="text-xs text-slate-500">Read-only check; nothing is saved.</span>
+</div>
+<div id="{{ provider }}-test-result" aria-live="polite" data-test-result-slot></div>
+{%- endif %}
+{%- endmacro -%}
+
+<form
+  id="config-form"
+  method="post"
+  action="{{ submit_url }}"
+  hx-post="{{ submit_url }}"
+  hx-target="#config-form-error"
+  hx-swap="innerHTML"
+  hx-disabled-elt="find button[type='submit']"
+  hx-indicator="#config-submit-spinner"
+  novalidate
+  data-config-mode="{{ mode }}"
+>
+  <fieldset class="min-w-0 space-y-5"{% if read_only %} disabled{% endif %}>
+    <legend class="sr-only">{% if mode == "setup" %}PipeBoard setup{% else %}PipeBoard settings{% endif %}</legend>
+
+    {%- if requires_setup_token %}
+    <!-- Setup token (non-loopback Setup Mode) -->
+    <section class="rounded-xl border border-amber-500/30 bg-amber-500/5 p-5" aria-labelledby="cfg-setup-token-heading">
+      <h2 id="cfg-setup-token-heading" class="text-base font-semibold text-white">Setup token</h2>
+      <p id="cfg-setup_token-help" class="mt-1 text-sm text-amber-100/80">
+        PipeBoard is reachable from other hosts, so setup needs a one-time token.
+        {% if setup_token_from_env -%}
+        Enter the <code class="font-mono text-amber-200">SETUP_TOKEN</code> configured in the environment.
+        {%- else -%}
+        Copy it from the container logs, e.g. <code class="font-mono text-amber-200">docker logs pipeboard</code>.
+        {%- endif %}
+      </p>
+      <label for="cfg-setup_token" class="mt-3 block text-xs font-medium text-slate-300">Token</label>
+      <input
+        id="cfg-setup_token"
+        name="setup_token"
+        type="password"
+        autocomplete="off"
+        spellcheck="false"
+        required
+        aria-describedby="cfg-setup_token-help"
+        class="mt-1.5 {{ input_cls }}"
+      />
+    </section>
+    {%- endif %}
+
+    <!-- Bitbucket Cloud -->
+    <section class="{{ card_cls }}" aria-labelledby="cfg-bitbucket-heading">
+      <div class="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h2 id="cfg-bitbucket-heading" class="flex items-center gap-2 text-base font-semibold text-white">
+            <span class="h-2 w-2 rounded-full bg-blue-400" aria-hidden="true"></span>Bitbucket Cloud
+          </h2>
+          <p class="mt-0.5 text-xs text-slate-400">Pipelines for every repository in one workspace.</p>
+        </div>
+        {{ provider_toggle("bitbucket", "bitbucket_enabled", "on", bitbucket_on, bitbucket_toggle_locked, "Bitbucket") }}
+      </div>
+      <fieldset id="cfg-bitbucket-fields" class="mt-4 min-w-0 space-y-4 disabled:opacity-50"{% if not bitbucket_on %} disabled{% endif %}>
+        <legend class="sr-only">Bitbucket Cloud connection</legend>
+        <div class="grid gap-4 sm:grid-cols-2">
+          {{ text_field("bitbucket_workspace", "Workspace", fields.bitbucket_workspace, help="The slug in bitbucket.org/<workspace>.", placeholder="acme") }}
+          {{ select_field("bitbucket_auth_type", "Auth type", fields.bitbucket_auth_type, [("basic", "Atlassian API token (all plans)"), ("bearer", "Workspace access token (Premium)")]) }}
+        </div>
+        {{ secret_field("bitbucket_token", "Bitbucket token", fields.bitbucket_token, help="API token as email:api_token, or a workspace access token. Needs read:repository and read:pipeline scopes (plus write:pipeline to trigger runs).") }}
+        <details>
+          <summary class="cursor-pointer text-xs font-medium text-slate-400 hover:text-slate-200">Advanced</summary>
+          <div class="mt-3">
+            {{ text_field("bitbucket_api_base", "API base URL", fields.bitbucket_api_base, inputmode="url", help="Leave as is for bitbucket.org.") }}
+          </div>
+        </details>
+        {{ test_connection("bitbucket", "Bitbucket") }}
+      </fieldset>
+    </section>
+
+    <!-- GitHub Actions -->
+    <section class="{{ card_cls }}" aria-labelledby="cfg-github-heading">
+      <div class="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h2 id="cfg-github-heading" class="flex items-center gap-2 text-base font-semibold text-white">
+            <span class="h-2 w-2 rounded-full bg-violet-400" aria-hidden="true"></span>GitHub Actions
+          </h2>
+          <p class="mt-0.5 text-xs text-slate-400">Workflows for an organization, a user, or everything the token can read.</p>
+        </div>
+        {{ provider_toggle("github", "github_enabled", "true", github_on, github_toggle_locked, "GitHub") }}
+      </div>
+      <fieldset id="cfg-github-fields" class="mt-4 min-w-0 space-y-4 disabled:opacity-50"{% if not github_on %} disabled{% endif %}>
+        <legend class="sr-only">GitHub Actions connection</legend>
+        <div class="grid gap-4 sm:grid-cols-2">
+          {{ text_field("github_owner", "Owner", fields.github_owner, help="Optional org or user login. Blank shows every repository the token can access.", placeholder="octo-org") }}
+          {{ select_field("github_owner_type", "Owner type", fields.github_owner_type, [("auto", "Detect automatically"), ("org", "Organization"), ("user", "User")]) }}
+        </div>
+        {{ secret_field("github_token", "GitHub token", fields.github_token, help="Fine-grained PAT with Actions (read; write to trigger), Contents (read) and Metadata (read), or a classic PAT with the repo scope.") }}
+        <details>
+          <summary class="cursor-pointer text-xs font-medium text-slate-400 hover:text-slate-200">Advanced</summary>
+          <div class="mt-3">
+            {{ text_field("github_api_base", "API base URL", fields.github_api_base, inputmode="url", help="Change for GitHub Enterprise Server, e.g. https://github.example.com/api/v3.") }}
+          </div>
+        </details>
+        {{ test_connection("github", "GitHub") }}
+      </fieldset>
+    </section>
+
+    <!-- Security -->
+    <section class="{{ card_cls }}" aria-labelledby="cfg-security-heading">
+      <h2 id="cfg-security-heading" class="text-base font-semibold text-white">Security</h2>
+      <p class="mt-0.5 text-xs text-slate-400">HTTP Basic Auth for the dashboard, its API and this page.</p>
+      {%- if open_network and not auth_enabled %}
+      <div class="mt-4 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200" data-open-network-warning>
+        PipeBoard accepts connections from hosts other than localhost (<code class="font-mono">ALLOWED_HOSTS</code> / <code class="font-mono">PUBLIC_ORIGIN</code>).
+        Set a dashboard password so the dashboard and Settings are not open to anyone who can reach it.
+      </div>
+      {%- endif %}
+      <div class="mt-4 grid gap-4 sm:grid-cols-2">
+        {{ text_field("dashboard_username", "Username", fields.dashboard_username) }}
+        {{ secret_field("dashboard_password", "Dashboard password", fields.dashboard_password, help="Stored only as a salted scrypt hash. After saving, your browser asks for these credentials.", clearable=true, autocomplete="new-password") }}
+      </div>
+
+      <div class="mt-5 flex items-start gap-3">
+        <input
+          id="cfg-read_only_mode"
+          name="read_only_mode"
+          type="checkbox"
+          value="true"
+          {%- if fields.read_only_mode.value %} checked{% endif %}
+          {%- if fields.read_only_mode.locked %} disabled{% endif %}
+          {{- described_by("read_only_mode", fields.read_only_mode, "read-only") }}
+          class="mt-0.5 h-4 w-4 rounded border-slate-600 bg-slate-950 text-amber-500 focus:ring-amber-500 disabled:opacity-60"
+        />
+        <div class="min-w-0 flex-1">
+          {{ field_label("read_only_mode", "Read-only mode", fields.read_only_mode) }}
+          <p id="cfg-read_only_mode-help" class="mt-1 text-xs text-slate-500">
+            Disables triggering and re-running pipelines.
+            <span class="text-amber-300/90">It also locks this page:</span> to turn it off later, set
+            <code class="font-mono">READ_ONLY_MODE=false</code> in the environment (or remove
+            <code class="font-mono">read_only_mode</code> from config.json) and restart.
+          </p>
+        </div>
+      </div>
+
+      <details class="mt-5">
+        <summary class="cursor-pointer text-xs font-medium text-slate-400 hover:text-slate-200">Webhook secrets</summary>
+        <div class="mt-3 grid gap-4 sm:grid-cols-2">
+          {{ secret_field("webhook_secret", "Webhook secret", fields.webhook_secret, help="HMAC secret for Bitbucket (and GitHub, unless set separately) webhooks.", clearable=true) }}
+          {{ secret_field("github_webhook_secret", "GitHub webhook secret", fields.github_webhook_secret, help="Optional; overrides the webhook secret for GitHub.", clearable=true) }}
+        </div>
+      </details>
+    </section>
+
+    <!-- Polling & filtering -->
+    <section class="{{ card_cls }}" aria-labelledby="cfg-polling-heading">
+      <h2 id="cfg-polling-heading" class="text-base font-semibold text-white">Polling &amp; filtering</h2>
+      <div class="mt-4 grid gap-4 sm:grid-cols-2">
+        {{ text_field("poll_interval_active", "Active poll interval (s)", fields.poll_interval_active, type="number", inputmode="numeric", min="5", help="Repositories with running builds. Minimum 5.") }}
+        {{ text_field("poll_interval_idle", "Idle poll interval (s)", fields.poll_interval_idle, type="number", inputmode="numeric", min="15", help="Idle repositories and discovery. Minimum 15.") }}
+        {{ text_field("repo_filter_regex", "Repository filter", fields.repo_filter_regex, help="Regular expression matched against repository names. .* shows all.") }}
+        {%- set level_options = [] %}{% for level in log_levels %}{% set _ = level_options.append((level, level)) %}{% endfor %}
+        {{ select_field("log_level", "Log level", fields.log_level, level_options) }}
+      </div>
+    </section>
+
+    {%- if any_locked %}
+    <p class="text-xs text-slate-500">
+      Fields marked <span class="{{ badge_env_cls }}">Managed by env</span> come from environment variables or <code class="font-mono">.env</code>, which always override values saved here.
+    </p>
+    {%- endif %}
+  </fieldset>
+
+  <div class="mt-5 space-y-4">
+    <div id="config-form-error" aria-live="polite" class="empty:hidden">
+      {%- if notice -%}
+      <div role="status" data-config-notice class="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-sm text-emerald-200">{{ notice }}</div>
+      {%- endif -%}
+    </div>
+    {%- if not read_only %}
+    <div class="flex justify-end">
+      <button
+        type="submit"
+        class="inline-flex items-center gap-2 rounded-lg bg-sky-600 px-4 py-2 text-sm font-semibold text-white shadow-lg shadow-sky-950/40 transition hover:bg-sky-500 focus:outline-none focus:ring-2 focus:ring-sky-400/60 disabled:cursor-not-allowed disabled:opacity-60"
+      >
+        <svg id="config-submit-spinner" class="htmx-indicator h-4 w-4 animate-spin" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="3" class="opacity-25"></circle>
+          <path d="M21 12a9 9 0 0 0-9-9" stroke="currentColor" stroke-width="3" stroke-linecap="round"></path>
+        </svg>
+        {% if mode == "setup" %}Save &amp; start PipeBoard{% else %}Save changes{% endif %}
+      </button>
+    </div>
+    {%- endif %}
+  </div>
+</form>

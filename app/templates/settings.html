@@ -1,0 +1,52 @@
+{% extends "base.html" %}
+{% from "partials/_macros.html" import brand_logo %}
+
+{% block title %}PipeBoard · Settings{% endblock %}
+
+{% block content %}
+<div class="mx-auto flex min-h-screen max-w-3xl flex-col px-4 py-6 sm:px-6">
+  <header class="flex flex-col gap-4 border-b border-slate-800/80 pb-5 sm:flex-row sm:items-center sm:justify-between">
+    <div class="flex items-center gap-3.5">
+      {{ brand_logo() }}
+      <div>
+        <h1 class="text-xl font-semibold tracking-tight text-white">Settings</h1>
+        <p class="mt-0.5 text-xs text-slate-400">Changes apply immediately, without restarting PipeBoard.</p>
+      </div>
+    </div>
+    <a
+      href="/"
+      class="inline-flex items-center gap-2 self-start rounded-lg border border-slate-700 bg-slate-900 px-3.5 py-2 text-sm font-medium text-slate-200 transition hover:border-slate-600 hover:bg-slate-800 hover:text-white focus:outline-none focus:ring-2 focus:ring-sky-500/50 sm:self-auto"
+    >
+      <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+        <path stroke-linecap="round" stroke-linejoin="round" d="M10.5 19.5 3 12m0 0 7.5-7.5M3 12h18" />
+      </svg>
+      Back to dashboard
+    </a>
+  </header>
+
+  {% if read_only %}
+  <div role="status" data-read-only-banner class="mt-5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-sm text-amber-200">
+    <span class="font-semibold">Read-only mode is on.</span>
+    Settings can be viewed but not changed. To edit them, set <code class="font-mono">READ_ONLY_MODE=false</code>
+    in the environment (or remove <code class="font-mono">read_only_mode</code> from config.json) and restart PipeBoard.
+  </div>
+  {% endif %}
+
+  <main class="mt-5 flex-1 space-y-5">
+    {% include "partials/config_form.html" %}
+
+    <section class="rounded-xl border border-slate-800/80 bg-slate-900/50 p-5" aria-labelledby="runtime-env-heading">
+      <h2 id="runtime-env-heading" class="text-base font-semibold text-white">Runtime environment</h2>
+      <p class="mt-0.5 text-xs text-slate-400">Deployment settings. They can only be changed through environment variables.</p>
+      <dl class="mt-4 divide-y divide-slate-800/80 text-sm">
+        {% for name, value in runtime_environment %}
+        <div class="flex flex-col gap-1 py-2.5 sm:flex-row sm:items-baseline sm:gap-4">
+          <dt class="w-40 shrink-0 font-mono text-xs text-slate-400">{{ name }}</dt>
+          <dd class="min-w-0 break-all font-mono text-xs text-slate-200" data-runtime-env="{{ name }}">{{ value }}</dd>
+        </div>
+        {% endfor %}
+      </dl>
+    </section>
+  </main>
+</div>
+{% endblock %}

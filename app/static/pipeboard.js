@@ -346,6 +346,29 @@
     }
   }
 
+  /** Enable or disable a Setup/Settings provider card when its "Enable" box changes. */
+  function toggleProviderSection(checkbox) {
+    const section = document.getElementById(checkbox.getAttribute("aria-controls") || "");
+    if (!section) return;
+    section.disabled = !checkbox.checked;
+    if (!checkbox.checked) {
+      // A stale "Connected" result must not suggest the disabled provider is configured.
+      section.querySelectorAll("[data-test-result-slot]").forEach((slot) => {
+        slot.innerHTML = "";
+      });
+    }
+  }
+
+  /** Show or hide the secret input named by the button's aria-controls. */
+  function toggleSecretVisibility(button) {
+    const input = document.getElementById(button.getAttribute("aria-controls") || "");
+    if (!input) return;
+    const reveal = input.type === "password";
+    input.type = reveal ? "text" : "password";
+    button.textContent = reveal ? "Hide" : "Show";
+    button.setAttribute("aria-pressed", reveal ? "true" : "false");
+  }
+
   function setStatusFilter(value) {
     setPillFilter("filter-status-input", "data-status-pill", value);
   }
@@ -363,6 +386,8 @@
     setStatusFilter,
     setProviderFilter,
     showToast,
+    toggleProviderSection,
+    toggleSecretVisibility,
   };
 
   document.body.addEventListener("htmx:afterSwap", (event) => {
@@ -377,14 +402,22 @@
     }
   });
 
-  // htmx 2 does not swap 4xx/5xx responses by default. Trigger failures return an
-  // escaped HTML fragment meant for the modal's error slot, so let those swap in.
+  // htmx 2 does not swap 4xx/5xx responses by default. Trigger failures and Setup/Settings
+  // errors return an escaped HTML fragment meant for these slots, so let those swap in
+  // (JSON errors, e.g. CSRF or auth failures, still become a toast).
+  const ERROR_FRAGMENT_TARGETS = new Set([
+    "trigger-form-error",
+    "config-form-error",
+    "bitbucket-test-result",
+    "github-test-result",
+  ]);
+
   document.body.addEventListener("htmx:beforeSwap", (event) => {
     const detail = event.detail || {};
     const xhr = detail.xhr;
     if (!xhr || xhr.status < 400) return;
     const contentType = xhr.getResponseHeader("Content-Type") || "";
-    if (detail.target?.id === "trigger-form-error" && contentType.includes("text/html")) {
+    if (ERROR_FRAGMENT_TARGETS.has(detail.target?.id) && contentType.includes("text/html")) {
       detail.shouldSwap = true;
       detail.isError = false;
     }

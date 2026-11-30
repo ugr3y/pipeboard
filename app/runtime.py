@@ -32,6 +32,11 @@ from app.models import ProviderType
 from app.poller import PipelinePoller
 from app.providers.base import CIProvider
 from app.providers.bitbucket import BitbucketProvider
+from app.providers.connection_test import (
+    ConnectionTestResult,
+    test_bitbucket_connection,
+    test_github_connection,
+)
 from app.providers.github import GitHubProvider
 from app.security import SetupTokenThrottle, clear_password_cache, hash_dashboard_password
 
@@ -164,6 +169,26 @@ class PipeBoardRuntime:
     def stored_config(self) -> dict[str, Any]:
         """A copy of the UI-managed values (what config.json holds)."""
         return dict(self._stored)
+
+    async def preview_ui_config(
+        self, updates: Mapping[str, Any], *, clear: Collection[str] = ()
+    ) -> dict[str, Any]:
+        """Return the merged values ``apply_ui_config`` would validate, without saving.
+
+        Used by "Test Connection" so a blank secret input tests the saved secret. The
+        dashboard password is ignored here (hashing it is slow and nothing needs it).
+        """
+        updates = {k: v for k, v in updates.items() if k != "dashboard_password"}
+        stored, _ = await self._next_stored_config(updates, clear)
+        return merge_config_values(self.env_snapshot, stored)
+
+    async def test_connection(
+        self, provider: ProviderType, settings: Settings
+    ) -> ConnectionTestResult:
+        """Run the read-only connection probe for ``provider`` (with any test transport)."""
+        if provider == ProviderType.BITBUCKET:
+            return await test_bitbucket_connection(settings, transport=self._bitbucket_transport)
+        return await test_github_connection(settings, transport=self._github_transport)
 
     # ------------------------------------------------------------------
     # Lifecycle

@@ -1,0 +1,15 @@
+{#- Validation, setup-token and save errors for the Setup/Settings form. Autoescaped. -#}
+<div
+  role="alert"
+  data-config-error
+  class="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-sm text-rose-200"
+>
+  {% if errors | length == 1 %}
+  <p>{{ errors[0] }}</p>
+  {% else %}
+  <p class="font-medium">Please fix the following:</p>
+  <ul class="mt-1 list-disc space-y-0.5 pl-5">
+    {% for error in errors %}<li>{{ error }}</li>{% endfor %}
+  </ul>
+  {% endif %}
+</div>
