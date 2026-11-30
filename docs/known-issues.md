@@ -1021,6 +1021,7 @@ The next full review should move these findings to
     the new poller wrote.
 
   Regression tests: `test_stop_cancels_in_flight_manual_sync_and_resets_is_syncing`,
+  `test_stop_during_is_syncing_write_still_resets_it`,
   `test_cancelling_the_caller_still_cancels_the_manual_sync`,
   `test_stopped_poller_drops_sync_state_writes_and_refuses_syncs`,
   `test_reload_interrupts_manual_sync_without_stale_state`,

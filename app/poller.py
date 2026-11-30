@@ -1119,8 +1119,10 @@ class PipelinePoller:
             return {"discovered": 0, "refreshed": 0}
 
         async with self._sync_lock:
-            await self.db.set_state("is_syncing", "true")
             try:
+                # Inside the try: the write can commit even when its await is cancelled
+                # (stop() during the write), and the finally must still reset it.
+                await self.db.set_state("is_syncing", "true")
                 total_discovered = 0
                 total_refreshed = 0
                 discovery_errors: list[tuple[ProviderType, ProviderAPIError]] = []

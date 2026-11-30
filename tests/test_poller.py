@@ -2213,3 +2213,34 @@ async def test_stopped_poller_drops_sync_state_writes_and_refuses_syncs(db: Data
         await poller._safe_set_state("last_full_sync", "2026-01-02T00:00:00+00:00")
         assert await db.get_state("last_full_sync") == "2026-01-02T00:00:00+00:00"
         await poller.stop()
+
+
+@pytest.mark.asyncio
+async def test_stop_during_is_syncing_write_still_resets_it(
+    db: Database, monkeypatch: pytest.MonkeyPatch
+):
+    """The "true" write can land in SQLite after its await was cancelled; reset it anyway."""
+    from app.poller import SyncInterruptedError
+
+    original_set_state = db.set_state
+    written, never = asyncio.Event(), asyncio.Event()
+
+    async def set_state_then_hang(key: str, value: str | None) -> None:
+        await original_set_state(key, value)
+        if (key, value) == ("is_syncing", "true"):
+            written.set()  # committed, but the caller's await has not returned yet
+            await never.wait()
+
+    monkeypatch.setattr(db, "set_state", set_state_then_hang)
+    settings = make_settings()
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, json={"values": []}))
+    async with BitbucketProvider(settings, transport=transport, max_retries=0) as bb:
+        poller = PipelinePoller(settings, db, {ProviderType.BITBUCKET: bb})
+        manual_sync = asyncio.create_task(poller.sync_all())
+        await asyncio.wait_for(written.wait(), timeout=2.0)
+        assert await db.get_state("is_syncing") == "true"
+
+        await asyncio.wait_for(poller.stop(), timeout=2.0)
+        with pytest.raises(SyncInterruptedError):
+            await manual_sync
+    assert await db.get_state("is_syncing") == "false"
