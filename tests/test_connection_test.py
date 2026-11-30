@@ -860,6 +860,7 @@ async def test_success_details_note_pipeline_and_actions_scopes_checked_on_sync(
     assert bb_res.details is not None
     assert "1 repository" in bb_res.details
     assert "read:pipeline:bitbucket" in bb_res.details
+    assert "aren't checked here" in bb_res.details
     assert "sync" in bb_res.details.lower()
 
     gh_org_res = await test_github_connection(
@@ -872,4 +873,5 @@ async def test_success_details_note_pipeline_and_actions_scopes_checked_on_sync(
     assert gh_org_res.details is not None
     assert "Actions" in gh_org_res.details
     assert "SSO" in gh_org_res.details
+    assert "aren't checked here" in gh_org_res.details
     assert "sync" in gh_org_res.details.lower()

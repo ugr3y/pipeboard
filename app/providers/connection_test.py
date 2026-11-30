@@ -363,7 +363,8 @@ async def test_bitbucket_connection(
             details=(
                 "Authentication succeeded, though 0 repositories are visible. Confirm the "
                 "workspace has repositories and that the token has repository and pipeline "
-                "read scopes (pipeline permissions are verified during sync)."
+                "read scopes (pipeline permissions aren't checked here; the first sync will "
+                "report them if missing)."
             ),
         )
 
@@ -372,12 +373,14 @@ async def test_bitbucket_connection(
         noun = "repository" if size == 1 else "repositories"
         details = (
             f"Repository access verified ({size} {noun} visible in workspace). "
-            "Pipeline read permissions ('read:pipeline:bitbucket') are verified during sync."
+            "Pipeline read permissions ('read:pipeline:bitbucket') aren't checked here; "
+            "the first sync will report them if missing."
         )
     else:
         details = (
             "Repository access verified (at least 1 repository visible). "
-            "Pipeline read permissions ('read:pipeline:bitbucket') are verified during sync."
+            "Pipeline read permissions ('read:pipeline:bitbucket') aren't checked here; "
+            "the first sync will report them if missing."
         )
     return ConnectionTestResult(
         ok=True,
@@ -588,7 +591,7 @@ async def test_github_connection(
             message="Connected to GitHub Actions.",
             details=(
                 "Token authentication and repository listing verified. Actions read "
-                "permissions are verified during sync."
+                "permissions aren't checked here; the first sync will report them if missing."
             ),
         )
 
@@ -603,8 +606,8 @@ async def test_github_connection(
         else:
             details = (
                 "Authentication succeeded, though 0 public repositories were returned. "
-                "Private repositories owned by the authenticated user and Actions read "
-                "permissions are verified during sync."
+                "Private user repositories and Actions read permissions aren't checked here; "
+                "the first sync will discover private repos and report missing scopes."
             )
         return ConnectionTestResult(
             ok=True,
@@ -616,11 +619,13 @@ async def test_github_connection(
     if effective_owner_type == "org":
         details = (
             "Repository listing verified. Actions read permissions and SAML SSO access "
-            "for private organization repositories are verified during sync."
+            "for private organization repositories aren't checked here; the first sync "
+            "will report them if missing."
         )
     else:
         details = (
-            "Repository listing verified. Actions read permissions are verified during sync."
+            "Repository listing verified. Actions read permissions aren't checked here; "
+            "the first sync will report them if missing."
         )
     return ConnectionTestResult(
         ok=True,
