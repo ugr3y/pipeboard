@@ -215,7 +215,7 @@ flowchart LR
 - **Read-only banner** sits inside `#config-form`, so it appears as soon as a Settings save turns `READ_ONLY_MODE` on. Provider toggles use `autocomplete="off"` and are re-synced with their sections on `pageshow` (browser form restoration). Show/Hide buttons keep `aria-label` in step with their visible text.
 - **Test Connection validates only the tested provider's fields** (plus `ALLOW_INSECURE_API_BASE`), merged through `PipeBoardRuntime.preview_ui_config()` (blank secrets resolve to the saved value; the password is never hashed). It runs through `PipeBoardRuntime.test_connection()`, which uses the runtime's injected test transports.
 - **`require_writable`**'s `403` message now covers settings as well as pipeline triggers.
-- **Follow-up:** PB-046 (`*_API_BASE` hostnames are not checked for invalid characters) was found while writing the escaping tests; it predates this phase.
+- **Follow-up:** `PB-046` (`*_API_BASE` hostnames not checked for invalid characters; predates this phase) and Phase 4 browser-check UI nits `PB-047` / `PB-048` are tracked in `docs/known-issues.md` and scheduled for Phase 5 below.
 
 ### Exit Criteria
 - [x] `ruff check app tests scripts` passes.
@@ -238,6 +238,10 @@ flowchart LR
   - Add a zero-env **Setup Mode** smoke check: wait for `/health` (`status == "ok"`, `mode == "setup"`, `providers == []`), verify `GET /` redirects `303 -> /setup`, and verify `GET /setup` + `/static/app.css` + `/static/vendor/htmx.min.js` all return `200`.
 - [ ] **`tests/test_integration.py`**
   - Add an end-to-end plug-and-play lifecycle test: boot unconfigured app → complete `/setup` with `MockTransport` + password → verify initial sync populates dashboard behind Basic Auth → shut down and boot a second app against the same `/data` directory → verify immediate Running Mode + Basic Auth + `/settings` update.
+- [ ] **Open follow-ups (`docs/known-issues.md`: `PB-046`, `PB-047`, `PB-048`)**
+  - `PB-046` (`app/config.py`): validate `*_API_BASE` hostnames as DNS names (IDNA-encodable `[A-Za-z0-9-]` labels) or IP literals, rejecting invalid characters with a message naming the setting.
+  - `PB-047` (`app/templates/partials/config_form.html`, `app/templates/base.html`, `app/static/input.css`): collapse idle `.htmx-indicator` spinners inside config Test Connection and Submit buttons so they don't reserve extra left padding (keep `base.html` and `input.css` in sync for dev and Docker builds).
+  - `PB-048` (`app/templates/partials/config_form.html`, `app/static/pipeboard.js`): clear stale `#config-form-error` alerts when the user edits form inputs or toggles a provider section.
 - [ ] **`README.md`**
   - Lead **Quick Start** with the 1-command plug-and-play `docker run` flow (`-v pipeboard_data:/data`, open `http://localhost:8000`, configure in browser).
   - Keep the headless `.env` / environment-variable workflow documented immediately below, explaining precedence (**Env > `.env` > `/data/config.json`**).
