@@ -33,7 +33,7 @@ findings are kept under [Resolved history](#resolved-history).
 |---|---|
 | **Date** | 2026-11-30 |
 | **Code** | `main` at `ca9686b` (PR #5 merged) |
-| **Findings** | All 54 closed: 52 fixed across Batches 1–6, 2 won't fix (PB-035, PB-043). No open items. |
+| **Findings** | 56 findings: 55 closed (53 fixed across Batches 1–6 and the Phase 2 follow-ups, 2 won't fix: PB-035, PB-043), 1 open (PB-044, P3). |
 | **Batches** | Batch 1: `b782f86` · Batch 2: `c5ab15b` · Batch 3: PR #2 · Batch 4: PR #3 · Batch 5: PR #4 · Batch 6: PR #5 |
 | **Tests** | `.venv/bin/pytest -q`: **308 passed** |
 | **Lint** | `.venv/bin/ruff check app tests`: 0 errors |
@@ -81,6 +81,7 @@ The next full review should move these findings to
 | PB-015 | A `GITHUB_TOKEN` in the host environment silently enables GitHub on upgrade | Config / Security | Fixed (Batch 4, #3) |
 | PB-016 ✔︎ | Non-ASCII Basic Auth credentials or signature headers return 500 | Security | Fixed (Batch 3, #2) |
 | PB-017 ✔︎ | Empty values for a disabled provider's variables fail startup | Config | Fixed (Batch 4, #3) |
+| PB-045 ✔︎ | `LOG_LEVEL` is not validated: `basic_format` crashes a live reload, and `" debug "` silently becomes `INFO` | Config / Runtime | Fixed (Phase 2 follow-ups) |
 
 ### P3
 
@@ -106,6 +107,7 @@ The next full review should move these findings to
 | PB-035 | Empty optional inputs override workflow defaults on dispatch | GitHub provider | Won't fix (UI prefills workflow defaults) |
 | PB-036 | Expected API errors during the initial sync are logged as unexpected tracebacks | Poller | Fixed (Batch 2, c5ab15b) |
 | PB-043 | YAML 1.1 coercion corrupts Bitbucket variable defaults and allowed values | Bitbucket parser | Won't fix (matches Bitbucket's own YAML 1.1 parsing) |
+| PB-044 | A manual sync still running during a settings reload can write a stale `last_sync_error` | Runtime / Poller | Open |
 
 ### Nits
 
@@ -557,6 +559,34 @@ The next full review should move these findings to
   `test_empty_disabled_provider_variables_start_cleanly`,
   `test_blank_github_enabled_is_false`.
 
+### PB-045. `LOG_LEVEL` is not validated
+
+- **Location:** `app/config.py` (`Settings.log_level`), used by
+  `app/main.py` (`_configure_logging`) and `app/runtime.py` (reload).
+- **Problem:** `Settings.log_level` accepted any string and was not trimmed.
+  The level was looked up with `getattr(logging, value.upper())`, which also
+  resolves attributes that are not levels:
+  - `LOG_LEVEL=basic_format` resolves to `logging.BASIC_FORMAT` (a format
+    string), and `setLevel()` raises `ValueError`. During a `/settings` reload
+    this happened after `config.json` was saved and before the old providers
+    were closed and the new poller started. Boot then failed with the same
+    error.
+  - `LOG_LEVEL=" debug "` silently fell back to `INFO`.
+- **Found:** Review of PR #11 (plug-and-play Phase 2). `f84dc29` stopped the
+  crash with `resolve_log_level()` (stdlib level names, `INFO` fallback), but
+  invalid values were still accepted and saved.
+- **Resolution (Phase 2 follow-ups):** `Settings` now validates `LOG_LEVEL`
+  case-insensitively, trims it and stores the canonical name (`DEBUG`, `INFO`,
+  `WARNING`, `ERROR`, `CRITICAL`; `WARN` and `FATAL` are accepted as aliases).
+  `NOTSET` is rejected because on the root logger it logs everything. An
+  invalid value fails at startup like any other invalid setting, and a
+  `/settings` save rejects it with a validation error before anything is
+  saved. `resolve_log_level()` stays as a fallback. Regression tests:
+  `test_log_level_is_normalized`, `test_log_level_rejects_unknown_names`,
+  `test_log_level_is_normalized_and_invalid_names_rejected`,
+  `test_invalid_stored_log_level_fails_fast_at_boot`,
+  `test_resolve_log_level_falls_back_to_info`.
+
 ## P3 details
 
 ### PB-018. `GITHUB_API_BASE` not validated
@@ -951,6 +981,31 @@ The next full review should move these findings to
   now documents why it keeps YAML 1.1 resolution. Workflow authors who want the
   literal text must quote it, in Bitbucket as well as in PipeBoard. Regression
   test: `test_parse_bitbucket_yaml_matches_bitbucket_yaml11_scalars`.
+
+### PB-044. A manual sync still running during a settings reload can write a stale `last_sync_error`
+
+- **Location:** `app/runtime.py` (`PipeBoardRuntime._commit`,
+  `_clear_stale_state`) and `app/routes/api.py` (`sync_now`).
+- **Problem:** A reload stops the old poller's background task, clears
+  `last_sync_error` (and stale rate-limit windows), then closes the old
+  providers. A `POST /api/sync` that is already running calls `sync_all()` on
+  the old poller from the request itself, so stopping the poller does not stop
+  it. When its providers close underneath it, that request can fail and write
+  a fresh `last_sync_error` after the reload cleared it. The request itself
+  may also fail (noted as a known limit in PR #11).
+- **Impact:** Low. The dashboard can briefly show an error from the previous
+  configuration. The new poller rewrites sync-error state through
+  `_safe_persist_sync_error()` after its initial sync and on every poll tick,
+  which clears the error while the new providers are healthy, so it lasts at
+  most one poll tick.
+- **Found:** Review of PR #11 (plug-and-play Phase 2).
+- **Why it is not fixed yet:** Making a reload wait for `PipelinePoller._sync_lock`
+  would stall `/settings` saves behind a slow manual sync (many repositories,
+  rate-limit backoff).
+- **Fix direction:** Either tag sync state with a configuration generation
+  and drop writes from an older generation, or cancel in-flight manual syncs
+  of the old poller before closing its providers. Revisit if the stale error
+  shows up in practice or once Phase 4 makes reloads routine.
 
 ## Nit details
 

@@ -267,6 +267,29 @@ def test_empty_disabled_provider_variables_start_cleanly(tmp_path):
 
 
 @pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("debug", "DEBUG"),
+        (" Info ", "INFO"),
+        ("WARNING", "WARNING"),
+        ("warn", "WARNING"),
+        ("error", "ERROR"),
+        ("critical", "CRITICAL"),
+        ("fatal", "CRITICAL"),
+    ],
+)
+def test_log_level_is_normalized(value: str, expected: str) -> None:
+    assert make_settings(log_level=value).log_level == expected
+
+
+@pytest.mark.parametrize("value", ["basic_format", "NOTSET", "verbose", "10", "debug info"])
+def test_log_level_rejects_unknown_names(value: str) -> None:
+    # BASIC_FORMAT is a logging attribute but not a level; NOTSET on root logs everything.
+    with pytest.raises(ValidationError, match="Invalid LOG_LEVEL"):
+        make_settings(log_level=value)
+
+
+@pytest.mark.parametrize(
     "value",
     [
         "ftp://github.example.com/api/v3",
