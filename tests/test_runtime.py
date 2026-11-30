@@ -668,3 +668,81 @@ async def test_apply_after_shutdown_is_rejected(data_dir: Path) -> None:
         pass
     with pytest.raises(RuntimeError):
         await runtime.apply_ui_config(BITBUCKET_SETUP, from_setup=True)
+
+
+# ---------------------------------------------------------------------------
+# PB-044: manual sync in flight during a reload
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("htmx", [True, False])
+async def test_reload_interrupts_manual_sync_without_stale_state(
+    data_dir: Path, htmx: bool
+) -> None:
+    entered = asyncio.Event()
+    never = asyncio.Event()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if "bb-secret-token" in request.headers.get("Authorization", ""):
+            entered.set()  # the old credentials: hang until the reload cancels the sync
+            await never.wait()
+        return httpx.Response(200, json={"values": []})
+
+    app = create_app(start_poller=False, bitbucket_transport=httpx.MockTransport(handler))
+    async with _running(app, host="localhost") as (client, runtime):
+        await runtime.apply_ui_config(BITBUCKET_SETUP, from_setup=True)
+        assert runtime.db is not None
+        old_poller = runtime.poller
+
+        headers = {**SAME_ORIGIN, **({"HX-Request": "true"} if htmx else {})}
+        sync = asyncio.create_task(client.post("/api/sync", headers=headers))
+        await asyncio.wait_for(entered.wait(), timeout=2.0)
+        assert await runtime.db.get_state("is_syncing") == "true"
+
+        await asyncio.wait_for(
+            runtime.apply_ui_config({"bitbucket_token": "rotated"}, from_setup=False),
+            timeout=5.0,
+        )
+        resp = await asyncio.wait_for(sync, timeout=2.0)
+
+        if htmx:
+            assert resp.status_code == 200
+            trigger = json.loads(resp.headers["HX-Trigger"])
+            assert trigger["show-toast"]["type"] == "info"
+            assert "fresh sync" in trigger["show-toast"]["message"]
+        else:
+            assert resp.status_code == 503
+            assert resp.headers["Retry-After"] == "5"
+            assert "interrupted" in resp.json()["detail"]
+        assert "closed" not in resp.text
+
+        state = await runtime.db.get_all_state()
+        assert state.get("last_sync_error") is None
+        assert state.get("is_syncing") != "true"
+        assert state.get("rate_limit_until:bitbucket") is None
+        assert runtime.poller is not old_poller
+
+        # The new poller syncs normally with the new credentials.
+        resp = await client.post("/api/sync", headers=SAME_ORIGIN)
+        assert resp.status_code == 200, resp.text
+
+
+async def test_reload_clears_old_state_before_publishing(
+    data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with _running(_env_app(), host="localhost") as (_, runtime):
+        await runtime.apply_ui_config(BITBUCKET_SETUP, from_setup=True)
+        old_poller = runtime.poller
+        seen: list[object] = []
+        original = runtime._clear_stale_state
+
+        async def recording_clear(old: object, new: object) -> None:
+            # Still the old poller: a manual sync on the new one cannot have written
+            # anything that this cleanup would wipe.
+            seen.append(runtime._state.poller)
+            await original(old, new)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(runtime, "_clear_stale_state", recording_clear)
+        await runtime.apply_ui_config({"poll_interval_active": 30}, from_setup=False)
+        assert seen == [old_poller]
+        assert runtime._state.poller is runtime.poller is not old_poller

@@ -293,27 +293,33 @@ class PipeBoardRuntime:
                 "CONFIG_PATH); the new settings last until PipeBoard restarts."
             )
 
-        # The new configuration is on disk: publish it straight away (no await in between)
-        # so app.state always matches config.json. Nothing below may skip the cleanup.
+        # Order matters (PB-044): retire the old poller, then clear its sync state, then
+        # publish. Clearing after publishing could wipe state a manual sync on the *new*
+        # poller had already written. The shielded commit (see apply_ui_config) means a
+        # cancelled caller cannot stop this half-way, and the `finally` publishes even if a
+        # step fails, so app.state always ends up matching config.json.
         old_settings, old_providers, old_poller = self.settings, self.providers, self.poller
-        self._publish(new_settings, providers, bitbucket_client, poller)
-        self.setup_token = None
-        self.setup_throttle.reset()
-        clear_password_cache()
-        logging.getLogger().setLevel(resolve_log_level(new_settings.log_level))
         try:
             if old_poller is not None:
+                # Cancels in-flight manual syncs (their requests get SyncInterruptedError)
+                # and drops any later sync-state writes from this poller.
                 try:
                     await old_poller.stop()
                 except Exception:
                     logger.exception("Error stopping the previous poller during reload")
-            # After the old poller stopped (it can no longer write) and before the new one
-            # starts (so it does not restore a stale backoff window).
+            # Before the new poller starts, so it does not restore a stale backoff window.
             await self._clear_stale_state(old_settings, new_settings)
         finally:
-            await self._close_providers(old_providers, during="reload")
-            if self.start_poller:
-                poller.start()
+            self._publish(new_settings, providers, bitbucket_client, poller)
+            self.setup_token = None
+            self.setup_throttle.reset()
+            clear_password_cache()
+            logging.getLogger().setLevel(resolve_log_level(new_settings.log_level))
+            try:
+                await self._close_providers(old_providers, during="reload")
+            finally:
+                if self.start_poller:
+                    poller.start()
 
         logger.info(
             "%s; providers: %s.",
@@ -404,9 +410,10 @@ class PipeBoardRuntime:
 
         A provider keeps its backoff window only when it stays enabled with the same
         account settings, so changing e.g. the poll interval cannot reset a rate limit.
+        ``is_syncing`` is reset too: the old poller's manual syncs were cancelled.
         """
         assert self.db is not None
-        keys = ["last_sync_error"]
+        keys = ["last_sync_error", "is_syncing"]
         for ptype, fields in _PROVIDER_IDENTITY_FIELDS.items():
             unchanged = (
                 ptype in old.enabled_providers

@@ -2121,3 +2121,95 @@ async def test_readonly_lookup_during_and_after_stop_returns_none(db: Database):
         assert await poller.get_readonly_run(repo, "gh:9001") is None
         assert poller._readonly_refreshes == {}  # type: ignore[attr-defined]
         assert calls == 3
+
+
+# ---------------------------------------------------------------------------
+# PB-044: retiring a poller (settings reload / shutdown)
+# ---------------------------------------------------------------------------
+
+
+def _blocking_bitbucket(
+    entered: asyncio.Event, release: asyncio.Event
+) -> httpx.MockTransport:
+    """Bitbucket transport whose repository listing waits for ``release``."""
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        entered.set()
+        await release.wait()
+        return httpx.Response(200, json={"values": []})
+
+    return httpx.MockTransport(handler)
+
+
+@pytest.mark.asyncio
+async def test_stop_cancels_in_flight_manual_sync_and_resets_is_syncing(db: Database):
+    from app.poller import SyncInterruptedError
+
+    entered, release = asyncio.Event(), asyncio.Event()
+    settings = make_settings()
+    async with BitbucketProvider(
+        settings, transport=_blocking_bitbucket(entered, release), max_retries=0
+    ) as bb:
+        poller = PipelinePoller(settings, db, {ProviderType.BITBUCKET: bb})
+        manual_sync = asyncio.create_task(poller.sync_all())
+        await asyncio.wait_for(entered.wait(), timeout=2.0)
+        assert await db.get_state("is_syncing") == "true"
+
+        await asyncio.wait_for(poller.stop(), timeout=2.0)
+        # stop() waited for the cancelled sync, so its is_syncing reset already landed.
+        assert await db.get_state("is_syncing") == "false"
+        with pytest.raises(SyncInterruptedError):
+            await manual_sync
+        assert poller._manual_syncs == set()  # type: ignore[attr-defined]
+        assert await db.get_state("last_sync_error") is None
+
+
+@pytest.mark.asyncio
+async def test_cancelling_the_caller_still_cancels_the_manual_sync(db: Database):
+    entered, release = asyncio.Event(), asyncio.Event()
+    settings = make_settings()
+    async with BitbucketProvider(
+        settings, transport=_blocking_bitbucket(entered, release), max_retries=0
+    ) as bb:
+        poller = PipelinePoller(settings, db, {ProviderType.BITBUCKET: bb})
+        caller = asyncio.create_task(poller.sync_all())
+        await asyncio.wait_for(entered.wait(), timeout=2.0)
+        (inner,) = poller._manual_syncs  # type: ignore[attr-defined]
+
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+        assert inner.cancelled()
+        assert await db.get_state("is_syncing") == "false"
+        await poller.stop()
+
+
+@pytest.mark.asyncio
+async def test_stopped_poller_drops_sync_state_writes_and_refuses_syncs(db: Database):
+    from app.poller import SyncInterruptedError
+
+    settings = make_settings()
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, json={"values": []}))
+    async with BitbucketProvider(settings, transport=transport, max_retries=0) as bb:
+        poller = PipelinePoller(settings, db, {ProviderType.BITBUCKET: bb})
+        await poller.stop()
+
+        # Late writers, e.g. a refresh_repo() background task failing on closed providers.
+        await poller.record_rate_limit(60, provider=ProviderType.BITBUCKET)
+        poller._provider_errors[ProviderType.BITBUCKET] = "client has been closed"
+        await poller._safe_persist_sync_error()
+        await poller._safe_set_state("last_full_sync", "2026-01-01T00:00:00+00:00")
+        state = await db.get_all_state()
+        assert state.get("rate_limit_until:bitbucket") is None
+        assert state.get("last_sync_error") is None
+        assert state.get("last_full_sync") is None
+
+        with pytest.raises(SyncInterruptedError):
+            await poller.sync_all()
+        assert await db.get_state("is_syncing") is None
+
+        # start() brings the poller back into service.
+        poller.start()
+        await poller._safe_set_state("last_full_sync", "2026-01-02T00:00:00+00:00")
+        assert await db.get_state("last_full_sync") == "2026-01-02T00:00:00+00:00"
+        await poller.stop()

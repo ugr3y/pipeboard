@@ -83,6 +83,17 @@ class _ProviderRateLimitSkippedError(ProviderRateLimitError):
     """Internal signal that discovery was skipped due to an already-active backoff window."""
 
 
+class SyncInterruptedError(RuntimeError):
+    """A manual sync was refused or cancelled because this poller is stopping.
+
+    Raised when a settings reload (or shutdown) replaces the poller. The replacement poller
+    starts its own full sync, so there is nothing for the caller to retry by hand.
+    """
+
+    def __init__(self) -> None:
+        super().__init__("Sync interrupted: PipeBoard is applying new settings or shutting down.")
+
+
 class PipelinePoller:
     """Coordinates multi-provider repository discovery and smart tiered pipeline polling."""
 
@@ -126,6 +137,9 @@ class PipelinePoller:
         }
         self._fallback_semaphore = asyncio.Semaphore(max_concurrency)
         self._stop_event = asyncio.Event()
+        # Set by stop() (cleared by start()): this poller is retired, e.g. replaced by a
+        # settings reload. Distinct from _stop_event, which only ends the polling loops.
+        self._stopped = False
         self._sync_lock = asyncio.Lock()
         self._in_flight_repos: set[str] = set()
         self._task: asyncio.Task[None] | None = None
@@ -146,6 +160,9 @@ class PipelinePoller:
         # Strong references: asyncio only keeps weak ones, so an unreferenced task could be
         # garbage-collected mid-flight. stop() cancels everything in this set.
         self._trailing_refresh_tasks: set[asyncio.Task[None]] = set()
+        # Manual syncs (POST /api/sync) run as tasks so stop() can cancel them before a
+        # settings reload closes this poller's providers (PB-044).
+        self._manual_syncs: set[asyncio.Task[dict[str, Any]]] = set()
         # Bounded, TTL'd in-memory cache of runs returned by fetch_recent_pipelines_readonly
         # so clicking a non-first run in the logs drawer keeps its summary strip and run link
         # without writing to SQLite. Values are (run, monotonic fetch time).
@@ -186,17 +203,17 @@ class PipelinePoller:
             if until is not None and until > now:
                 self._rate_limit_until[ptype] = until
                 if not state.get(key):
-                    await self.db.set_state(key, until.isoformat())
+                    await self._write_state(key, until.isoformat())
             else:
                 self._rate_limit_until.pop(ptype, None)
                 if state.get(key) is not None:
-                    await self.db.set_state(key, None)
+                    await self._write_state(key, None)
 
         legacy_raw = state.get("rate_limit_until")
         if legacy_raw:
             legacy_until = _parse_iso(legacy_raw)
             if legacy_until is None or legacy_until <= now:
-                await self.db.set_state("rate_limit_until", None)
+                await self._write_state("rate_limit_until", None)
 
         self._rate_limits_restored = True
 
@@ -210,12 +227,12 @@ class PipelinePoller:
             error_text = "; ".join(
                 f"{ptype.value}: {msg}" for ptype, msg in self._provider_errors.items()
             )
-            await self.db.set_state("last_sync_error", error_text)
+            await self._write_state("last_sync_error", error_text)
             return
 
         now = datetime.now(UTC)
         if not any(self._is_rate_limited(pt, now) for pt in self.providers):
-            await self.db.set_state("last_sync_error", None)
+            await self._write_state("last_sync_error", None)
 
     async def _safe_persist_sync_error(self) -> None:
         """Persist sync errors without letting transient DB failures kill a poll loop."""
@@ -226,10 +243,23 @@ class PipelinePoller:
         except Exception as exc:
             logger.warning("Failed to persist sync error state: %s", exc)
 
+    async def _write_state(self, key: str, value: str | None) -> None:
+        """Write a sync_state key, unless this poller has been stopped.
+
+        After ``stop()`` a settings reload clears the shared sync state for the replacement
+        poller, so late writes from this one (e.g. a ``refresh_repo`` background task failing
+        on closed providers) must not land. The check runs in the same step as the write's
+        lock request (no ``await`` in between); the database write lock is FIFO, so any write
+        that passed it is queued ahead of, and overwritten by, the reload's cleanup (PB-044).
+        """
+        if self._stopped:
+            return
+        await self.db.set_state(key, value)
+
     async def _safe_set_state(self, key: str, value: str | None) -> None:
         """Update a sync_state key without letting transient DB failures kill a poll loop."""
         try:
-            await self.db.set_state(key, value)
+            await self._write_state(key, value)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -449,11 +479,17 @@ class PipelinePoller:
         """Start the background polling loop task."""
         if self._task is not None and not self._task.done():
             return
+        self._stopped = False
         self._stop_event.clear()
         self._task = asyncio.create_task(self._run_loop(), name="pipeboard-poller")
 
     async def stop(self) -> None:
-        """Gracefully stop the background polling loop and any pending webhook refreshes."""
+        """Gracefully stop the background polling loop and any pending webhook refreshes.
+
+        Also cancels in-flight manual syncs and retires the poller: later sync-state writes
+        are dropped and ``sync_all()`` raises ``SyncInterruptedError``.
+        """
+        self._stopped = True
         self._stop_event.set()
         if self._task is not None:
             self._task.cancel()
@@ -465,6 +501,15 @@ class PipelinePoller:
                 logger.exception("Background poller task ended with an error: %s", exc)
             finally:
                 self._task = None
+
+        # Cancel manual syncs and wait for them, so their `is_syncing` reset lands before
+        # stop() returns (and before a reload clears sync state and closes providers).
+        manual_syncs = list(self._manual_syncs)
+        for task in manual_syncs:
+            task.cancel()
+        if manual_syncs:
+            await asyncio.gather(*manual_syncs, return_exceptions=True)
+        self._manual_syncs.clear()
 
         trailing = list(self._trailing_refresh_tasks)
         for task in trailing:
@@ -1046,7 +1091,28 @@ class PipelinePoller:
         return len(repos), refreshed, refresh_errors, discovery_warning
 
     async def sync_all(self, *, force_probe: bool = False) -> dict[str, Any]:
-        """Run a full multi-provider discovery and refresh eligible repositories."""
+        """Run a full multi-provider discovery and refresh eligible repositories.
+
+        Raises ``SyncInterruptedError`` when this poller is stopping, or when ``stop()``
+        cancels the sync mid-way. Cancelling the caller still cancels the sync.
+        """
+        if self._stopped:
+            raise SyncInterruptedError()
+        task = asyncio.create_task(
+            self._sync_all(force_probe=force_probe), name="pipeboard-manual-sync"
+        )
+        self._manual_syncs.add(task)
+        task.add_done_callback(self._manual_syncs.discard)
+        try:
+            return await task
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            caller_cancelled = current is not None and current.cancelling() > 0
+            if task.cancelled() and not caller_cancelled and self._stopped:
+                raise SyncInterruptedError() from None
+            raise
+
+    async def _sync_all(self, *, force_probe: bool) -> dict[str, Any]:
         await self._ensure_rate_limits_restored()
 
         if self._sync_lock.locked():
@@ -1178,12 +1244,12 @@ class PipelinePoller:
                     )
 
                 if attempted > 0:
-                    await self.db.set_state("last_full_sync", utc_now_iso())
+                    await self._write_state("last_full_sync", utc_now_iso())
 
                 now = datetime.now(UTC)
                 any_limited = any(self._is_rate_limited(pt, now) for pt in self.providers)
                 if not any_limited:
-                    await self.db.set_state("rate_limit_until", None)
+                    await self._write_state("rate_limit_until", None)
 
                 summary: dict[str, Any] = {
                     "discovered": total_discovered,
@@ -1198,6 +1264,8 @@ class PipelinePoller:
                     ]
                 return summary
             finally:
+                # Deliberately unguarded: stop() waits for cancelled manual syncs, so this
+                # lands before a reload clears state; guarding it would leave "true" behind.
                 await self.db.set_state("is_syncing", "false")
 
     async def _poll_provider_once(self, ptype: ProviderType, now: datetime) -> bool:
