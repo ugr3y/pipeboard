@@ -32,9 +32,9 @@ findings are kept under [Resolved history](#resolved-history).
 | | |
 |---|---|
 | **Date** | 2026-11-30 |
-| **Code** | `feat/plug-and-play` + Phase 5 (`feat/docker-docs-phase5`); swap in the merge commit once `feat/plug-and-play` lands on `main` |
-| **Findings** | 60 total: 57 fixed (Batches 1–6, #13, #14 and Phase 5), 3 won't fix (PB-035, PB-043, PB-049: mitigated by loopback port binding), **0 open**. |
-| **Batches** | Batch 1: `b782f86` · Batch 2: `c5ab15b` · Batch 3: PR #2 · Batch 4: PR #3 · Batch 5: PR #4 · Batch 6: PR #5 · Phase 5: PB-046, PB-047, PB-048 (PR pending) |
+| **Code** | `feat/plug-and-play` + #16 (`feat/docker-docs-phase5`, plug-and-play Phase 5); swap in the merge commit once `feat/plug-and-play` lands on `main` |
+| **Findings** | 60 total: 57 fixed (Batches 1–6, #13, #14 and #16), 3 won't fix (PB-035, PB-043, PB-049: mitigated by loopback port binding), **0 open**. |
+| **Batches** | Batch 1: `b782f86` · Batch 2: `c5ab15b` · Batch 3: PR #2 · Batch 4: PR #3 · Batch 5: PR #4 · Batch 6: PR #5 · #16: PB-046, PB-047, PB-048 |
 | **Tests** | `.venv/bin/pytest -q`: **546 passed** |
 | **Lint** | `.venv/bin/ruff check app tests scripts`: 0 errors |
 | **Docker** | `scripts/smoke-test.sh pipeboard:dev` passes (env-configured, Setup Mode with setup and restart, remote setup token; arm64) |
@@ -83,7 +83,7 @@ The next full review should move these findings to
 | PB-016 ✔︎ | Non-ASCII Basic Auth credentials or signature headers return 500 | Security | Fixed (Batch 3, #2) |
 | PB-017 ✔︎ | Empty values for a disabled provider's variables fail startup | Config | Fixed (Batch 4, #3) |
 | PB-045 ✔︎ | `LOG_LEVEL` is not validated: `basic_format` crashes a live reload, and `" debug "` silently becomes `INFO` | Config / Runtime | Fixed (#13) |
-| PB-049 ✔︎ | Token-free loopback Setup Mode trusts the `Host` header, so a LAN client can complete setup on a port published on all interfaces | Security / Deployment | Won't fix in code (needs the client address, which Docker NAT hides); mitigated by loopback port binding (Phase 5) |
+| PB-049 ✔︎ | Token-free loopback Setup Mode trusts the `Host` header, so a LAN client can complete setup on a port published on all interfaces | Security / Deployment | Won't fix in code (Docker Desktop hides the client address); mitigated by loopback port binding (#16) |
 
 ### P3
 
@@ -110,7 +110,7 @@ The next full review should move these findings to
 | PB-036 | Expected API errors during the initial sync are logged as unexpected tracebacks | Poller | Fixed (Batch 2, c5ab15b) |
 | PB-043 | YAML 1.1 coercion corrupts Bitbucket variable defaults and allowed values | Bitbucket parser | Won't fix (matches Bitbucket's own YAML 1.1 parsing) |
 | PB-044 | A manual sync still running during a settings reload can write a stale `last_sync_error` | Runtime / Poller | Fixed (#14) |
-| PB-046 | `*_API_BASE` hostnames are not checked for invalid characters (`https://<b>x</b>` is accepted) | Config | Fixed (Phase 5) |
+| PB-046 | `*_API_BASE` hostnames are not checked for invalid characters (`https://<b>x</b>` is accepted) | Config | Fixed (#16) |
 
 ### Nits
 
@@ -122,8 +122,8 @@ The next full review should move these findings to
 | PB-040 | The dispatch toast shows the workflow ID instead of its name | Routes / UI | Fixed (Batch 6, #5) |
 | PB-041 | The `PipelineRun` validator builds `github:<slug>` without the owner when `repo_key` is omitted | Models | Fixed (Batch 5, #4) |
 | PB-042 | `list_branches` / `probe_has_pipelines` silently cap pagination (400 branches) | GitHub provider | Fixed (Batch 5, #4) |
-| PB-047 | Idle `.htmx-indicator` spinner reserves extra left padding inside config Test Connection and Submit buttons | UI | Fixed (Phase 5) |
-| PB-048 | Form-level validation error in `#config-form-error` stays visible while editing fields or running Test Connection | UI | Fixed (Phase 5) |
+| PB-047 | Idle `.htmx-indicator` spinner reserves extra left padding inside config Test Connection and Submit buttons | UI | Fixed (#16) |
+| PB-048 | Form-level validation error in `#config-form-error` stays visible while editing fields or running Test Connection | UI | Fixed (#16) |
 
 ### Documentation
 
@@ -609,14 +609,25 @@ The next full review should move these findings to
   password, or pre-set a provider's API base so that a token the owner later
   enters in Settings for that provider (with the base unchanged) goes to
   their server.
-- **Found:** Phase 5 review of the plug-and-play Docker defaults.
-- **Why not fixed in code:** It would need the peer address, but behind
-  Docker's port publishing (userland proxy, Docker Desktop's VM) the
-  container sees the bridge gateway, not the real client or `127.0.0.1`. A
-  peer-address check would either block every Docker user or allow everyone.
-  Requiring a token on loopback would undo the token-free local setup (design
+- **Found:** Plug-and-play Phase 5 review of the Docker defaults (#16).
+  Reproduced on Docker Desktop: a request to the LAN IP returns `400`, but
+  the same request with `Host: localhost` completes setup.
+- **Why not fixed in code:** A fix would need the client's address, which
+  Docker's port publishing doesn't reliably pass through:
+  - **Docker Desktop:** every published-port request, from `localhost` or
+    from the LAN, reaches the container from the VM host address (seen as
+    `192.168.65.1`), so the two can't be told apart.
+  - **Linux Docker:** LAN traffic normally keeps its real source IP (DNAT),
+    while `localhost` traffic arrives through `docker-proxy` from the bridge
+    gateway. A Linux-only partial fix is therefore possible: skip the token
+    only when the peer is loopback or the container's gateway, and otherwise
+    ask for the logged token. It is not implemented, because it would not
+    help Docker Desktop and depends on how the Docker network is set up
+    (userland proxy, rootless runtimes). Not verified on a Linux host.
+
+  Always requiring a token would undo the token-free local setup (design
   decision 5 in `docs/plug-and-play-setup-plan.md`).
-- **Mitigation (Phase 5):**
+- **Mitigation (#16):**
   - `docker-compose.yml` publishes on `${PIPEBOARD_BIND:-127.0.0.1}:8000`.
   - The README's `docker run` examples use `-p 127.0.0.1:8000:8000`, with a
     callout explaining why. LAN or proxy access is documented together with
@@ -1081,7 +1092,7 @@ The next full review should move these findings to
 - **Fix direction:** Require the hostname to be a valid DNS name (IDNA-encodable
   labels of `[A-Za-z0-9-]`) or an IP literal, and reject anything else with a
   message that names the setting.
-- **Resolution (Phase 5):** `_validate_api_base` now also requires
+- **Resolution (#16):** `_validate_api_base` now also requires
   `_is_valid_api_host()`. The host must be an IP literal or a DNS name whose
   IDNA form has 1–63-character `[a-z0-9-]` labels that don't start or end
   with `-`, at most 253 characters, with one optional trailing root dot.
@@ -1179,7 +1190,7 @@ The next full review should move these findings to
   Found during Phase 4 browser verification. Fix direction: collapse the
   indicator when inactive (e.g. `hidden` / `display: none` until
   `.htmx-request`, or position it without shifting idle button padding).
-  *Fixed (Phase 5): `.htmx-indicator` is now `display: none` until
+  *Fixed (#16): `.htmx-indicator` is now `display: none` until
   `.htmx-request` makes it `inline-block`, in both `input.css` and the inline
   `base.html` copy. This also fixes the same gap in the trigger modal's Run
   button. Regression test: `test_idle_htmx_indicators_collapse_in_both_stylesheets`,
@@ -1191,7 +1202,7 @@ The next full review should move these findings to
   or runs **Test Connection**, clearing only when Save is submitted again. Found
   during Phase 4 browser verification. Fix direction: clear `#config-form-error`
   when the user edits form inputs or toggles a provider section.
-  *Fixed (Phase 5): `pipeboard.js` clears the slot on `input` and `change`
+  *Fixed (#16): `pipeboard.js` clears the slot on `input` and `change`
   events (which cover provider toggles) and on `htmx:beforeRequest`
   (Test Connection) from inside `#config-form`. The form's own submit is left
   alone, because its response replaces the slot anyway. Regression test:
