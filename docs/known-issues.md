@@ -32,12 +32,12 @@ findings are kept under [Resolved history](#resolved-history).
 | | |
 |---|---|
 | **Date** | 2026-11-30 |
-| **Code** | `main` at `43cf26f` (#17, `feat/plug-and-play`, tagged `v1.0.0`), including #16 (plug-and-play Phase 5), #18 (v1.0.0 pre-release review fixes and README overhaul) and #19 (v1.0.0 release commit) |
+| **Code** | `main` at `1a80424` (#21, Bitbucket setup UX: workspace URL and separate email), on top of `v1.0.0` (`43cf26f`: #16, #17, #18 and #19). The 1.1.0 release commit only bumps the version and README examples. |
 | **Findings** | 68 total: 64 fixed (Batches 1–6, #13, #14, #16, #18, #19 and #21), 4 won't fix (PB-035, PB-043, PB-049: mitigated by loopback port binding, PB-051: verbose-only Chrome hint), **0 open**. |
 | **Batches** | Batch 1: `b782f86` · Batch 2: `c5ab15b` · Batch 3: PR #2 · Batch 4: PR #3 · Batch 5: PR #4 · Batch 6: PR #5 · #16: PB-046, PB-047, PB-048, PB-050 · #18: PB-052, PB-053, DOC-12 · #19: PB-054 · #21: PB-055, PB-056 |
 | **Tests** | `.venv/bin/pytest -q`: **596 passed** |
 | **Lint** | `.venv/bin/ruff check app tests scripts`: 0 errors |
-| **Docker** | `scripts/smoke-test.sh pipeboard:dev` passes (env-configured, Setup Mode with setup and restart, remote setup token; arm64) |
+| **Docker** | `EXPECTED_VERSION=1.1.0 scripts/smoke-test.sh` passes against a locally built 1.1.0 image (env-configured, Setup Mode with setup and restart, remote setup token; arm64) |
 | **Known limitation** | The logs drawer's read-only run cache is per process; see the PB-038 resolution note. |
 
 The next full review should move these findings to

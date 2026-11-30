@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pipeboard"
-version = "1.0.0"
+version = "1.1.0"
 description = "Lightweight, self-hosted open-source dashboard for monitoring and triggering Bitbucket Cloud Pipelines and GitHub Actions."
 readme = "README.md"
 license = { text = "MIT" }
