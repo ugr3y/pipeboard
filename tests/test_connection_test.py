@@ -188,6 +188,7 @@ async def test_bitbucket_connection_404_workspace_not_found() -> None:
     assert "missing-ws" in result.message
     assert result.details is not None
     assert "BITBUCKET_WORKSPACE" in result.details
+    assert "BITBUCKET_API_BASE" in result.details
     assert transport.closed is True
     _assert_no_secrets_leaked(result, "bb-secret-404")
 
@@ -214,6 +215,18 @@ async def test_bitbucket_connection_429_rate_limit_no_retry() -> None:
     assert transport.calls == 1
     assert transport.closed is True
     _assert_no_secrets_leaked(result, "bb-secret-429")
+
+    # Without a Retry-After header, do not display a made-up fallback countdown.
+    no_header_transport = _TrackingTransport(
+        lambda _req: httpx.Response(429, json={"error": {"message": "Rate limit exceeded"}})
+    )
+    no_header_result = await test_bitbucket_connection(settings, transport=no_header_transport)
+    assert no_header_result.ok is False
+    assert no_header_result.details is not None
+    assert "60s" not in no_header_result.details
+    assert "wait a moment" in no_header_result.details.lower()
+    assert no_header_transport.calls == 1
+    assert no_header_transport.closed is True
 
 
 @pytest.mark.asyncio
@@ -496,7 +509,6 @@ async def test_github_connection_403_sso_and_permissions() -> None:
             json={"message": "Resource protected by organization SAML enforcement"},
         )
 
-    transport = _TrackingTransport(handler)
     settings = _make_github_settings(github_token="ghp_sso_403", github_owner="acme")
 
     def routing_handler(request: httpx.Request) -> httpx.Response:
@@ -555,6 +567,22 @@ async def test_github_connection_403_and_429_rate_limits_no_retry() -> None:
     assert transport_429.calls == 1
     assert transport_429.closed is True
     _assert_no_secrets_leaked(res_429, "ghp_ratelimit_token")
+
+    # Secondary 403 rate limit without Retry-After/reset header must not show a guessed 60s wait.
+    no_header_transport = _TrackingTransport(
+        lambda _req: httpx.Response(
+            403,
+            json={"message": "You have exceeded a secondary rate limit"},
+        )
+    )
+    res_no_header = await test_github_connection(settings, transport=no_header_transport)
+    assert res_no_header.ok is False
+    assert "rate limit" in res_no_header.message.lower()
+    assert res_no_header.details is not None
+    assert "60s" not in res_no_header.details
+    assert "reset" in res_no_header.details.lower()
+    assert no_header_transport.calls == 1
+    assert no_header_transport.closed is True
 
 
 @pytest.mark.asyncio
@@ -751,3 +779,97 @@ async def test_github_never_leaks_tokens_or_raw_body_across_statuses(status_code
         "Authorization:",
         "UPSTREAM_CANARY",
     )
+
+
+@pytest.mark.asyncio
+async def test_non_ascii_tokens_invalid_urls_and_unexpected_errors_return_results() -> None:
+    # Zero-width space pasted into a Bearer token must return a safe ConnectionTestResult,
+    # never escape as UnicodeEncodeError.
+    bb_zwsp = "bb-secret-token\u200b"
+    bb_settings = make_settings(bitbucket_token=bb_zwsp, bitbucket_auth_type="bearer")
+    bb_res = await test_bitbucket_connection(bb_settings)
+    assert bb_res.ok is False
+    assert bb_res.provider == ProviderType.BITBUCKET
+    assert "invalid characters" in bb_res.message.lower()
+    assert bb_res.details is not None
+    assert "ASCII" in bb_res.details
+    _assert_no_secrets_leaked(bb_res, bb_zwsp, "bb-secret-token")
+
+    gh_zwsp = "ghp_secret_token\u200b"
+    gh_settings = _make_github_settings(github_token=gh_zwsp)
+    gh_res = await test_github_connection(gh_settings)
+    assert gh_res.ok is False
+    assert gh_res.provider == ProviderType.GITHUB
+    assert "invalid characters" in gh_res.message.lower()
+    assert gh_res.details is not None
+    assert "ASCII" in gh_res.details
+    _assert_no_secrets_leaked(gh_res, gh_zwsp, "ghp_secret_token")
+
+    # httpx.InvalidURL (not an httpx.HTTPError subclass) must return a safe ConnectionTestResult.
+    def raise_invalid_url(request: httpx.Request) -> httpx.Response:
+        raise httpx.InvalidURL("Bad host with bb-secret-token")
+
+    bb_url_transport = _TrackingTransport(raise_invalid_url)
+    bb_url_res = await test_bitbucket_connection(
+        make_settings(bitbucket_token="bb-secret-token"), transport=bb_url_transport
+    )
+    assert bb_url_res.ok is False
+    assert "API base URL" in bb_url_res.message
+    assert bb_url_transport.closed is True
+    _assert_no_secrets_leaked(bb_url_res, "bb-secret-token", "Bad host")
+
+    gh_url_transport = _TrackingTransport(raise_invalid_url)
+    gh_url_res = await test_github_connection(
+        _make_github_settings(github_token="ghp_secret_url"), transport=gh_url_transport
+    )
+    assert gh_url_res.ok is False
+    assert "API base URL" in gh_url_res.message
+    assert gh_url_transport.closed is True
+    _assert_no_secrets_leaked(gh_url_res, "ghp_secret_url", "Bad host")
+
+    # Arbitrary unexpected exceptions must never escape or leak exception text.
+    def raise_runtime_error(request: httpx.Request) -> httpx.Response:
+        raise RuntimeError("INTERNAL_BOOM ghp_secret_boom bb_secret_boom")
+
+    bb_err_transport = _TrackingTransport(raise_runtime_error)
+    bb_err_res = await test_bitbucket_connection(
+        make_settings(bitbucket_token="bb_secret_boom"), transport=bb_err_transport
+    )
+    assert bb_err_res.ok is False
+    assert bb_err_transport.closed is True
+    _assert_no_secrets_leaked(bb_err_res, "INTERNAL_BOOM", "bb_secret_boom")
+
+    gh_err_transport = _TrackingTransport(raise_runtime_error)
+    gh_err_res = await test_github_connection(
+        _make_github_settings(github_token="ghp_secret_boom"), transport=gh_err_transport
+    )
+    assert gh_err_res.ok is False
+    assert gh_err_transport.closed is True
+    _assert_no_secrets_leaked(gh_err_res, "INTERNAL_BOOM", "ghp_secret_boom")
+
+
+@pytest.mark.asyncio
+async def test_success_details_note_pipeline_and_actions_scopes_checked_on_sync() -> None:
+    bb_res = await test_bitbucket_connection(
+        make_settings(),
+        transport=_TrackingTransport(
+            lambda _req: httpx.Response(200, json={"values": [{"slug": "svc-api"}], "size": 1})
+        ),
+    )
+    assert bb_res.ok is True
+    assert bb_res.details is not None
+    assert "1 repository" in bb_res.details
+    assert "read:pipeline:bitbucket" in bb_res.details
+    assert "sync" in bb_res.details.lower()
+
+    gh_org_res = await test_github_connection(
+        _make_github_settings(github_owner="octo-org", github_owner_type="org"),
+        transport=_TrackingTransport(
+            lambda _req: httpx.Response(200, json=[{"name": "svc-api"}])
+        ),
+    )
+    assert gh_org_res.ok is True
+    assert gh_org_res.details is not None
+    assert "Actions" in gh_org_res.details
+    assert "SSO" in gh_org_res.details
+    assert "sync" in gh_org_res.details.lower()

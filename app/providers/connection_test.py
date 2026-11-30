@@ -101,6 +101,54 @@ def _format_retry_after(retry_after: float | None) -> str | None:
     return f"Try again in about {seconds}s."
 
 
+def _has_explicit_rate_limit_header(
+    response: httpx.Response,
+    *,
+    include_reset: bool,
+) -> bool:
+    """Return whether upstream actually sent a wait-time header rather than relying on fallback."""
+    if (response.headers.get("Retry-After") or "").strip():
+        return True
+    return bool(
+        include_reset
+        and response.headers.get("X-RateLimit-Remaining") in {None, "0"}
+        and (response.headers.get("X-RateLimit-Reset") or "").strip()
+    )
+
+
+def _unexpected_exception_result(
+    provider: ProviderType,
+    exc: Exception,
+    *,
+    api_base_env: str,
+) -> ConnectionTestResult:
+    """Turn client-construction or unexpected runtime errors into safe static results."""
+    label = "Bitbucket" if provider == ProviderType.BITBUCKET else "GitHub"
+    if isinstance(exc, UnicodeEncodeError):
+        return ConnectionTestResult(
+            ok=False,
+            provider=provider,
+            message=f"{label} token contains invalid characters.",
+            details=(
+                "Tokens must contain only ASCII characters (no invisible or smart-paste "
+                "characters). Re-copy the token as plain text and try again."
+            ),
+        )
+    if isinstance(exc, httpx.InvalidURL):
+        return ConnectionTestResult(
+            ok=False,
+            provider=provider,
+            message=f"Invalid {label} API base URL.",
+            details=f"Verify {api_base_env} is a valid HTTPS URL.",
+        )
+    return ConnectionTestResult(
+        ok=False,
+        provider=provider,
+        message=f"{label} connection check failed unexpectedly.",
+        details=f"Verify your {label} settings and {api_base_env}, then try again.",
+    )
+
+
 def _network_failure_result(
     provider: ProviderType,
     exc: BaseException,
@@ -173,9 +221,17 @@ async def test_bitbucket_connection(
             details="Enter the workspace slug only, without slashes or a full URL.",
         )
 
-    client = BitbucketClient(settings, max_retries=0, transport=transport)
-    client._client.timeout = httpx.Timeout(CONNECTION_TEST_TIMEOUT_SECONDS)
+    client: BitbucketClient | None = None
+    has_retry_header = False
+
+    async def _on_response(resp: httpx.Response) -> None:
+        nonlocal has_retry_header
+        has_retry_header = _has_explicit_rate_limit_header(resp, include_reset=False)
+
     try:
+        client = BitbucketClient(settings, max_retries=0, transport=transport)
+        client._client.timeout = httpx.Timeout(CONNECTION_TEST_TIMEOUT_SECONDS)
+        client._client.event_hooks["response"].append(_on_response)
         async with asyncio.timeout(CONNECTION_TEST_TIMEOUT_SECONDS):
             response = await client._request(
                 "GET",
@@ -183,7 +239,7 @@ async def test_bitbucket_connection(
                 params={"pagelen": 1},
             )
     except BitbucketRateLimitError as exc:
-        retry_hint = _format_retry_after(exc.retry_after)
+        retry_hint = _format_retry_after(exc.retry_after) if has_retry_header else None
         details = (
             f"Bitbucket temporarily throttled requests. {retry_hint}"
             if retry_hint
@@ -202,7 +258,8 @@ async def test_bitbucket_connection(
             message=f"Bitbucket workspace '{workspace}' was not found (HTTP 404).",
             details=(
                 "Check that BITBUCKET_WORKSPACE matches the exact workspace slug in your "
-                "Bitbucket URL and that your token has access to it."
+                "Bitbucket URL, your token has access to it, and BITBUCKET_API_BASE points "
+                "to a valid Bitbucket Cloud REST API v2.0 endpoint."
             ),
         )
     except BitbucketAPIError as exc:
@@ -260,8 +317,15 @@ async def test_bitbucket_connection(
             exc,
             api_base_env="BITBUCKET_API_BASE",
         )
+    except Exception as exc:
+        return _unexpected_exception_result(
+            ProviderType.BITBUCKET,
+            exc,
+            api_base_env="BITBUCKET_API_BASE",
+        )
     finally:
-        await client.aclose()
+        if client is not None:
+            await client.aclose()
 
     try:
         payload = response.json()
@@ -298,16 +362,23 @@ async def test_bitbucket_connection(
             ),
             details=(
                 "Authentication succeeded, though 0 repositories are visible. Confirm the "
-                "workspace has repositories and the token has repository read access."
+                "workspace has repositories and that the token has repository and pipeline "
+                "read scopes (pipeline permissions are verified during sync)."
             ),
         )
 
     size = payload.get("size")
     if isinstance(size, int) and not isinstance(size, bool) and size >= 0:
         noun = "repository" if size == 1 else "repositories"
-        details = f"Repository access verified ({size} {noun} visible in workspace)."
+        details = (
+            f"Repository access verified ({size} {noun} visible in workspace). "
+            "Pipeline read permissions ('read:pipeline:bitbucket') are verified during sync."
+        )
     else:
-        details = "Repository access verified (at least 1 repository visible)."
+        details = (
+            "Repository access verified (at least 1 repository visible). "
+            "Pipeline read permissions ('read:pipeline:bitbucket') are verified during sync."
+        )
     return ConnectionTestResult(
         ok=True,
         provider=ProviderType.BITBUCKET,
@@ -343,13 +414,20 @@ async def test_github_connection(
             details="Enter a single GitHub organization or username without slashes.",
         )
 
-    provider = GitHubProvider(settings, max_retries=0, transport=transport)
-    timeout = httpx.Timeout(CONNECTION_TEST_TIMEOUT_SECONDS)
-    provider._client.timeout = timeout
-    provider._blob_client.timeout = timeout
+    provider: GitHubProvider | None = None
     effective_owner_type: Literal["org", "user"] | None = None
+    has_retry_header = False
+
+    async def _on_response(resp: httpx.Response) -> None:
+        nonlocal has_retry_header
+        has_retry_header = _has_explicit_rate_limit_header(resp, include_reset=True)
 
     try:
+        provider = GitHubProvider(settings, max_retries=0, transport=transport)
+        timeout = httpx.Timeout(CONNECTION_TEST_TIMEOUT_SECONDS)
+        provider._client.timeout = timeout
+        provider._blob_client.timeout = timeout
+        provider._client.event_hooks["response"].append(_on_response)
         async with asyncio.timeout(CONNECTION_TEST_TIMEOUT_SECONDS):
             if owner:
                 effective_owner_type = await provider._resolve_owner_type()
@@ -371,7 +449,7 @@ async def test_github_connection(
                 )
     except GitHubRateLimitError as exc:
         status_label = f"HTTP {exc.status_code}" if exc.status_code else "rate limit"
-        retry_hint = _format_retry_after(exc.retry_after)
+        retry_hint = _format_retry_after(exc.retry_after) if has_retry_header else None
         details = (
             f"GitHub temporarily throttled requests. {retry_hint}"
             if retry_hint
@@ -464,8 +542,15 @@ async def test_github_connection(
             exc,
             api_base_env="GITHUB_API_BASE",
         )
+    except Exception as exc:
+        return _unexpected_exception_result(
+            ProviderType.GITHUB,
+            exc,
+            api_base_env="GITHUB_API_BASE",
+        )
     finally:
-        await provider.aclose()
+        if provider is not None:
+            await provider.aclose()
 
     try:
         payload = response.json()
@@ -493,14 +578,18 @@ async def test_github_connection(
                 message="Connected to GitHub Actions, but no repositories were found.",
                 details=(
                     "Authentication succeeded, though 0 repositories are visible to this token. "
-                    "Check repository selection and Metadata read permissions on your token."
+                    "Check repository selection, Metadata and Actions read permissions, and "
+                    "SAML SSO authorization if required."
                 ),
             )
         return ConnectionTestResult(
             ok=True,
             provider=ProviderType.GITHUB,
             message="Connected to GitHub Actions.",
-            details="Token authentication and repository access verified.",
+            details=(
+                "Token authentication and repository listing verified. Actions read "
+                "permissions are verified during sync."
+            ),
         )
 
     owner_label = "organization" if effective_owner_type == "org" else "user"
@@ -508,12 +597,14 @@ async def test_github_connection(
         if effective_owner_type == "org":
             details = (
                 "Authentication succeeded, though 0 repositories were returned for this "
-                "organization. Verify repository access and SAML SSO authorization if required."
+                "organization. Verify repository access, Actions read permissions, and "
+                "SAML SSO authorization if required."
             )
         else:
             details = (
                 "Authentication succeeded, though 0 public repositories were returned. "
-                "Private repositories owned by the authenticated user are discovered during sync."
+                "Private repositories owned by the authenticated user and Actions read "
+                "permissions are verified during sync."
             )
         return ConnectionTestResult(
             ok=True,
@@ -522,11 +613,20 @@ async def test_github_connection(
             details=details,
         )
 
+    if effective_owner_type == "org":
+        details = (
+            "Repository listing verified. Actions read permissions and SAML SSO access "
+            "for private organization repositories are verified during sync."
+        )
+    else:
+        details = (
+            "Repository listing verified. Actions read permissions are verified during sync."
+        )
     return ConnectionTestResult(
         ok=True,
         provider=ProviderType.GITHUB,
         message=f"Connected to GitHub {owner_label} '{owner}'.",
-        details="Token authentication and repository access verified.",
+        details=details,
     )
 
 
