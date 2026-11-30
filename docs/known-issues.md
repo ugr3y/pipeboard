@@ -33,8 +33,8 @@ findings are kept under [Resolved history](#resolved-history).
 |---|---|
 | **Date** | 2026-11-30 |
 | **Code** | `main` at `43cf26f` (#17, `feat/plug-and-play`, tagged `v1.0.0`), including #16 (plug-and-play Phase 5), #18 (v1.0.0 pre-release review fixes and README overhaul) and #19 (v1.0.0 release commit) |
-| **Findings** | 68 total: 64 fixed (Batches 1–7, #13, #14, #16, #18 and #19), 4 won't fix (PB-035, PB-043, PB-049: mitigated by loopback port binding, PB-051: verbose-only Chrome hint), **0 open**. |
-| **Batches** | Batch 1: `b782f86` · Batch 2: `c5ab15b` · Batch 3: PR #2 · Batch 4: PR #3 · Batch 5: PR #4 · Batch 6: PR #5 · #16: PB-046, PB-047, PB-048, PB-050 · #18: PB-052, PB-053, DOC-12 · #19: PB-054 · Batch 7 (unmerged): PB-055, PB-056 |
+| **Findings** | 68 total: 64 fixed (Batches 1–6, #13, #14, #16, #18, #19 and #21), 4 won't fix (PB-035, PB-043, PB-049: mitigated by loopback port binding, PB-051: verbose-only Chrome hint), **0 open**. |
+| **Batches** | Batch 1: `b782f86` · Batch 2: `c5ab15b` · Batch 3: PR #2 · Batch 4: PR #3 · Batch 5: PR #4 · Batch 6: PR #5 · #16: PB-046, PB-047, PB-048, PB-050 · #18: PB-052, PB-053, DOC-12 · #19: PB-054 · #21: PB-055, PB-056 |
 | **Tests** | `.venv/bin/pytest -q`: **580 passed** |
 | **Lint** | `.venv/bin/ruff check app tests scripts`: 0 errors |
 | **Docker** | `scripts/smoke-test.sh pipeboard:dev` passes (env-configured, Setup Mode with setup and restart, remote setup token; arm64) |
@@ -113,8 +113,8 @@ The next full review should move these findings to
 | PB-044 | A manual sync still running during a settings reload can write a stale `last_sync_error` | Runtime / Poller | Fixed (#14) |
 | PB-046 | `*_API_BASE` hostnames are not checked for invalid characters (`https://<b>x</b>` is accepted) | Config | Fixed (#16) |
 | PB-053 ✔︎ | A provider token with a non-ASCII character makes Setup and Settings saves return 500 instead of a form error | Config / Routes | Fixed (#18) |
-| PB-055 ✔︎ | A Bitbucket workspace entered as a URL (`bitbucket.org/<workspace>`) fails Test Connection but is accepted on save | Config / UI | Fixed (Batch 7) |
-| PB-056 ✔︎ | A bare Atlassian API token (without `email:`) is accepted with Basic auth and only fails as a 401 | Config / UI | Fixed (Batch 7) |
+| PB-055 ✔︎ | A Bitbucket workspace entered as a URL (`bitbucket.org/<workspace>`) fails Test Connection but is accepted on save | Config / UI | Fixed (#21) |
+| PB-056 ✔︎ | A bare Atlassian API token (without `email:`) is accepted with Basic auth and only fails as a 401 | Config / UI | Fixed (#21) |
 
 ### Nits
 
@@ -1215,7 +1215,7 @@ The next full review should move these findings to
   `422` that names `BITBUCKET_WORKSPACE`, at startup and on save, so saving
   and Test Connection agree. Add the same normalization to the probe and a
   regression test for both paths.
-- **Resolution (Batch 7):** `Settings._validate_bitbucket_workspace` keeps
+- **Resolution (#21):** `Settings._validate_bitbucket_workspace` keeps
   the first path segment of any `bitbucket.org` web or HTTPS clone URL
   (`https://bitbucket.org/acme/repo/src/main` → `acme`) and otherwise
   requires a single path segment, so a save, Test Connection and startup
@@ -1240,7 +1240,7 @@ The next full review should move these findings to
 - **Scenario:** A user pastes only the API token from id.atlassian.com
   into the token field, keeps Basic auth and saves.
 - **Found:** v1.0.0 setup against a real workspace (2026-11-30).
-- **Resolution (Batch 7):** New optional `BITBUCKET_EMAIL` setting and an
+- **Resolution (#21):** New optional `BITBUCKET_EMAIL` setting and an
   "Atlassian email" field, shown only for Basic auth; the header encodes
   `email:token`. `BITBUCKET_TOKEN=email:api_token` and a pre-encoded Base64
   pair still work. `Settings._validate_bitbucket_basic_credential` rejects a
