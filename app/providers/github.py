@@ -32,6 +32,7 @@ from app.models import (
     make_repo_key,
 )
 from app.providers.base import (
+    USER_AGENT,
     ProviderAPIError,
     ProviderNotFoundError,
     ProviderRateLimitError,
@@ -350,7 +351,7 @@ class GitHubProvider:
         headers = {
             "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28",
-            "User-Agent": "PipeBoard/0.1.0",
+            "User-Agent": USER_AGENT,
         }
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
@@ -365,7 +366,7 @@ class GitHubProvider:
         # Separate client with NO Authorization header for signed log blob redirects.
         # Redirects are followed manually with scheme and hop limits (PB-020).
         self._blob_client = httpx.AsyncClient(
-            headers={"User-Agent": "PipeBoard/0.1.0"},
+            headers={"User-Agent": USER_AGENT},
             timeout=timeout,
             follow_redirects=False,
             transport=blob_transport or transport,

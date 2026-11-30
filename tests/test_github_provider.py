@@ -9,6 +9,7 @@ import time
 import httpx
 import pytest
 
+from app import __version__
 from app.models import (
     PipelineRun,
     PipelineStatus,
@@ -95,6 +96,9 @@ async def test_github_provider_protocol_and_headers():
     assert seen_headers["authorization"] == "Bearer ghp_test_token"
     assert seen_headers["accept"] == "application/vnd.github+json"
     assert seen_headers["x-github-api-version"] == "2022-11-28"
+    # PB-054: the User-Agent follows the package version instead of a hardcoded one.
+    assert seen_headers["user-agent"] == f"PipeBoard/{__version__}"
+    assert prov._blob_client.headers["User-Agent"] == f"PipeBoard/{__version__}"
 
 
 @pytest.mark.asyncio
