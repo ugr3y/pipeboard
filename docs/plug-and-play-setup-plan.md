@@ -242,6 +242,7 @@ flowchart LR
   - `PB-046` (`app/config.py`): validate `*_API_BASE` hostnames as DNS names (IDNA-encodable `[A-Za-z0-9-]` labels) or IP literals, rejecting invalid characters with a message naming the setting.
   - `PB-047` (`app/templates/partials/config_form.html`, `app/templates/base.html`, `app/static/input.css`): collapse idle `.htmx-indicator` spinners inside config Test Connection and Submit buttons so they don't reserve extra left padding (keep `base.html` and `input.css` in sync for dev and Docker builds).
   - `PB-048` (`app/templates/partials/config_form.html`, `app/static/pipeboard.js`): clear stale `#config-form-error` alerts when the user edits form inputs or toggles a provider section.
+  - Refresh the `Current status` table in `docs/known-issues.md` (commit/branch, test count, and closed status for `PB-046`–`PB-048`) as `feat/plug-and-play` lands on `main`.
 - [ ] **`README.md`**
   - Lead **Quick Start** with the 1-command plug-and-play `docker run` flow (`-v pipeboard_data:/data`, open `http://localhost:8000`, configure in browser).
   - Keep the headless `.env` / environment-variable workflow documented immediately below, explaining precedence (**Env > `.env` > `/data/config.json`**).
@@ -251,4 +252,4 @@ flowchart LR
 - `ruff check app tests scripts` passes.
 - `pytest` passes.
 - `docker build -t pipeboard:dev . && scripts/smoke-test.sh pipeboard:dev` passes both env-configured and Setup Mode checks.
-- Manual walkthrough verified on a live Docker container (first-run setup, Test Connection, password prompt, container restart persistence, `/settings` update, remote `ALLOWED_HOSTS` setup token).
+- Manual walkthrough verified on a live Docker container (compiled Tailwind v4 `app.css` rendering on `/setup` and `/settings`, provider toggle reload & Back-navigation `pageshow` sync, first-run setup, Test Connection, password prompt, container restart persistence, `/settings` update, remote `ALLOWED_HOSTS` setup token, and `PB-047`/`PB-048` fixes).
