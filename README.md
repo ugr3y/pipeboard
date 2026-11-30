@@ -339,7 +339,7 @@ environment variables  >  .env  >  /data/config.json (browser settings)  >  defa
 Every setting below — except the network and storage variables (`ALLOWED_HOSTS`, `PUBLIC_ORIGIN`, `ALLOW_INSECURE_API_BASE`, `SETUP_TOKEN`, `DATABASE_PATH`, `CONFIG_PATH`) — can be configured either in the browser (`/setup` / `/settings`) or via environment variables. Empty values (`VAR=`) count as unset and fall through to the next source or default.
 
 <details>
-<summary><strong>Full Configuration Reference (24 environment variables)</strong></summary>
+<summary><strong>Full Configuration Reference (25 environment variables)</strong></summary>
 
 | Variable | Required | Default | Description |
 | :--- | :---: | :--- | :--- |
