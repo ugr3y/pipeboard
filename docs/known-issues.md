@@ -33,7 +33,7 @@ findings are kept under [Resolved history](#resolved-history).
 |---|---|
 | **Date** | 2026-11-30 |
 | **Code** | `main` at `ca9686b` (PR #5 merged) |
-| **Findings** | 56 findings: 55 closed (53 fixed across Batches 1–6 and the Phase 2 follow-ups, 2 won't fix: PB-035, PB-043), 1 open (PB-044, P3). |
+| **Findings** | All 56 closed: 54 fixed (Batches 1–6, the Phase 2 follow-ups and #14), 2 won't fix (PB-035, PB-043). No open items. |
 | **Batches** | Batch 1: `b782f86` · Batch 2: `c5ab15b` · Batch 3: PR #2 · Batch 4: PR #3 · Batch 5: PR #4 · Batch 6: PR #5 |
 | **Tests** | `.venv/bin/pytest -q`: **308 passed** |
 | **Lint** | `.venv/bin/ruff check app tests`: 0 errors |
@@ -107,7 +107,7 @@ The next full review should move these findings to
 | PB-035 | Empty optional inputs override workflow defaults on dispatch | GitHub provider | Won't fix (UI prefills workflow defaults) |
 | PB-036 | Expected API errors during the initial sync are logged as unexpected tracebacks | Poller | Fixed (Batch 2, c5ab15b) |
 | PB-043 | YAML 1.1 coercion corrupts Bitbucket variable defaults and allowed values | Bitbucket parser | Won't fix (matches Bitbucket's own YAML 1.1 parsing) |
-| PB-044 | A manual sync still running during a settings reload can write a stale `last_sync_error` | Runtime / Poller | Open |
+| PB-044 | A manual sync still running during a settings reload can write a stale `last_sync_error` | Runtime / Poller | Fixed (#14) |
 
 ### Nits
 
@@ -999,13 +999,33 @@ The next full review should move these findings to
   which clears the error while the new providers are healthy, so it lasts at
   most one poll tick.
 - **Found:** Review of PR #11 (plug-and-play Phase 2).
-- **Why it is not fixed yet:** Making a reload wait for `PipelinePoller._sync_lock`
+- **Rejected approach:** Making a reload wait for `PipelinePoller._sync_lock`
   would stall `/settings` saves behind a slow manual sync (many repositories,
   rate-limit backoff).
 - **Fix direction:** Either tag sync state with a configuration generation
   and drop writes from an older generation, or cancel in-flight manual syncs
-  of the old poller before closing its providers. Revisit if the stale error
-  shows up in practice or once Phase 4 makes reloads routine.
+  of the old poller before closing its providers.
+- **Resolution (#14):** The second option, without schema changes or waiting:
+  - `sync_all()` runs manual syncs as tracked tasks. `PipelinePoller.stop()`
+    cancels and awaits them, so their `is_syncing` reset lands before it
+    returns. The interrupted request gets `SyncInterruptedError`, shown as an
+    info toast (HTMX) or `503` with `Retry-After` (JSON), because the new
+    poller starts its own sync straight away.
+  - `stop()` retires the poller (`_stopped`, cleared by `start()`). A retired
+    poller refuses new syncs and drops every sync-state write
+    (`last_sync_error`, `rate_limit_until*`, `last_full_sync`) through one
+    guarded `_write_state()`. That also covers untracked `refresh_repo()`
+    background tasks, which can still log a closed-client warning (noise only).
+  - `PipeBoardRuntime._commit` now stops the old poller, clears stale state
+    (including `is_syncing`), then publishes, so the cleanup cannot wipe state
+    the new poller wrote.
+
+  Regression tests: `test_stop_cancels_in_flight_manual_sync_and_resets_is_syncing`,
+  `test_stop_during_is_syncing_write_still_resets_it`,
+  `test_cancelling_the_caller_still_cancels_the_manual_sync`,
+  `test_stopped_poller_drops_sync_state_writes_and_refuses_syncs`,
+  `test_reload_interrupts_manual_sync_without_stale_state`,
+  `test_reload_clears_old_state_before_publishing`.
 
 ## Nit details
 
