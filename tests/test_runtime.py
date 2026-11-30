@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import gc
 import json
 import logging
 import stat
+import threading
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -22,7 +24,7 @@ from app.main import create_app
 from app.models import ProviderType
 from app.routes.api import router as api_router
 from app.routes.ui import router as ui_router
-from app.runtime import PipeBoardRuntime, SetupAlreadyCompletedError
+from app.runtime import PipeBoardRuntime, SetupAlreadyCompletedError, resolve_log_level
 from app.security import require_configured
 from tests.conftest import make_settings
 
@@ -535,35 +537,89 @@ async def test_configuration_survives_restart(data_dir: Path) -> None:
         assert logging.getLogger().level == logging.DEBUG
 
 
-async def test_unknown_log_level_does_not_break_reload(data_dir: Path) -> None:
+async def test_log_level_is_normalized_and_invalid_names_rejected(data_dir: Path) -> None:
     async with _running(_env_app(start_poller=True), host="localhost") as (client, runtime):
         await runtime.apply_ui_config(BITBUCKET_SETUP, from_setup=True)
-        old_bitbucket = runtime.providers[ProviderType.BITBUCKET]
-        closed: list[str] = []
-        original_close = old_bitbucket.aclose
-
-        async def tracking_close() -> None:
-            closed.append("bitbucket")
-            await original_close()
-
-        old_bitbucket.aclose = tracking_close  # type: ignore[method-assign]
 
         await runtime.apply_ui_config({"log_level": " debug "}, from_setup=False)
         assert logging.getLogger().level == logging.DEBUG
+        assert _read_config(data_dir)["log_level"] == "DEBUG"
 
-        # logging.BASIC_FORMAT exists but is not a level: getattr() would crash setLevel.
-        await runtime.apply_ui_config({"log_level": "basic_format"}, from_setup=False)
-        assert logging.getLogger().level == logging.INFO
-        assert closed == ["bitbucket"]
-        assert runtime.poller is not None and runtime.poller._task is not None
+        await runtime.apply_ui_config({"log_level": "warn"}, from_setup=False)
+        assert logging.getLogger().level == logging.WARNING
+        assert _read_config(data_dir)["log_level"] == "WARNING"
+
+        poller, providers = runtime.poller, runtime.providers
+        saved = (data_dir / "config.json").read_text()
+        # logging.BASIC_FORMAT exists but is not a level; NOTSET would log everything.
+        for name in ("basic_format", "notset"):
+            with pytest.raises(ValidationError, match="LOG_LEVEL"):
+                await runtime.apply_ui_config({"log_level": name}, from_setup=False)
+        assert runtime.poller is poller and runtime.providers is providers
+        assert poller is not None and poller._task is not None
+        assert (data_dir / "config.json").read_text() == saved
+        assert runtime.settings.log_level == "WARNING"
+        assert logging.getLogger().level == logging.WARNING
         assert (await client.get("/health")).json()["mode"] == "running"
 
-    # The saved value must not brick the next boot either.
-    assert _read_config(data_dir)["log_level"] == "basic_format"
-    logging.getLogger().setLevel(logging.WARNING)
-    async with _running(_env_app(), host="localhost") as (_, runtime):
-        assert runtime.is_configured
-        assert logging.getLogger().level == logging.INFO
+
+def test_invalid_stored_log_level_fails_fast_at_boot(data_dir: Path) -> None:
+    data_dir.mkdir()
+    (data_dir / "config.json").write_text(
+        json.dumps({"version": 1, "settings": {**BITBUCKET_SETUP, "log_level": "basic_format"}})
+    )
+    with pytest.raises(ValidationError, match="LOG_LEVEL"):
+        create_app(start_poller=False)
+
+
+def test_resolve_log_level_falls_back_to_info(caplog: pytest.LogCaptureFixture) -> None:
+    # Defense in depth for values that never went through Settings validation.
+    assert resolve_log_level(" debug ") == logging.DEBUG
+    assert resolve_log_level("WARN") == logging.WARNING
+    with caplog.at_level(logging.WARNING, logger="app.runtime"):
+        assert resolve_log_level("basic_format") == logging.INFO
+    assert "Unknown LOG_LEVEL" in caplog.text
+
+
+async def test_cancelled_reload_with_failed_save_leaves_no_unretrieved_error(
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    loop = asyncio.get_running_loop()
+    loop_errors: list[dict[str, object]] = []
+    previous_handler = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, context: loop_errors.append(context))
+    try:
+        async with _running(_env_app(), host="localhost") as (_, runtime):
+            entered, release = asyncio.Event(), threading.Event()
+
+            def blocking_failing_save(values: object) -> None:
+                loop.call_soon_threadsafe(entered.set)
+                release.wait(timeout=5)
+                raise ConfigStoreError("disk full")
+
+            monkeypatch.setattr(runtime.config_store, "save", blocking_failing_save)
+            task = asyncio.create_task(runtime.apply_ui_config(BITBUCKET_SETUP, from_setup=True))
+            await entered.wait()
+            task.cancel()
+            await asyncio.sleep(0)
+            release.set()
+            with (
+                caplog.at_level(logging.WARNING, logger="app.runtime"),
+                pytest.raises(asyncio.CancelledError),
+            ):
+                await task
+            del task
+
+            assert "disk full" in caplog.text
+            assert not runtime.is_configured
+            assert runtime.providers == {}
+        gc.collect()
+        await asyncio.sleep(0)
+    finally:
+        loop.set_exception_handler(previous_handler)
+    assert not [c for c in loop_errors if "never retrieved" in str(c.get("message"))]
 
 
 async def test_cancelled_reload_still_commits_consistently(data_dir: Path) -> None:

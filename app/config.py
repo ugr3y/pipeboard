@@ -58,6 +58,15 @@ def _host_for_allowlist(hostname: str) -> str:
     return f"[{hostname}]" if ":" in hostname else hostname
 
 
+# Accepted LOG_LEVEL values (case-insensitive), stored by their canonical name. NOTSET is
+# excluded: on the root logger it means "log everything", which is never what is meant.
+LOG_LEVELS: tuple[str, ...] = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
+_LOG_LEVEL_ALIASES: dict[str, str] = {
+    **{name: name for name in LOG_LEVELS},
+    "WARN": "WARNING",
+    "FATAL": "CRITICAL",
+}
+
 # Settings with a non-empty default, where an empty value (``VAR=``) means "use the default"
 # instead of failing validation (or, for DATABASE_PATH, silently using a temporary database).
 # Secrets are not listed: their default is already empty.
@@ -317,6 +326,18 @@ class Settings(BaseSettings):
         except re.error as exc:
             raise ValueError(f"Invalid REPO_FILTER_REGEX: {exc}") from exc
         return value
+
+    @field_validator("log_level")
+    @classmethod
+    def _validate_log_level(cls, value: str) -> str:
+        # Normalized to one spelling so config.json and the Settings form agree. Not
+        # getattr(logging, ...): that also resolves non-levels such as BASIC_FORMAT.
+        level = _LOG_LEVEL_ALIASES.get(value.strip().upper())
+        if level is None:
+            raise ValueError(
+                f"Invalid LOG_LEVEL {value.strip()!r}: expected one of {', '.join(LOG_LEVELS)}."
+            )
+        return level
 
     @field_validator("bitbucket_api_base", "github_api_base")
     @classmethod

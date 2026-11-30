@@ -264,6 +264,17 @@ class PipeBoardRuntime:
             except asyncio.CancelledError:
                 if not commit.done():
                     await asyncio.wait({commit})  # keep holding the reload lock
+                # The caller only learns it was cancelled; mark a failed commit's error
+                # (e.g. ConfigStoreError) as retrieved so asyncio does not warn about it.
+                # The commit may also have failed just before the cancellation arrived. It
+                # is still running only if this caller was cancelled again while waiting.
+                if commit.done() and not commit.cancelled():
+                    error = commit.exception()
+                    if error is not None:
+                        logger.warning(
+                            "Configuration change failed while its request was cancelled: %s",
+                            error,
+                        )
                 raise
             return new_settings
 
