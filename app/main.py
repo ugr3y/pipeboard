@@ -19,7 +19,12 @@ from app.config_store import ConfigStore, read_env_overrides, resolve_merged_set
 from app.routes.api import router as api_router
 from app.routes.config_routes import router as config_router
 from app.routes.ui import router as ui_router
-from app.runtime import PipeBoardRuntime, resolve_log_level, snapshot_from_settings
+from app.runtime import (
+    PipeBoardRuntime,
+    RequestTrackingMiddleware,
+    resolve_log_level,
+    snapshot_from_settings,
+)
 from app.security import SECURITY_HEADERS, SecurityHeadersMiddleware
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -98,8 +103,22 @@ def create_app(
         openapi_url=None,
     )
 
-    # Host allowlist blocks DNS rebinding; added first so SecurityHeadersMiddleware (outermost)
-    # also decorates its 400 responses.
+    runtime = PipeBoardRuntime(
+        app.state,
+        resolved_settings,
+        env_snapshot=env_snapshot,
+        config_store=config_store,
+        stored_config=stored_config,
+        start_poller=start_poller,
+        bitbucket_transport=bitbucket_transport,
+        github_transport=github_transport,
+        github_blob_transport=github_blob_transport,
+    )
+
+    # Innermost: a reload keeps old providers open until requests using them finish.
+    app.add_middleware(RequestTrackingMiddleware, runtime=runtime)
+    # Host allowlist blocks DNS rebinding; added before SecurityHeadersMiddleware (outermost)
+    # so that middleware also decorates its 400 responses.
     app.add_middleware(
         TrustedHostMiddleware,
         allowed_hosts=resolved_settings.parsed_allowed_hosts,
@@ -115,18 +134,6 @@ def create_app(
         )
 
     app.add_exception_handler(Exception, _unhandled_error)
-
-    PipeBoardRuntime(
-        app.state,
-        resolved_settings,
-        env_snapshot=env_snapshot,
-        config_store=config_store,
-        stored_config=stored_config,
-        start_poller=start_poller,
-        bitbucket_transport=bitbucket_transport,
-        github_transport=github_transport,
-        github_blob_transport=github_blob_transport,
-    )
 
     STATIC_DIR.mkdir(parents=True, exist_ok=True)
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
