@@ -408,6 +408,8 @@ async def test_settings_reload_swaps_providers_and_poller(
                 "allowed_hosts": "*",
                 "poll_interval_active": "20",
                 "bitbucket_auth_type": "BASIC",
+                # Basic auth with a bare API token needs the account email.
+                "bitbucket_email": " dev@example.com ",
             },
             from_setup=False,
         )
@@ -424,6 +426,7 @@ async def test_settings_reload_swaps_providers_and_poller(
         assert settings.allowed_hosts == "localhost,127.0.0.1"
         assert settings.poll_interval_active == 20
         assert settings.bitbucket_auth_type == "basic"
+        assert settings.bitbucket_email == "dev@example.com"
 
         health = (await client.get("/health")).json()
         assert health["providers"] == ["bitbucket", "github"]
@@ -435,6 +438,7 @@ async def test_settings_reload_swaps_providers_and_poller(
     assert stored["bitbucket_token"] == "bb-secret-token"
     assert stored["poll_interval_active"] == 20
     assert stored["bitbucket_auth_type"] == "basic"
+    assert stored["bitbucket_email"] == "dev@example.com"
 
 
 async def test_clear_removes_saved_secrets_and_blank_resets_defaults(data_dir: Path) -> None:

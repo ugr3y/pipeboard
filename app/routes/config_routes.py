@@ -52,6 +52,7 @@ CLEARABLE_SECRETS: tuple[str, ...] = (
 _PROVIDER_FIELDS: dict[ProviderType, tuple[str, ...]] = {
     ProviderType.BITBUCKET: (
         "bitbucket_workspace",
+        "bitbucket_email",
         "bitbucket_token",
         "bitbucket_auth_type",
         "bitbucket_api_base",
@@ -77,6 +78,7 @@ _UNPROCESSABLE = 422
 
 FIELD_LABELS: dict[str, str] = {
     "bitbucket_workspace": "Bitbucket workspace",
+    "bitbucket_email": "Bitbucket email",
     "bitbucket_token": "Bitbucket token",
     "bitbucket_auth_type": "Bitbucket auth type",
     "bitbucket_api_base": "Bitbucket API base URL",
@@ -203,7 +205,7 @@ def _parse_config_form(
     if not _bitbucket_on(form, locked):
         for name in _PROVIDER_FIELDS[ProviderType.BITBUCKET]:
             updates.pop(name, None)
-        clear |= _BITBUCKET_REQUIRED
+        clear |= _BITBUCKET_REQUIRED | {"bitbucket_email"}
     github_on = _github_on(form, runtime)
     updates["github_enabled"] = "true" if github_on else "false"
     if not github_on:

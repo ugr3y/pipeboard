@@ -89,12 +89,13 @@
 </div>
 {%- endmacro -%}
 
-{%- macro select_field(name, label, f, options, help="") -%}
+{%- macro select_field(name, label, f, options, help="", onchange="") -%}
 <div>
   {{ field_label(name, label, f) }}
   <select
     id="cfg-{{ name }}"
     name="{{ name }}"
+    {%- if onchange %} onchange="{{ onchange }}"{% endif %}
     {%- if f.locked %} disabled{% endif %}
     {{- described_by(name, f, help) }}
     class="mt-1.5 {{ input_cls }}"
@@ -216,10 +217,14 @@
       <fieldset id="cfg-bitbucket-fields" class="mt-4 min-w-0 space-y-4 disabled:opacity-50"{% if not bitbucket_on %} disabled{% endif %}>
         <legend class="sr-only">Bitbucket Cloud connection</legend>
         <div class="grid gap-4 sm:grid-cols-2">
-          {{ text_field("bitbucket_workspace", "Workspace", fields.bitbucket_workspace, help="The slug in bitbucket.org/<workspace>.", placeholder="acme") }}
-          {{ select_field("bitbucket_auth_type", "Auth type", fields.bitbucket_auth_type, [("basic", "Atlassian API token (all plans)"), ("bearer", "Workspace access token (Premium)")]) }}
+          {{ text_field("bitbucket_workspace", "Workspace", fields.bitbucket_workspace, help="Only the slug: for bitbucket.org/acme, enter acme.", placeholder="acme") }}
+          {{ select_field("bitbucket_auth_type", "Auth type", fields.bitbucket_auth_type, [("basic", "Atlassian API token (all plans)"), ("bearer", "Workspace access token (Premium)")], onchange="PipeBoard.syncBitbucketAuthFields()") }}
         </div>
-        {{ secret_field("bitbucket_token", "Bitbucket token", fields.bitbucket_token, help="API token as email:api_token, or a workspace access token. Needs read:repository and read:pipeline scopes (plus write:pipeline to trigger runs).") }}
+        {#- Basic auth only. Hidden, not disabled, for Bearer: a stored email is kept but unused. #}
+        <div data-bitbucket-basic-only{% if fields.bitbucket_auth_type.value == "bearer" %} hidden{% endif %}>
+          {{ text_field("bitbucket_email", "Atlassian email", fields.bitbucket_email, help="The email of the Atlassian account that created the API token.", placeholder="you@example.com", inputmode="email") }}
+        </div>
+        {{ secret_field("bitbucket_token", "Bitbucket token", fields.bitbucket_token, help="Paste only the token itself. Needs read:repository and read:pipeline scopes (plus write:pipeline to trigger runs).") }}
         <details>
           <summary class="cursor-pointer text-xs font-medium text-slate-400 hover:text-slate-200">Advanced</summary>
           <div class="mt-3">
