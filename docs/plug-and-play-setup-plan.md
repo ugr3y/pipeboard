@@ -259,12 +259,14 @@ flowchart LR
 - **`PB-048`:** `pipeboard.js` clears `#config-form-error` on `input`, `change` and `htmx:beforeRequest` from inside `#config-form`, but not on the form's own submit.
 - **README version:** the Quick Start examples use `1.0.0` (the plug-and-play release), so they're only valid once `v1.0.0` is tagged.
 
-### Open Decisions (PR #16)
-1. **Compose binds `127.0.0.1` by default (`PB-049`).** Existing Compose users who open PipeBoard from other machines must set `PIPEBOARD_BIND=0.0.0.0`; the README upgrade notes say so. The alternative is to keep `0.0.0.0` and rely on the docs. Optional `env_file` also needs Docker Compose 2.24 or later.
-2. **`.env.example` lists defaults commented out**, which goes beyond the plan, so a copied file locks only `BITBUCKET_AUTH_TYPE` in `/settings`.
-3. **README examples use `1.0.0`**, so they only work once `v1.0.0` is tagged. `/health` still reports `0.1.0` until the release commit bumps `pyproject.toml` and `app/__init__.py`.
-4. **`PB-049` status:** it is currently "Won't fix in code (mitigated)". Change it to `Open` to keep it in the open count.
-5. **`PB-046` rejects underscores** in API base hostnames, which also rejects Docker Compose mock servers named like `mock_server`.
+### Decisions (PR #16, resolved 2026-11-30)
+All five were accepted as implemented. Decision 3 carries a release condition.
+
+1. **Compose binds `127.0.0.1` by default (`PB-049`): accepted.** `PB-049` was reproduced: on a port published on all interfaces, a LAN client completed setup with a forged `Host: localhost`. Existing Compose users who open PipeBoard from other machines must set `PIPEBOARD_BIND=0.0.0.0` in `.env`, where LAN access already needed `ALLOWED_HOSTS`. The README upgrade notes and `.env.example` document it. Keeping `0.0.0.0` would leave every fresh `docker compose up` exposed until setup is done. Optional `env_file` also needs Docker Compose 2.24 or later.
+2. **`.env.example` lists defaults commented out: accepted.** Every non-empty `.env` value locks its field in `/settings`, and the old example locked about 14, including `GITHUB_ENABLED=false`. Only `BITBUCKET_AUTH_TYPE=basic` stays set, because the code default (`bearer`) breaks the recommended Atlassian API token. A test pins that an unedited copy locks only that field.
+3. **README examples use `1.0.0`: accepted, on condition.** The release must follow soon after `feat/plug-and-play` lands on `main`: bump `pyproject.toml` and `app/__init__.py` to `1.0.0` and tag `v1.0.0`. Until then, the Quick Start `docker run` and the `.env.example` download fail, and `/health` reports `0.1.0`. If the release may be delayed, keep `0.1.0` on `main` and switch to `1.0.0` in the release commit.
+4. **`PB-049` stays "Won't fix in code (mitigated)": accepted.** Docker Desktop shows local and LAN clients from the same address (`192.168.65.1`), so no code check can tell them apart there. Always requiring a token would undo design decision 5. A Linux-only partial fix is recorded as an option in `docs/known-issues.md`; reopen `PB-049` if it is taken up.
+5. **`PB-046` rejects underscores in API base hostnames: accepted.** Underscores aren't valid in DNS hostnames. The only cost is development-only `http://` mock servers with Compose service names like `mock_server`, which can use `mock-server` or an IP address.
 
 ### Exit Criteria
 - [x] `ruff check app tests scripts` passes.
@@ -277,7 +279,7 @@ flowchart LR
   - [x] `PB-048`: in headless Chrome over CDP, a form error clears on a provider toggle, on typing, and on Test Connection.
   - [x] Setup, Test Connection, restart persistence and the remote setup token are covered by the smoke test, through the API.
 
-  Still to do by hand in a browser:
+  Still to do by hand in a browser (in progress):
   - `/settings` rendering and a save on the live container.
   - Provider toggle reload and Back-navigation `pageshow` sync.
   - The browser's Basic Auth password prompt.
