@@ -33,8 +33,8 @@ findings are kept under [Resolved history](#resolved-history).
 |---|---|
 | **Date** | 2026-11-30 |
 | **Code** | `feat/plug-and-play` + #16 (`feat/docker-docs-phase5`, plug-and-play Phase 5) + the v1.0.0 pre-release review fixes; swap in the merge commit once `feat/plug-and-play` lands on `main` |
-| **Findings** | 66 total: 60 fixed (Batches 1–6, #13, #14, #16 and the v1.0.0 review), 4 won't fix (PB-035, PB-043, PB-049: mitigated by loopback port binding, PB-051: verbose-only Chrome hint), **2 open** (PB-054 for the v1.0.0 release commit; DOC-12 in progress in the README overhaul). |
-| **Batches** | Batch 1: `b782f86` · Batch 2: `c5ab15b` · Batch 3: PR #2 · Batch 4: PR #3 · Batch 5: PR #4 · Batch 6: PR #5 · #16: PB-046, PB-047, PB-048, PB-050 · v1.0.0 review: PB-052, PB-053 |
+| **Findings** | 66 total: 61 fixed (Batches 1–6, #13, #14, #16, the v1.0.0 review and the README overhaul), 4 won't fix (PB-035, PB-043, PB-049: mitigated by loopback port binding, PB-051: verbose-only Chrome hint), **1 open** (PB-054 for the v1.0.0 release commit). |
+| **Batches** | Batch 1: `b782f86` · Batch 2: `c5ab15b` · Batch 3: PR #2 · Batch 4: PR #3 · Batch 5: PR #4 · Batch 6: PR #5 · #16: PB-046, PB-047, PB-048, PB-050 · v1.0.0 review: PB-052, PB-053 · README overhaul: DOC-12 |
 | **Tests** | `.venv/bin/pytest -q`: **557 passed** |
 | **Lint** | `.venv/bin/ruff check app tests scripts`: 0 errors |
 | **Docker** | `scripts/smoke-test.sh pipeboard:dev` passes (env-configured, Setup Mode with setup and restart, remote setup token; arm64) |
@@ -145,7 +145,7 @@ The next full review should move these findings to
 | DOC-09 | The plan says "SHA-1-only signatures → 401" | `docs/github-actions-plan.md` (Phase 5) | Fixed (Batch 3, #2) |
 | DOC-10 | The plan says `docker compose build` was not run (now verified) | `docs/github-actions-plan.md` (Phase 5 follow-ups) | Fixed (Batch 6, #5) |
 | DOC-11 | Phase 1/2 spec claims overstate the pagination, redirect and truncation behaviour | `docs/github-actions-plan.md` (Phases 1–2) | Fixed (Batch 5, #4) |
-| DOC-12 | The upgrade notes don't say that an unknown `LOG_LEVEL` now stops startup | `README.md:119-128` | In progress (README overhaul) |
+| DOC-12 | The upgrade notes don't say that an unknown `LOG_LEVEL` now stops startup | `README.md:169, :356` | Fixed (README overhaul) |
 
 ---
 
@@ -1391,14 +1391,17 @@ The next full review should move these findings to
   match the hardened origin/path pagination, redirect, streaming tail
   truncation, owner-qualified `make_repo_key`, secondary rate-limit, and
   pagination-cap behavior.*
-- **DOC-12** (`README.md:119-128`, "Upgrading from an earlier version?"):
+- **DOC-12** (`README.md:169`, `:356`, "Upgrading from an earlier version (0.1.0 → 1.0.0)"):
   0.1.0 fell back to `INFO` for an unknown `LOG_LEVEL`. Since PB-045, values
   such as `trace`, `verbose` or `NOTSET` stop PipeBoard at startup, so an old
   `.env` with one of them crash-loops after the upgrade. The strictness is
   intended; the upgrade notes should list it with the accepted values
   (`DEBUG`, `INFO`, `WARNING`/`WARN`, `ERROR`, `CRITICAL`/`FATAL`). Found in
-  the v1.0.0 pre-release review. In progress as part of the README overhaul;
-  line numbers will move with it.
+  the v1.0.0 pre-release review.
+  *Fixed (README overhaul): documented strict `LOG_LEVEL` startup validation
+  and accepted values/aliases (`DEBUG`, `INFO`, `WARNING`/`WARN`, `ERROR`,
+  `CRITICAL`/`FATAL`) in the README upgrade notes and Configuration Reference
+  table.*
 
 ---
 
