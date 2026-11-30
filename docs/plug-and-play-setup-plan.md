@@ -52,7 +52,7 @@ flowchart LR
 | **Phase 2** | `PipeBoardRuntime` hot-reload, Setup Mode boot & route gating | `app/runtime.py`, `app/main.py`, `app/routes/ui.py`, `app/routes/api.py`, `tests/test_runtime.py` | Phase 1 | Medium | **Complete** |
 | **Phase 3** | Read-only `Test Connection` probes for Bitbucket & GitHub | `app/providers/connection_test.py`, `tests/test_connection_test.py` | Phase 1 | Small–Medium | **Complete** |
 | **Phase 4** | `/setup` & `/settings` routes, shared templates, HTMX & JS helpers | `app/routes/config_routes.py`, `app/templates/**`, `app/static/pipeboard.js`, `tests/test_setup_and_settings.py` | Phases 2, 3 | Medium–Large | **Complete** |
-| **Phase 5** | Docker/Compose polish, Setup Mode smoke test, E2E tests & docs | `.env.example`, `docker-compose.yml`, `scripts/smoke-test.sh`, `README.md`, `tests/test_integration.py` | Phase 4 | Small–Medium | **Complete** (manual browser walkthrough pending) |
+| **Phase 5** | Docker/Compose polish, Setup Mode smoke test, E2E tests & docs | `.env.example`, `docker-compose.yml`, `scripts/smoke-test.sh`, `README.md`, `tests/test_integration.py` | Phase 4 | Small–Medium | **Complete** |
 
 ---
 
@@ -272,15 +272,15 @@ All five were accepted as implemented. Decision 3 carries a release condition.
 - [x] `ruff check app tests scripts` passes.
 - [x] `pytest` passes (546 tests).
 - [x] `docker build -t pipeboard:dev . && scripts/smoke-test.sh pipeboard:dev` passes the env-configured, Setup Mode (with setup, restart and persistence) and remote setup-token checks (verified on arm64; CI runs amd64 and QEMU arm64).
-- [ ] Manual walkthrough verified on a live Docker container. Done so far, on Compose with no `.env`:
+- [x] Manual walkthrough verified on a live Docker container (completed 2026-11-30). On Compose with no `.env`:
   - [x] Boots into Setup Mode published on `127.0.0.1:8000` only.
   - [x] Compiled Tailwind v4 `app.css` renders on `/setup` (headless Chrome screenshot).
   - [x] `PB-047`: the idle spinner computes to `display: none`, and the buttons have no left gap.
   - [x] `PB-048`: in headless Chrome over CDP, a form error clears on a provider toggle, on typing, and on Test Connection.
   - [x] Setup, Test Connection, restart persistence and the remote setup token are covered by the smoke test, through the API.
 
-  Still to do by hand in a browser (in progress):
-  - `/settings` rendering and a save on the live container.
-  - Provider toggle reload and Back-navigation `pageshow` sync.
-  - The browser's Basic Auth password prompt.
-  - Walking through the setup wizard UI itself.
+  Checked by hand in a browser, all passing:
+  - [x] `/settings` rendering and a save on the live container.
+  - [x] Provider toggle reload and Back-navigation `pageshow` sync.
+  - [x] The browser's Basic Auth password prompt.
+  - [x] Walking through the setup wizard UI itself.
