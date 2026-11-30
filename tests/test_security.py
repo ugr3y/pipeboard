@@ -458,12 +458,29 @@ def test_verify_dashboard_password():
         "scrypt$1048576$8$1$c2FsdHNhbHQ=$ZGlnZXN0ZGlnZXN0ZGlnZXN0",  # needs 1 GiB
         "scrypt$16384$8$1$!!!$ZGlnZXN0ZGlnZXN0ZGlnZXN0",
         "scrypt$16384$8$1$c2FsdA==$ZGlnZXN0ZGlnZXN0ZGlnZXN0",  # salt too short
+        # 128 * n * r * p is 64 MiB, but OpenSSL allocates 128 * r * (n + p + 2) = 160 MiB.
+        "scrypt$2$262144$1$c2FsdHNhbHQ=$ZGlnZXN0ZGlnZXN0ZGlnZXN0",
+        "scrypt$16384$8$4096$c2FsdHNhbHQ=$ZGlnZXN0ZGlnZXN0ZGlnZXN0",  # work bound
+        "scrypt$ +16384$8$1$c2FsdHNhbHQ=$ZGlnZXN0ZGlnZXN0ZGlnZXN0",
+        "scrypt$16_384$8$1$c2FsdHNhbHQ=$ZGlnZXN0ZGlnZXN0ZGlnZXN0",
+        "scrypt$16384$8$1$" + base64.b64encode(b"s" * 65).decode() + "$ZGlnZXN0ZGlnZXN0ZGlnZXN0",
+        "scrypt$16384$8$1$c2FsdHNhbHQ=$" + base64.b64encode(b"d" * 65).decode(),
     ],
 )
 def test_malformed_password_hashes_are_rejected(value: str):
     with pytest.raises(ValueError, match="DASHBOARD_PASSWORD_HASH"):
         parse_password_hash(value)
     assert not verify_dashboard_password("anything", value)
+
+
+def test_verify_never_raises_when_openssl_rejects_parameters(
+    scrypt_calls: list[int], monkeypatch: pytest.MonkeyPatch
+):
+    def refuse(*_args: object, **_kwargs: object) -> bytes:
+        raise ValueError("[digital envelope routines] memory limit exceeded")
+
+    monkeypatch.setattr(security, "_scrypt", refuse)
+    assert verify_dashboard_password(UI_PASSWORD, UI_PASSWORD_HASH) is False
 
 
 def test_successful_verifications_are_cached(scrypt_calls: list[int]):
@@ -608,6 +625,30 @@ def test_setup_token_throttle_blocks_after_repeated_failures():
     throttle.reset()
     throttle.check("1.2.3.4")
     assert throttle.retry_after("1.2.3.4") == 0
+
+
+def test_setup_token_throttle_retry_after_rounds_up():
+    clock = _Clock()
+    throttle = SetupTokenThrottle(max_failures=1, window_seconds=60, clock=clock)
+    throttle.record_failure("k")
+    clock.now += 2.9995  # 57.0005s remain
+    assert throttle.retry_after("k") == 58
+
+
+def test_setup_token_throttle_bounds_failures_per_client():
+    throttle = SetupTokenThrottle(max_failures=3, window_seconds=60, clock=_Clock())
+    for _ in range(50):
+        throttle.record_failure("k")
+    assert len(throttle._failures["k"]) == 3
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [{"max_failures": 0}, {"window_seconds": 0}, {"window_seconds": -1}, {"max_clients": 0}],
+)
+def test_setup_token_throttle_rejects_non_positive_limits(kwargs: dict[str, float]):
+    with pytest.raises(ValueError, match="SetupTokenThrottle"):
+        SetupTokenThrottle(**kwargs)  # type: ignore[arg-type]
 
 
 def test_setup_token_throttle_bounds_tracked_clients():

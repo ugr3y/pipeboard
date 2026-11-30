@@ -153,6 +153,14 @@ def test_load_missing_file_returns_empty(tmp_path: Path):
         ("[]", "must contain a JSON object"),
         ('{"settings": {}}', "unsupported schema version None"),
         ('{"version": 2, "settings": {}}', "unsupported schema version 2"),
+        # True == 1 and 1.0 == 1 in Python; neither is schema version 1.
+        ('{"version": true, "settings": {}}', "unsupported schema version True"),
+        ('{"version": 1.0, "settings": {}}', "unsupported schema version 1.0"),
+        ('{"version": "1", "settings": {}}', "unsupported schema version '1'"),
+        # A missing or misspelled key must not silently fall back to Setup Mode.
+        ('{"version": 1}', "'settings' must be a JSON object"),
+        ('{"version": 1, "setting": {"bitbucket_workspace": "acme"}}', "'settings' must be"),
+        ('{"version": 1, "settings": null}', "'settings' must be a JSON object"),
         ('{"version": 1, "settings": []}', "'settings' must be a JSON object"),
         ('{"version": 1, "settings": {"github_owner": ["x"]}}', "must be a string"),
     ],
@@ -162,6 +170,33 @@ def test_load_corrupt_file_fails_fast(tmp_path: Path, content: str, message: str
     path.write_text(content)
     with pytest.raises(ConfigStoreError, match=message):
         ConfigStore(path).load()
+
+
+def test_load_non_utf8_file_fails_fast(tmp_path: Path):
+    path = tmp_path / "config.json"
+    path.write_bytes(b'{"version": 1, "settings": {"github_owner": "\xff\xfe"}}')
+    with pytest.raises(ConfigStoreError, match="not valid UTF-8"):
+        ConfigStore(path).load()
+
+
+def test_save_rejects_values_load_would_reject(tmp_path: Path):
+    store = ConfigStore(tmp_path / "config.json")
+    with pytest.raises(ConfigStoreError, match="'github_owner'"):
+        store.save({**BITBUCKET, "github_owner": ["octo"]})
+    assert not (tmp_path / "config.json").exists()
+
+
+def test_save_never_deletes_a_temp_path_it_did_not_create(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import app.config_store as config_store
+
+    monkeypatch.setattr(config_store.secrets, "token_hex", lambda _n: "fixed")
+    squatter = tmp_path / ".config.json.fixed.tmp"
+    squatter.write_text("not ours")
+    with pytest.raises(ConfigStoreError, match="Cannot write"):
+        ConfigStore(tmp_path / "config.json").save(BITBUCKET)
+    assert squatter.read_text() == "not ours"
 
 
 def test_load_ignores_infra_unknown_and_plaintext_password_keys(tmp_path: Path):
@@ -230,6 +265,20 @@ def test_read_env_overrides_without_env_file(tmp_path: Path):
 def test_read_env_overrides_defaults_to_process_environment(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("REPO_FILTER_REGEX", "^api-")
     assert read_env_overrides(env_file=None).values == {"repo_filter_regex": "^api-"}
+
+
+def test_process_env_password_hash_outranks_env_file_plaintext(tmp_path: Path):
+    env_file = tmp_path / ".env"
+    env_file.write_text("DASHBOARD_PASSWORD=from-file\nDASHBOARD_USERNAME=ops\n")
+    stored_hash = hash_dashboard_password("from-process")
+    snapshot = read_env_overrides(
+        env_file=env_file, environ={"DASHBOARD_PASSWORD_HASH": stored_hash}
+    )
+    assert snapshot.values == {"dashboard_password_hash": stored_hash, "dashboard_username": "ops"}
+
+    # Without a process-env password, .env still supplies it.
+    snapshot = read_env_overrides(env_file=env_file, environ={})
+    assert snapshot.values["dashboard_password"] == "from-file"
 
 
 def test_env_password_locks_both_password_fields():

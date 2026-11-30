@@ -82,6 +82,8 @@ STORED_CONFIG_FIELDS: frozenset[str] = (UI_CONFIG_FIELDS - {"dashboard_password"
 # Setting either password field from the environment manages dashboard auth as a whole.
 _PASSWORD_FIELDS: frozenset[str] = frozenset({"dashboard_password", "dashboard_password_hash"})
 
+_SCALAR_TYPES = (str, int, float, bool)
+
 
 class ConfigStoreError(RuntimeError):
     """config.json is unreadable, corrupt, or uses an unsupported schema (fail fast)."""
@@ -132,7 +134,10 @@ def read_env_overrides(
 
     Names match case-insensitively like ``Settings`` does. Blank values are skipped at each
     layer, so ``GITHUB_TOKEN=`` in the shell falls through to a value in ``.env``.
-    ``env_file=None`` skips ``.env``; the default is ``Settings``' own ``.env`` lookup.
+    The two password fields are one unit: when the process env sets either, ``.env``
+    password values are ignored, so a ``.env`` plaintext password cannot outrank a
+    process-env hash. ``env_file=None`` skips ``.env``; the default is ``Settings``' own
+    ``.env`` lookup.
     """
     if env_file is _DEFAULT_ENV_FILE:
         env_file = Settings.model_config.get("env_file")
@@ -140,18 +145,22 @@ def read_env_overrides(
     environ = os.environ if environ is None else environ
     known = Settings.model_fields
 
-    values: dict[str, str] = {}
+    file_values: dict[str, str] = {}
     if env_path is not None and env_path.is_file():
         encoding = Settings.model_config.get("env_file_encoding") or "utf-8"
         for key, value in dotenv_values(env_path, encoding=encoding).items():
             name = key.lower()
             if name in known and value is not None and value.strip():
-                values[name] = value
+                file_values[name] = value
+    process_values: dict[str, str] = {}
     for key, value in environ.items():
         name = key.lower()
         if name in known and value.strip():
-            values[name] = value
-    return EnvConfigSnapshot(values=values, env_file=env_path)
+            process_values[name] = value
+    if process_values.keys() & _PASSWORD_FIELDS:
+        for name in _PASSWORD_FIELDS:
+            file_values.pop(name, None)
+    return EnvConfigSnapshot(values={**file_values, **process_values}, env_file=env_path)
 
 
 class ConfigStore:
@@ -184,6 +193,10 @@ class ConfigStore:
             return {}
         except OSError as exc:
             raise ConfigStoreError(f"Cannot read {self.path}: {exc.strerror or exc}") from exc
+        except UnicodeDecodeError:
+            raise ConfigStoreError(
+                f"{self.path} is not valid UTF-8; fix it or delete it to re-run setup."
+            ) from None
         try:
             document = json.loads(raw)
         except json.JSONDecodeError as exc:
@@ -194,12 +207,14 @@ class ConfigStore:
         if not isinstance(document, dict):
             raise ConfigStoreError(f"{self.path} must contain a JSON object.")
         version = document.get("version")
-        if version != CONFIG_SCHEMA_VERSION:
+        # `type(...) is int` because True == 1 and 1.0 == 1 in Python.
+        if type(version) is not int or version != CONFIG_SCHEMA_VERSION:
             raise ConfigStoreError(
                 f"{self.path} has unsupported schema version {version!r} "
                 f"(expected {CONFIG_SCHEMA_VERSION})."
             )
-        settings = document.get("settings", {})
+        # A missing (e.g. misspelled) key must not silently drop back to Setup Mode.
+        settings = document.get("settings")
         if not isinstance(settings, dict):
             raise ConfigStoreError(f"{self.path}: 'settings' must be a JSON object.")
 
@@ -210,7 +225,7 @@ class ConfigStore:
                 continue
             if value is None:
                 continue
-            if not isinstance(value, str | int | float | bool):
+            if not isinstance(value, _SCALAR_TYPES):
                 raise ConfigStoreError(f"{self.path}: {key!r} must be a string, number or boolean.")
             loaded[key] = value
         return loaded
@@ -220,7 +235,8 @@ class ConfigStore:
 
         Only ``STORED_CONFIG_FIELDS`` are written: infrastructure settings, unknown keys and a
         plaintext ``dashboard_password`` are dropped. The file is created ``0600`` through a
-        sibling temp file, fsynced, then renamed over the old one.
+        sibling temp file, fsynced, then renamed over the old one. Non-scalar values raise
+        ``ConfigStoreError``, so ``save()`` never writes a file ``load()`` would reject.
         """
         if self.path is None:
             return
@@ -229,6 +245,9 @@ class ConfigStore:
             for key, value in values.items()
             if key in STORED_CONFIG_FIELDS and value is not None
         }
+        for key, value in settings.items():
+            if not isinstance(value, _SCALAR_TYPES):
+                raise ConfigStoreError(f"Cannot save {key!r}: must be a string, number or boolean.")
         payload = json.dumps(
             {"version": CONFIG_SCHEMA_VERSION, "settings": settings}, indent=2, sort_keys=True
         )
@@ -239,16 +258,20 @@ class ConfigStore:
             raise ConfigStoreError(f"Cannot create {directory}: {exc.strerror or exc}") from exc
 
         tmp_path = directory / f".{self.path.name}.{secrets.token_hex(6)}.tmp"
+        created = False
         try:
             fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            created = True
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 handle.write(payload + "\n")
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(tmp_path, self.path)
         except OSError as exc:
-            with contextlib.suppress(OSError):
-                tmp_path.unlink()
+            # Only remove a temp file this call created (never a pre-existing one).
+            if created:
+                with contextlib.suppress(OSError):
+                    tmp_path.unlink()
             raise ConfigStoreError(f"Cannot write {self.path}: {exc.strerror or exc}") from exc
         _fsync_directory(directory)
 

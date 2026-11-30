@@ -6,6 +6,7 @@ import base64
 import binascii
 import hashlib
 import hmac
+import math
 import secrets
 import threading
 import time
@@ -68,9 +69,15 @@ SCRYPT_P = 1
 SCRYPT_DKLEN = 32
 SCRYPT_SALT_BYTES = 16
 # Bounds for hashes read from config.json or the environment, so a tampered or corrupt hash
-# cannot make every login allocate gigabytes (scrypt needs ~128 * n * r * p bytes).
+# cannot make every login allocate gigabytes or burn CPU. OpenSSL allocates
+# 128 * r * (n + p + 2) bytes; 128 * n * r * p bounds the work.
 _SCRYPT_MAX_MEMORY = 64 * 1024 * 1024
 _SCRYPT_MAXMEM_ARG = _SCRYPT_MAX_MEMORY + 1024 * 1024
+_SCRYPT_SALT_RANGE = range(8, 65)
+_SCRYPT_DIGEST_RANGE = range(16, 65)
+# Each uncached derivation holds ~16 MiB; cap how many run at once so a burst of bad
+# Basic Auth requests cannot exhaust a small container's memory or the threadpool.
+_SCRYPT_CONCURRENCY = threading.BoundedSemaphore(4)
 
 
 @dataclass(frozen=True)
@@ -99,29 +106,35 @@ def parse_password_hash(value: str) -> ScryptHash:
     parts = value.split("$")
     if len(parts) != 6 or parts[0] != "scrypt":
         raise invalid
+    # int() alone would also accept " +16384 " and "16_384".
+    if not all(part.isascii() and part.isdigit() for part in parts[1:4]):
+        raise invalid
+    n, r, p = (int(part) for part in parts[1:4])
     try:
-        n, r, p = (int(part) for part in parts[1:4])
         salt = base64.b64decode(parts[4], validate=True)
         digest = base64.b64decode(parts[5], validate=True)
     except (ValueError, binascii.Error):
         raise invalid from None
-    if n < 2 or n & (n - 1) or r < 1 or p < 1 or 128 * n * r * p > _SCRYPT_MAX_MEMORY:
+    if n < 2 or n & (n - 1) or r < 1 or p < 1:
         raise invalid
-    if len(salt) < 8 or len(digest) < 16:
+    if 128 * r * (n + p + 2) > _SCRYPT_MAX_MEMORY or 128 * n * r * p > _SCRYPT_MAX_MEMORY:
+        raise invalid
+    if len(salt) not in _SCRYPT_SALT_RANGE or len(digest) not in _SCRYPT_DIGEST_RANGE:
         raise invalid
     return ScryptHash(n=n, r=r, p=p, salt=salt, digest=digest)
 
 
 def _scrypt(password: str, *, salt: bytes, n: int, r: int, p: int, dklen: int) -> bytes:
-    return hashlib.scrypt(
-        password.encode("utf-8"),
-        salt=salt,
-        n=n,
-        r=r,
-        p=p,
-        dklen=dklen,
-        maxmem=_SCRYPT_MAXMEM_ARG,
-    )
+    with _SCRYPT_CONCURRENCY:
+        return hashlib.scrypt(
+            password.encode("utf-8"),
+            salt=salt,
+            n=n,
+            r=r,
+            p=p,
+            dklen=dklen,
+            maxmem=_SCRYPT_MAXMEM_ARG,
+        )
 
 
 def hash_dashboard_password(password: str) -> str:
@@ -164,11 +177,17 @@ def verify_dashboard_password(password: str, stored_hash: str) -> bool:
             return True
     try:
         parsed = parse_password_hash(stored_hash)
+        candidate = _scrypt(
+            password,
+            salt=parsed.salt,
+            n=parsed.n,
+            r=parsed.r,
+            p=parsed.p,
+            dklen=len(parsed.digest),
+        )
     except ValueError:
+        # Defense in depth: parameters OpenSSL refuses must fail the login, never return 500.
         return False
-    candidate = _scrypt(
-        password, salt=parsed.salt, n=parsed.n, r=parsed.r, p=parsed.p, dklen=len(parsed.digest)
-    )
     if not hmac.compare_digest(candidate, parsed.digest):
         return False
     with _password_cache_lock:
@@ -262,6 +281,11 @@ class SetupTokenThrottle:
         max_clients: int = 1024,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
+        if max_failures < 1 or window_seconds <= 0 or max_clients < 1:
+            raise ValueError(
+                "SetupTokenThrottle needs max_failures >= 1, window_seconds > 0 "
+                "and max_clients >= 1."
+            )
         self.max_failures = max_failures
         self.window_seconds = window_seconds
         self.max_clients = max_clients
@@ -292,7 +316,7 @@ class SetupTokenThrottle:
             attempts = self._prune(key, now)
             if attempts is None or len(attempts) < self.max_failures:
                 return 0
-            return max(1, int(attempts[0] + self.window_seconds - now + 0.999))
+            return max(1, math.ceil(attempts[0] + self.window_seconds - now))
 
     def check(self, key: str) -> None:
         """Raise ``429 Too Many Requests`` when ``key`` exceeded the failure budget."""
@@ -315,7 +339,8 @@ class SetupTokenThrottle:
                         self._prune(stale, now)
                     while len(self._failures) >= self.max_clients:
                         self._failures.pop(next(iter(self._failures)))
-                attempts = self._failures[key] = deque()
+                # Older failures beyond the budget add nothing; maxlen bounds memory per client.
+                attempts = self._failures[key] = deque(maxlen=self.max_failures)
             attempts.append(now)
 
     def reset(self) -> None:
