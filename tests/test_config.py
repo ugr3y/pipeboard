@@ -289,6 +289,41 @@ def test_log_level_rejects_unknown_names(value: str) -> None:
         make_settings(log_level=value)
 
 
+@pytest.mark.parametrize("bad", ["\u200b", "\u00e9", "\x00", "\n", "\x7f"])
+def test_tokens_sent_in_headers_must_be_printable_ascii(bad: str) -> None:
+    # PB-053: httpx cannot send these in a header, so building the provider crashed with a
+    # 500 instead of a validation error. The token itself is never echoed.
+    token = f"secret{bad}token"
+    for overrides, name in (
+        ({"bitbucket_token": token, "bitbucket_auth_type": "bearer"}, "BITBUCKET_TOKEN"),
+        ({"bitbucket_token": token, "bitbucket_auth_type": "basic"}, "BITBUCKET_TOKEN"),
+        (
+            {
+                "bitbucket_workspace": "",
+                "bitbucket_token": "",
+                "github_enabled": True,
+                "github_token": token,
+            },
+            "GITHUB_TOKEN",
+        ),
+    ):
+        with pytest.raises(ValidationError, match=f"{name} contains invalid characters") as exc:
+            make_settings(**overrides)
+        assert token not in str(exc.value)
+
+
+def test_token_character_rules_only_cover_what_is_sent_as_is() -> None:
+    # A Basic user:secret token is base64-encoded (UTF-8) before it goes in the header.
+    settings = make_settings(
+        bitbucket_token="j\u00f6rg@example.com:secret", bitbucket_auth_type="basic"
+    )
+    assert settings.bitbucket_auth_header().isascii()
+    # A GitHub token is never sent while GitHub is disabled.
+    assert not make_settings(github_token="ghp_\u200b").github_enabled
+    # Printable ASCII, spaces included, is accepted.
+    make_settings(bitbucket_token="abc ~!@#$%^&*()_+{}|:\"<>?", bitbucket_auth_type="bearer")
+
+
 @pytest.mark.parametrize(
     "value",
     [

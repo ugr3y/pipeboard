@@ -748,3 +748,103 @@ async def test_reload_clears_old_state_before_publishing(
         await runtime.apply_ui_config({"poll_interval_active": 30}, from_setup=False)
         assert seen == [old_poller]
         assert runtime._state.poller is runtime.poller is not old_poller
+
+
+# ---------------------------------------------------------------------------
+# PB-052: a reload must not close providers that in-flight requests still use
+# ---------------------------------------------------------------------------
+
+
+def _track_close(provider: object, closed: list[str], name: str) -> None:
+    original = provider.aclose  # type: ignore[attr-defined]
+
+    async def tracking_close() -> None:
+        closed.append(name)
+        await original()
+
+    provider.aclose = tracking_close  # type: ignore[attr-defined]
+
+
+async def test_reload_keeps_old_providers_open_for_in_flight_requests(data_dir: Path) -> None:
+    page_one = asyncio.Event()
+    release = asyncio.Event()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/jobs"):
+            if request.url.params.get("page") == "2":
+                return httpx.Response(200, json={"jobs": []})
+            page_one.set()
+            await release.wait()  # the reload happens while page 1 is in flight
+            next_url = f"{request.url.copy_with(query=None)}?per_page=100&page=2"
+            return httpx.Response(
+                200, json={"jobs": []}, headers={"Link": f'<{next_url}>; rel="next"'}
+            )
+        return httpx.Response(200, json=[])
+
+    app = create_app(start_poller=False, github_transport=httpx.MockTransport(handler))
+    async with _running(app, host="localhost") as (client, runtime):
+        await runtime.apply_ui_config(GITHUB_SETUP, from_setup=True)
+        closed: list[str] = []
+        _track_close(runtime.providers[ProviderType.GITHUB], closed, "old-github")
+
+        steps = asyncio.create_task(client.get("/api/repos/octo-org/svc-api/pipelines/42/steps"))
+        await asyncio.wait_for(page_one.wait(), timeout=2.0)
+        await runtime.apply_ui_config({"log_level": "DEBUG"}, from_setup=False)
+        assert closed == []  # the steps request still holds the old provider
+
+        release.set()
+        resp = await asyncio.wait_for(steps, timeout=2.0)
+        assert resp.status_code == 200, resp.text  # page 2 used the still-open client
+        assert closed == ["old-github"]  # closed as soon as that request finished
+
+
+async def test_old_providers_wait_only_for_requests_started_before_the_reload(
+    data_dir: Path,
+) -> None:
+    async with _running(_env_app(), host="localhost") as (client, runtime):
+        await runtime.apply_ui_config(GITHUB_SETUP, from_setup=True)
+        closed: list[str] = []
+        _track_close(runtime.providers[ProviderType.GITHUB], closed, "old-github")
+        # A request that starts after the reload can only see the new providers.
+        async with runtime.track_request():
+            await runtime.apply_ui_config({"log_level": "DEBUG"}, from_setup=False)
+            assert closed == []
+            async with runtime.track_request():
+                pass
+            assert closed == []  # the older request may still hold them
+        assert closed == ["old-github"]
+        assert runtime._retired == []
+
+
+async def test_retired_providers_close_after_grace_period_or_at_shutdown(
+    data_dir: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    app = _env_app()
+    async with _running(app, host="localhost") as (_, runtime):
+        await runtime.apply_ui_config(GITHUB_SETUP, from_setup=True)
+        closed: list[str] = []
+        _track_close(runtime.providers[ProviderType.GITHUB], closed, "first")
+
+        stuck = runtime.track_request()
+        await stuck.__aenter__()
+        await runtime.apply_ui_config({"log_level": "DEBUG"}, from_setup=False)
+        _track_close(runtime.providers[ProviderType.GITHUB], closed, "second")
+        await runtime.apply_ui_config({"log_level": "INFO"}, from_setup=False)
+        assert closed == []
+
+        # Past the grace period, the next finished request closes them despite the stuck one.
+        monkeypatch.setattr("app.runtime.RETIRED_PROVIDER_GRACE_SECONDS", 0.0)
+        with caplog.at_level(logging.WARNING, logger="app.runtime"):
+            async with runtime.track_request():
+                pass
+        assert closed == ["first", "second"]
+        assert "still running" in caplog.text
+
+        monkeypatch.setattr("app.runtime.RETIRED_PROVIDER_GRACE_SECONDS", 300.0)
+        _track_close(runtime.providers[ProviderType.GITHUB], closed, "third")
+        await runtime.apply_ui_config({"log_level": "DEBUG"}, from_setup=False)
+        assert closed == ["first", "second"]
+    # Shutdown closes retired providers even while a request still holds them.
+    assert closed == ["first", "second", "third"]
+    await stuck.__aexit__(None, None, None)
+    assert closed == ["first", "second", "third"]

@@ -32,10 +32,10 @@ findings are kept under [Resolved history](#resolved-history).
 | | |
 |---|---|
 | **Date** | 2026-11-30 |
-| **Code** | `feat/plug-and-play` + #16 (`feat/docker-docs-phase5`, plug-and-play Phase 5); swap in the merge commit once `feat/plug-and-play` lands on `main` |
-| **Findings** | 62 total: 58 fixed (Batches 1–6, #13, #14 and #16), 4 won't fix (PB-035, PB-043, PB-049: mitigated by loopback port binding, PB-051: verbose-only Chrome hint), **0 open**. |
-| **Batches** | Batch 1: `b782f86` · Batch 2: `c5ab15b` · Batch 3: PR #2 · Batch 4: PR #3 · Batch 5: PR #4 · Batch 6: PR #5 · #16: PB-046, PB-047, PB-048, PB-050 |
-| **Tests** | `.venv/bin/pytest -q`: **547 passed** |
+| **Code** | `feat/plug-and-play` + #16 (`feat/docker-docs-phase5`, plug-and-play Phase 5) + the v1.0.0 pre-release review fixes; swap in the merge commit once `feat/plug-and-play` lands on `main` |
+| **Findings** | 66 total: 61 fixed (Batches 1–6, #13, #14, #16, the v1.0.0 review and the README overhaul), 4 won't fix (PB-035, PB-043, PB-049: mitigated by loopback port binding, PB-051: verbose-only Chrome hint), **1 open** (PB-054 for the v1.0.0 release commit). |
+| **Batches** | Batch 1: `b782f86` · Batch 2: `c5ab15b` · Batch 3: PR #2 · Batch 4: PR #3 · Batch 5: PR #4 · Batch 6: PR #5 · #16: PB-046, PB-047, PB-048, PB-050 · v1.0.0 review: PB-052, PB-053 · README overhaul: DOC-12 |
+| **Tests** | `.venv/bin/pytest -q`: **557 passed** |
 | **Lint** | `.venv/bin/ruff check app tests scripts`: 0 errors |
 | **Docker** | `scripts/smoke-test.sh pipeboard:dev` passes (env-configured, Setup Mode with setup and restart, remote setup token; arm64) |
 | **Known limitation** | The logs drawer's read-only run cache is per process; see the PB-038 resolution note. |
@@ -84,6 +84,7 @@ The next full review should move these findings to
 | PB-017 ✔︎ | Empty values for a disabled provider's variables fail startup | Config | Fixed (Batch 4, #3) |
 | PB-045 ✔︎ | `LOG_LEVEL` is not validated: `basic_format` crashes a live reload, and `" debug "` silently becomes `INFO` | Config / Runtime | Fixed (#13) |
 | PB-049 ✔︎ | Token-free loopback Setup Mode trusts the `Host` header, so a LAN client can complete setup on a port published on all interfaces | Security / Deployment | Won't fix in code (Docker Desktop hides the client address); mitigated by loopback port binding (#16) |
+| PB-052 ✔︎ | A settings save closes the old providers while running requests still use them, so those requests fail with 500 | Runtime | Fixed (v1.0.0 review) |
 
 ### P3
 
@@ -111,6 +112,7 @@ The next full review should move these findings to
 | PB-043 | YAML 1.1 coercion corrupts Bitbucket variable defaults and allowed values | Bitbucket parser | Won't fix (matches Bitbucket's own YAML 1.1 parsing) |
 | PB-044 | A manual sync still running during a settings reload can write a stale `last_sync_error` | Runtime / Poller | Fixed (#14) |
 | PB-046 | `*_API_BASE` hostnames are not checked for invalid characters (`https://<b>x</b>` is accepted) | Config | Fixed (#16) |
+| PB-053 ✔︎ | A provider token with a non-ASCII character makes Setup and Settings saves return 500 instead of a form error | Config / Routes | Fixed (v1.0.0 review) |
 
 ### Nits
 
@@ -126,6 +128,7 @@ The next full review should move these findings to
 | PB-048 | Form-level validation error in `#config-form-error` stays visible while editing fields or running Test Connection | UI | Fixed (#16) |
 | PB-050 | No favicon is declared, so `GET /favicon.ico` returns 404 on first load | UI | Fixed (#16) |
 | PB-051 | Chrome logs a verbose autofill hint because `#config-form` holds several password inputs | UI | Won't fix (verbose-only Chrome hint; splitting the form would break the single save) |
+| PB-054 | The provider `User-Agent` is hardcoded as `PipeBoard/0.1.0` | Providers | Open (v1.0.0 release commit) |
 
 ### Documentation
 
@@ -142,6 +145,7 @@ The next full review should move these findings to
 | DOC-09 | The plan says "SHA-1-only signatures → 401" | `docs/github-actions-plan.md` (Phase 5) | Fixed (Batch 3, #2) |
 | DOC-10 | The plan says `docker compose build` was not run (now verified) | `docs/github-actions-plan.md` (Phase 5 follow-ups) | Fixed (Batch 6, #5) |
 | DOC-11 | Phase 1/2 spec claims overstate the pagination, redirect and truncation behaviour | `docs/github-actions-plan.md` (Phases 1–2) | Fixed (Batch 5, #4) |
+| DOC-12 | The upgrade notes don't say that an unknown `LOG_LEVEL` now stops startup | `README.md:169, :356` | Fixed (README overhaul) |
 
 ---
 
@@ -640,6 +644,50 @@ The next full review should move these findings to
   Residual risk: an operator who publishes on all interfaces while keeping
   the default `ALLOWED_HOSTS` is still exposed until setup is complete.
 
+### PB-052. A settings save closes the old providers while running requests still use them
+
+- **Location:** `app/runtime.py` (`PipeBoardRuntime._commit`), reached
+  through `GitHubProvider._request` / `BitbucketClient` from any handler that
+  makes more than one upstream call.
+- **Problem:** `_commit` published the new providers and then immediately
+  called `aclose()` on the old ones. A request that had already read
+  `app.state.providers` kept the old provider and used its closed httpx
+  client for later calls (pagination, retries with backoff, background
+  tasks). httpx raises `RuntimeError("Cannot send a request, as the client
+  has been closed.")`, which is not an `httpx.HTTPError`, so the provider did
+  not turn it into a `ProviderAPIError` and the request ended in a bare 500.
+- **Scenario:** Tab A opens the steps of a GitHub run with more than 100
+  jobs. Tab B saves Settings (only `LOG_LEVEL`) while page 1 is in flight.
+  Page 2 is never sent and tab A gets a 500. Suspected, not reproduced: a
+  single-call trigger or rerun POST on a real transport could fail the same
+  way after GitHub accepted it, leaving the user unsure whether it ran.
+- **Found:** v1.0.0 pre-release review of the whole `feat/plug-and-play`
+  branch. Reproduced with a mock upstream that holds page 1 until a save
+  completes: the steps request returned 500 and only page 1 was requested.
+- **Fix direction:** Close old providers only after the requests that may
+  hold them finish (with an upper bound), or map a closed-client error to a
+  retryable 503.
+- **Resolution (v1.0.0 review):** The first option.
+  - `RequestTrackingMiddleware` (innermost) wraps every HTTP request in
+    `PipeBoardRuntime.track_request()`, which counts in-flight requests per
+    provider generation. Background tasks run inside the request, so they
+    are covered too.
+  - A reload bumps the generation right after publishing and *retires* the
+    old providers. They are closed as soon as no request from that
+    generation or earlier is still running (the save request itself
+    included), and at the latest `RETIRED_PROVIDER_GRACE_SECONDS` (300 s)
+    after the reload, with a warning, so a stuck request cannot keep them
+    open. Shutdown closes all retired providers.
+  - Closing runs as a tracked task awaited under `asyncio.shield`, so a
+    cancelled request cannot stop it half-way. This also removes the
+    closed-client warning noted for `refresh_repo()` background tasks in the
+    PB-044 resolution.
+
+  Regression tests:
+  `test_reload_keeps_old_providers_open_for_in_flight_requests`,
+  `test_old_providers_wait_only_for_requests_started_before_the_reload`,
+  `test_retired_providers_close_after_grace_period_or_at_shutdown`.
+
 ## P3 details
 
 ### PB-018. `GITHUB_API_BASE` not validated
@@ -1106,6 +1154,41 @@ The next full review should move these findings to
   `test_api_base_accepts_ip_literals_and_dns_names`,
   `test_setup_validation_errors_are_escaped_and_change_nothing`.
 
+### PB-053. A non-ASCII provider token makes Setup and Settings saves return 500
+
+- **Location:** `app/runtime.py` (`_commit` → `_build_providers`) and
+  `app/routes/config_routes.py` (`_save`, which catches only
+  `TokenDestinationError`, `ValidationError`, `SetupAlreadyCompletedError`
+  and `ConfigStoreError`).
+- **Problem:** A token containing a zero-width space or a smart-pasted
+  character survives `.strip()` and passed `Settings` validation. Building
+  the provider then failed in httpx with `UnicodeEncodeError` while encoding
+  the `Authorization` header, which reached `_unhandled_error` as a bare 500
+  and a generic toast. Test Connection already reported "token contains
+  invalid characters" for the same input, so the two paths disagreed. No
+  partial state resulted: providers are built before `config.json` is
+  written. An environment token with such a character failed at boot with a
+  raw traceback instead of a validation message.
+- **Scenario:** The user pastes `ghp_abc\u200b` into the GitHub token field
+  in Setup or Settings and clicks Save.
+- **Found:** v1.0.0 pre-release review. Reproduced: `POST /api/setup` and
+  `POST /api/settings` both returned 500.
+- **Fix direction:** Reject such tokens in a `Settings` validator, so they
+  fail as a 422 in the UI and fail fast at boot.
+- **Resolution (v1.0.0 review):** `Settings._validate_token_characters`
+  requires printable ASCII for every token sent as is: `GITHUB_TOKEN` while
+  GitHub is enabled, and `BITBUCKET_TOKEN` for Bearer auth or a pre-encoded
+  Basic value (a `user:secret` token is base64-encoded first, so it is not
+  limited). The message names the setting and never echoes the token
+  (`hide_input_in_errors` stays on). Test Connection now returns the same
+  `422` before probing; its `UnicodeEncodeError` handling stays as defence in
+  depth. Regression tests:
+  `test_tokens_sent_in_headers_must_be_printable_ascii`,
+  `test_token_character_rules_only_cover_what_is_sent_as_is`,
+  `test_unsendable_token_characters_are_a_form_error_not_a_500`, and
+  `test_non_ascii_tokens_invalid_urls_and_unexpected_errors_return_results`
+  (now builds its settings with `model_copy` to bypass validation).
+
 ## Nit details
 
 - **PB-037:** `app/providers/github.py:179`. For tag-push runs, `head_branch`
@@ -1237,6 +1320,13 @@ The next full review should move these findings to
   changes nothing for users. Splitting `#config-form` would break the single
   atomic save, and CSS-masked text inputs would lose the browser's native
   handling of secret fields to silence a console message.*
+- **PB-054:** `app/bitbucket_client.py:171`, `app/providers/github.py:353`
+  and `:368` hardcode `User-Agent: PipeBoard/0.1.0`.
+  `scripts/check-release-tag.py` checks only `pyproject.toml` and
+  `app/__init__.py`, so a v1.0.0 image would still announce itself to
+  Bitbucket and GitHub as 0.1.0. Found in the v1.0.0 pre-release review.
+  Fix direction: build the header from `app.__version__` in the v1.0.0
+  release commit.
 
 ## Documentation details
 
@@ -1301,6 +1391,17 @@ The next full review should move these findings to
   match the hardened origin/path pagination, redirect, streaming tail
   truncation, owner-qualified `make_repo_key`, secondary rate-limit, and
   pagination-cap behavior.*
+- **DOC-12** (`README.md:169`, `:356`, "Upgrading from an earlier version (0.1.0 → 1.0.0)"):
+  0.1.0 fell back to `INFO` for an unknown `LOG_LEVEL`. Since PB-045, values
+  such as `trace`, `verbose` or `NOTSET` stop PipeBoard at startup, so an old
+  `.env` with one of them crash-loops after the upgrade. The strictness is
+  intended; the upgrade notes should list it with the accepted values
+  (`DEBUG`, `INFO`, `WARNING`/`WARN`, `ERROR`, `CRITICAL`/`FATAL`). Found in
+  the v1.0.0 pre-release review.
+  *Fixed (README overhaul): documented strict `LOG_LEVEL` startup validation
+  and accepted values/aliases (`DEBUG`, `INFO`, `WARNING`/`WARN`, `ERROR`,
+  `CRITICAL`/`FATAL`) in the README upgrade notes and Configuration Reference
+  table.*
 
 ---
 

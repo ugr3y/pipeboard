@@ -11,11 +11,15 @@ from __future__ import annotations
 import asyncio
 import logging
 import secrets
-from collections.abc import Collection, Mapping
+import time
+from collections.abc import AsyncIterator, Collection, Mapping
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from typing import Any
 
 import httpx
 from starlette.datastructures import State
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.bitbucket_client import BitbucketClient
 from app.config import Settings, validate_merged_settings
@@ -79,6 +83,20 @@ _PROVIDER_CREDENTIALS: dict[ProviderType, tuple[str, str, str, str]] = {
 }
 
 _SETUP_TOKEN_BYTES = 24
+
+# A reload retires the old providers instead of closing them at once: requests that started
+# before it may still be using them (PB-052). They are closed when the last such request
+# finishes, or once this grace period has passed, so a stuck request cannot keep them open.
+RETIRED_PROVIDER_GRACE_SECONDS = 300.0
+
+
+@dataclass
+class _RetiredProviders:
+    """Providers unpublished by a reload, waiting for the requests that may hold them."""
+
+    generation: int  # requests that started in this generation or earlier may hold them
+    providers: dict[ProviderType, CIProvider]
+    retired_at: float
 
 
 def resolve_log_level(name: str) -> int:
@@ -176,6 +194,12 @@ class PipeBoardRuntime:
         self.setup_throttle = SetupTokenThrottle()
         self._reload_lock = asyncio.Lock()
         self._stopped = False
+        # In-flight requests per provider generation (bumped by every reload), so a reload
+        # never closes providers that a running request still uses (PB-052).
+        self._generation = 0
+        self._requests_by_generation: dict[int, int] = {}
+        self._retired: list[_RetiredProviders] = []
+        self._closing: set[asyncio.Task[None]] = set()
 
         state.runtime = self
         state.settings = settings
@@ -300,6 +324,10 @@ class PipeBoardRuntime:
                 except Exception:
                     logger.exception("Error stopping background poller during shutdown")
             await self._close_providers(providers, during="shutdown")
+            # Providers retired by a reload, even if requests still hold them.
+            self._close_retired_providers(force=True)
+            if self._closing:
+                await asyncio.gather(*self._closing, return_exceptions=True)
             if db is not None:
                 try:
                     await db.close()
@@ -407,12 +435,16 @@ class PipeBoardRuntime:
             await self._clear_stale_state(old_settings, new_settings)
         finally:
             self._publish(new_settings, providers, bitbucket_client, poller)
+            # Right after publishing, with no await in between: requests that start from
+            # here on can only see the new providers.
+            closing = self._retire_providers(old_providers)
             self.setup_token = None
             self.setup_throttle.reset()
             clear_password_cache()
             logging.getLogger().setLevel(resolve_log_level(new_settings.log_level))
             try:
-                await self._close_providers(old_providers, during="reload")
+                if closing is not None:
+                    await closing
             finally:
                 if self.start_poller:
                     poller.start()
@@ -533,6 +565,84 @@ class PipeBoardRuntime:
             except Exception as exc:
                 logger.warning("Failed to clear stale sync state '%s': %s", key, exc)
 
+    # ------------------------------------------------------------------
+    # Retiring providers without breaking in-flight requests (PB-052)
+    # ------------------------------------------------------------------
+
+    @asynccontextmanager
+    async def track_request(self) -> AsyncIterator[None]:
+        """Keep every provider this request may read open until the request finishes.
+
+        A handler reads ``app.state.providers`` once and may then make several upstream
+        calls (pagination, retries, background tasks). Closing those providers mid-way
+        would fail the request with a closed-client ``RuntimeError``.
+        """
+        generation = self._generation
+        counts = self._requests_by_generation
+        counts[generation] = counts.get(generation, 0) + 1
+        try:
+            yield
+        finally:
+            remaining = counts[generation] - 1
+            if remaining:
+                counts[generation] = remaining
+            else:
+                del counts[generation]
+            closing = self._close_retired_providers()
+            if closing is not None:
+                # Shielded: a cancelled request must not stop the close half-way.
+                await asyncio.shield(closing)
+
+    def _retire_providers(
+        self, providers: Mapping[ProviderType, CIProvider]
+    ) -> asyncio.Task[None] | None:
+        """Start a new generation; close ``providers`` once no request can still hold them.
+
+        Returns the task closing whatever is closable now (``None`` if nothing is).
+        """
+        retired_generation = self._generation
+        self._generation += 1
+        if providers:
+            self._retired.append(
+                _RetiredProviders(retired_generation, dict(providers), time.monotonic())
+            )
+        return self._close_retired_providers()
+
+    def _close_retired_providers(self, *, force: bool = False) -> asyncio.Task[None] | None:
+        """Close retired providers no running request can hold (all of them with ``force``)."""
+        if not self._retired:
+            return None
+        oldest_request = min(self._requests_by_generation, default=None)
+        now = time.monotonic()
+        due: list[_RetiredProviders] = []
+        kept: list[_RetiredProviders] = []
+        for retired in self._retired:
+            drained = oldest_request is None or oldest_request > retired.generation
+            expired = now - retired.retired_at >= RETIRED_PROVIDER_GRACE_SECONDS
+            if drained or expired or force:
+                due.append(retired)
+                if not drained and not force:
+                    logger.warning(
+                        "Closing the previous %s provider(s) %.0fs after a reload while a "
+                        "request that started before it is still running.",
+                        ", ".join(p.value for p in retired.providers),
+                        now - retired.retired_at,
+                    )
+            else:
+                kept.append(retired)
+        if not due:
+            return None
+        self._retired = kept
+
+        async def close_all() -> None:
+            for retired in due:
+                await self._close_providers(retired.providers, during="reload")
+
+        task = asyncio.create_task(close_all(), name="pipeboard-close-retired-providers")
+        self._closing.add(task)
+        task.add_done_callback(self._closing.discard)
+        return task
+
     @staticmethod
     async def _close_providers(
         providers: Mapping[ProviderType, CIProvider], *, during: str
@@ -572,3 +682,20 @@ class PipeBoardRuntime:
         lines.append("=" * 72)
         for line in lines:
             logger.warning("%s", line)
+
+
+class RequestTrackingMiddleware:
+    """Report HTTP requests to the runtime so a reload waits for them before closing the
+    providers they may be using (PB-052). Background tasks run inside the request, so they
+    are covered too."""
+
+    def __init__(self, app: ASGIApp, runtime: PipeBoardRuntime) -> None:
+        self.app = app
+        self.runtime = runtime
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        async with self.runtime.track_request():
+            await self.app(scope, receive, send)
