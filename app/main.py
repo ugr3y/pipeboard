@@ -18,7 +18,7 @@ from app.config import Settings
 from app.config_store import ConfigStore, read_env_overrides, resolve_merged_settings
 from app.routes.api import router as api_router
 from app.routes.ui import router as ui_router
-from app.runtime import PipeBoardRuntime, snapshot_from_settings
+from app.runtime import PipeBoardRuntime, resolve_log_level, snapshot_from_settings
 from app.security import SECURITY_HEADERS, SecurityHeadersMiddleware
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -26,10 +26,9 @@ logger = logging.getLogger(__name__)
 
 
 def _configure_logging(level: str) -> None:
-    logging.basicConfig(
-        level=getattr(logging, level.upper(), logging.INFO),
-        format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
-    )
+    logging.basicConfig(format="%(asctime)s %(levelname)s [%(name)s] %(message)s")
+    # Set explicitly: basicConfig ignores ``level`` once the root logger has handlers.
+    logging.getLogger().setLevel(resolve_log_level(level))
 
 
 def _log_github_configuration(settings: Settings) -> None:

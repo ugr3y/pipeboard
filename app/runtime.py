@@ -59,6 +59,19 @@ _LEGACY_RATE_LIMIT_KEY = "rate_limit_until"
 _SETUP_TOKEN_BYTES = 24
 
 
+def resolve_log_level(name: str) -> int:
+    """Map a LOG_LEVEL name to a logging level, falling back to INFO for unknown names.
+
+    ``getattr(logging, name.upper())`` is unsafe: it also resolves non-level attributes
+    such as ``BASIC_FORMAT``, which ``setLevel`` rejects with ``ValueError``.
+    """
+    level = logging.getLevelNamesMapping().get(name.strip().upper())
+    if level is None:
+        logger.warning("Unknown LOG_LEVEL %r; using INFO.", name)
+        return logging.INFO
+    return level
+
+
 class SetupAlreadyCompletedError(RuntimeError):
     """Initial setup already finished; a second ``/setup`` submission must not overwrite it."""
 
@@ -241,46 +254,61 @@ class PipeBoardRuntime:
             for name in touched:
                 stored[name] = getattr(new_settings, name)
 
-            providers, bitbucket_client, poller = self._build_providers(new_settings)
+            # Everything above is side-effect free. The commit writes config.json and swaps
+            # live state; once started it runs to completion even if this caller is
+            # cancelled (e.g. the client disconnects), so disk, app.state and the poller
+            # never disagree and no provider client leaks.
+            commit = asyncio.ensure_future(self._commit(new_settings, stored))
             try:
-                await asyncio.to_thread(self.config_store.save, stored)
-            except BaseException:
-                await self._close_providers(providers, during="aborted reload")
+                await asyncio.shield(commit)
+            except asyncio.CancelledError:
+                if not commit.done():
+                    await asyncio.wait({commit})  # keep holding the reload lock
                 raise
-            self._stored = stored
-            if not self.config_store.enabled:
-                logger.warning(
-                    "Configuration persistence is disabled (in-memory database without "
-                    "CONFIG_PATH); the new settings last until PipeBoard restarts."
-                )
+            return new_settings
 
-            old_settings, old_providers, old_poller = self.settings, self.providers, self.poller
+    async def _commit(self, new_settings: Settings, stored: dict[str, Any]) -> None:
+        """Persist ``stored`` and switch the live runtime to ``new_settings``."""
+        providers, bitbucket_client, poller = self._build_providers(new_settings)
+        try:
+            await asyncio.to_thread(self.config_store.save, stored)
+        except BaseException:
+            await self._close_providers(providers, during="aborted reload")
+            raise
+        self._stored = stored
+        if not self.config_store.enabled:
+            logger.warning(
+                "Configuration persistence is disabled (in-memory database without "
+                "CONFIG_PATH); the new settings last until PipeBoard restarts."
+            )
+
+        # The new configuration is on disk: publish it straight away (no await in between)
+        # so app.state always matches config.json. Nothing below may skip the cleanup.
+        old_settings, old_providers, old_poller = self.settings, self.providers, self.poller
+        self._publish(new_settings, providers, bitbucket_client, poller)
+        self.setup_token = None
+        self.setup_throttle.reset()
+        clear_password_cache()
+        logging.getLogger().setLevel(resolve_log_level(new_settings.log_level))
+        try:
             if old_poller is not None:
                 try:
                     await old_poller.stop()
                 except Exception:
                     logger.exception("Error stopping the previous poller during reload")
+            # After the old poller stopped (it can no longer write) and before the new one
+            # starts (so it does not restore a stale backoff window).
             await self._clear_stale_state(old_settings, new_settings)
-
-            self._publish(new_settings, providers, bitbucket_client, poller)
-            self.setup_token = None
-            self.setup_throttle.reset()
-            clear_password_cache()
-            if new_settings.log_level != old_settings.log_level:
-                logging.getLogger().setLevel(
-                    getattr(logging, new_settings.log_level.upper(), logging.INFO)
-                )
-
+        finally:
             await self._close_providers(old_providers, during="reload")
             if self.start_poller:
                 poller.start()
 
-            logger.info(
-                "%s; providers: %s.",
-                "Configuration reloaded" if old_settings.is_configured else "Setup complete",
-                ", ".join(p.value for p in new_settings.enabled_providers),
-            )
-            return new_settings
+        logger.info(
+            "%s; providers: %s.",
+            "Configuration reloaded" if old_settings.is_configured else "Setup complete",
+            ", ".join(p.value for p in new_settings.enabled_providers),
+        )
 
     async def _next_stored_config(
         self, updates: Mapping[str, Any], clear: Collection[str]

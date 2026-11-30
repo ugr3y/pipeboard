@@ -7,7 +7,7 @@ import base64
 import json
 import logging
 import stat
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -51,6 +51,17 @@ def _github_transport() -> httpx.MockTransport:
 def _basic(user: str, password: str) -> dict[str, str]:
     token = base64.b64encode(f"{user}:{password}".encode()).decode("ascii")
     return {"Authorization": f"Basic {token}"}
+
+
+@pytest.fixture(autouse=True)
+def _restore_root_log_level() -> Iterator[None]:
+    """create_app() and reloads set the root level; never leak it into other tests."""
+    root = logging.getLogger()
+    level = root.level
+    try:
+        yield
+    finally:
+        root.setLevel(level)
 
 
 @pytest.fixture
@@ -225,15 +236,32 @@ async def test_explicit_settings_report_mode_and_skip_config_json(tmp_path: Path
 
 
 def test_setup_and_dashboard_routes_require_configuration() -> None:
-    """Every route that touches providers or the poller is gated in Setup Mode."""
-    gated_prefixes = ("/partials/", "/api/sync", "/api/repos/", "/api/webhooks/")
+    """Every dashboard/API route is gated in Setup Mode unless explicitly allowlisted.
+
+    Checking every route (not a path prefix) means a new route cannot skip the gate.
+    """
+    ungated = {"/"}  # redirects to /setup itself
     checked = 0
     for route in [*api_router.routes, *ui_router.routes]:
-        if isinstance(route, APIRoute) and route.path.startswith(gated_prefixes):
-            calls = [dep.call for dep in route.dependant.dependencies]
-            assert require_configured in calls, route.path
-            checked += 1
-    assert checked >= 10
+        assert isinstance(route, APIRoute), route
+        if route.path in ungated:
+            continue
+        calls = [dep.call for dep in route.dependant.dependencies]
+        assert require_configured in calls, route.path
+        checked += 1
+    assert checked >= 13
+
+
+async def test_setup_mode_with_env_password_authenticates_before_redirect(
+    data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DASHBOARD_PASSWORD", "env-pass")
+    async with _running(_env_app(), host="localhost") as (client, runtime):
+        assert not runtime.is_configured
+        assert (await client.get("/")).status_code == 401
+        resp = await client.get("/", headers=_basic("admin", "env-pass"))
+        assert resp.status_code == 303
+        assert resp.headers["location"] == "/setup"
 
 
 # ---------------------------------------------------------------------------
@@ -483,7 +511,6 @@ async def test_reload_clears_only_stale_sync_state(data_dir: Path) -> None:
 
 
 async def test_configuration_survives_restart(data_dir: Path) -> None:
-    root_level = logging.getLogger().level
     async with _running(_env_app(), host="localhost") as (_, runtime):
         await runtime.apply_ui_config(
             {**GITHUB_SETUP, "dashboard_password": "pw", "log_level": "debug"},
@@ -491,6 +518,8 @@ async def test_configuration_survives_restart(data_dir: Path) -> None:
         )
         await runtime.apply_ui_config({"github_owner": "octo-two"}, from_setup=False)
 
+    # The restarted app must apply the saved LOG_LEVEL itself, not inherit it.
+    logging.getLogger().setLevel(logging.WARNING)
     app = _env_app()
     async with _running(app, host="localhost") as (client, runtime):
         assert runtime.setup_token is None
@@ -504,7 +533,77 @@ async def test_configuration_survives_restart(data_dir: Path) -> None:
         with pytest.raises(SetupAlreadyCompletedError):
             await runtime.apply_ui_config(BITBUCKET_SETUP, from_setup=True)
         assert logging.getLogger().level == logging.DEBUG
-    logging.getLogger().setLevel(root_level)
+
+
+async def test_unknown_log_level_does_not_break_reload(data_dir: Path) -> None:
+    async with _running(_env_app(start_poller=True), host="localhost") as (client, runtime):
+        await runtime.apply_ui_config(BITBUCKET_SETUP, from_setup=True)
+        old_bitbucket = runtime.providers[ProviderType.BITBUCKET]
+        closed: list[str] = []
+        original_close = old_bitbucket.aclose
+
+        async def tracking_close() -> None:
+            closed.append("bitbucket")
+            await original_close()
+
+        old_bitbucket.aclose = tracking_close  # type: ignore[method-assign]
+
+        await runtime.apply_ui_config({"log_level": " debug "}, from_setup=False)
+        assert logging.getLogger().level == logging.DEBUG
+
+        # logging.BASIC_FORMAT exists but is not a level: getattr() would crash setLevel.
+        await runtime.apply_ui_config({"log_level": "basic_format"}, from_setup=False)
+        assert logging.getLogger().level == logging.INFO
+        assert closed == ["bitbucket"]
+        assert runtime.poller is not None and runtime.poller._task is not None
+        assert (await client.get("/health")).json()["mode"] == "running"
+
+    # The saved value must not brick the next boot either.
+    assert _read_config(data_dir)["log_level"] == "basic_format"
+    logging.getLogger().setLevel(logging.WARNING)
+    async with _running(_env_app(), host="localhost") as (_, runtime):
+        assert runtime.is_configured
+        assert logging.getLogger().level == logging.INFO
+
+
+async def test_cancelled_reload_still_commits_consistently(data_dir: Path) -> None:
+    async with _running(_env_app(start_poller=True), host="localhost") as (_, runtime):
+        await runtime.apply_ui_config(BITBUCKET_SETUP, from_setup=True)
+        old_poller = runtime.poller
+        assert old_poller is not None
+        old_bitbucket = runtime.providers[ProviderType.BITBUCKET]
+        stopping, release = asyncio.Event(), asyncio.Event()
+        original_stop = old_poller.stop
+        closed: list[str] = []
+        original_close = old_bitbucket.aclose
+
+        async def slow_stop() -> None:
+            stopping.set()
+            await release.wait()
+            await original_stop()
+
+        async def tracking_close() -> None:
+            closed.append("bitbucket")
+            await original_close()
+
+        old_poller.stop = slow_stop  # type: ignore[method-assign]
+        old_bitbucket.aclose = tracking_close  # type: ignore[method-assign]
+
+        task = asyncio.create_task(runtime.apply_ui_config(GITHUB_SETUP, from_setup=False))
+        await stopping.wait()  # config.json is saved; the swap is under way
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()  # still finishing the commit, holding the reload lock
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert set(runtime.providers) == {ProviderType.BITBUCKET, ProviderType.GITHUB}
+        assert runtime.settings.github_enabled
+        assert closed == ["bitbucket"]
+        assert runtime.poller is not old_poller
+        assert runtime.poller is not None and runtime.poller._task is not None
+    assert _read_config(data_dir)["github_enabled"] is True
 
 
 async def test_apply_after_shutdown_is_rejected(data_dir: Path) -> None:
