@@ -148,6 +148,8 @@ async def test_loopback_setup_mode_needs_no_token(
             assert not runtime.requires_setup_token
     assert "SETUP MODE" in caplog.text
     assert "no setup token is required" in caplog.text
+    # PB-049: the Host check alone doesn't stop LAN clients reaching a published port.
+    assert "-p 127.0.0.1:8000:8000" in caplog.text
 
 
 @pytest.mark.parametrize(

@@ -7,11 +7,13 @@ the same path production uses: provider HTTP clients (backed by ``httpx.MockTran
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
 import json
 import re
+import stat
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -22,7 +24,9 @@ from fastapi import FastAPI
 from pydantic import ValidationError
 
 from app.config import Settings
+from app.config_store import read_env_overrides, resolve_merged_settings
 from app.main import create_app
+from app.models import ProviderType
 from tests.conftest import make_settings
 from tests.test_routes import _mock_bitbucket_transport, _mock_github_transport
 
@@ -853,7 +857,15 @@ def test_env_example_loads_cleanly_for_unconfigured_github_only_and_hybrid(monke
     with pytest.raises(ValidationError, match="At least one CI provider"):
         Settings(_env_file=env_example)  # type: ignore[call-arg]
 
-    # A token alone does not enable GitHub (GITHUB_ENABLED=false in the example).
+    # Unedited, it pins only BITBUCKET_AUTH_TYPE: everything else stays editable in
+    # /settings, and the Docker image keeps its /data/pipeboard.db database path.
+    unedited = read_env_overrides(env_file=env_example, environ={})
+    assert unedited.locked_fields == {"bitbucket_auth_type"}
+    unconfigured = resolve_merged_settings(unedited, {}, allow_unconfigured=True)
+    assert not unconfigured.is_configured
+    assert unconfigured.database_path == "/data/pipeboard.db"
+
+    # A token alone does not enable GitHub (GITHUB_ENABLED is empty in the example).
     monkeypatch.setenv("GITHUB_TOKEN", "ghp_from_example")
     with pytest.raises(ValidationError, match="set GITHUB_ENABLED=true"):
         Settings(_env_file=env_example)  # type: ignore[call-arg]
@@ -873,3 +885,139 @@ def test_env_example_loads_cleanly_for_unconfigured_github_only_and_hybrid(monke
     hybrid = Settings(_env_file=env_example)  # type: ignore[call-arg]
     assert [p.value for p in hybrid.enabled_providers] == ["bitbucket", "github"]
     assert hybrid.bitbucket_auth_header().startswith("Basic ")
+
+
+# ---------------------------------------------------------------------------
+# Plug-and-play lifecycle: Setup Mode → browser setup → restart → Settings
+# ---------------------------------------------------------------------------
+
+_E2E_PASSWORD = "correct horse battery staple"
+# What the browser sends from http://localhost:8000 (the default loopback-only setup).
+_LOCAL_HTMX = {"Origin": "http://localhost", "Sec-Fetch-Site": "same-origin", "HX-Request": "true"}
+
+
+def _basic_auth(username: str, password: str) -> dict[str, str]:
+    token = base64.b64encode(f"{username}:{password}".encode()).decode("ascii")
+    return {"Authorization": f"Basic {token}"}
+
+
+@asynccontextmanager
+async def _boot_from_environment(
+    *, github_transport: httpx.MockTransport, bitbucket_transport: httpx.MockTransport
+) -> AsyncIterator[tuple[httpx.AsyncClient, FastAPI]]:
+    """Boot like the container does (env > .env > config.json), with the real poller."""
+    app = create_app(github_transport=github_transport, bitbucket_transport=bitbucket_transport)
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
+            yield client, app
+
+
+async def _wait_for_dashboard_row(
+    client: httpx.AsyncClient, headers: dict[str, str], repo_key: str
+) -> str:
+    """Wait for the background poller to put ``repo_key`` on the dashboard; return the page."""
+    for _ in range(200):
+        resp = await client.get("/", headers=headers)
+        assert resp.status_code == 200
+        if f'data-repo-key="{repo_key}"' in resp.text:
+            return resp.text
+        await asyncio.sleep(0.025)
+    raise AssertionError(f"the poller never synced {repo_key}")
+
+
+@pytest.mark.asyncio
+async def test_plug_and_play_lifecycle_setup_restart_and_settings(monkeypatch, tmp_path):
+    """Zero-config boot → /setup with a password → poller syncs → restart → /settings."""
+    monkeypatch.chdir(tmp_path)  # no developer .env
+    data = tmp_path / "data"
+    monkeypatch.setenv("DATABASE_PATH", str(data / "pipeboard.db"))
+    config_file = data / "config.json"
+    github = _mock_github_transport()
+    bitbucket = _mock_bitbucket_transport()
+    auth = _basic_auth("admin", _E2E_PASSWORD)
+    github_form = {
+        "github_enabled": "true",
+        "github_token": "ghp_e2e",
+        "github_owner": "octo-org",
+        "github_owner_type": "org",
+    }
+
+    # 1. First boot with nothing configured: Setup Mode, no token needed on loopback.
+    async with _boot_from_environment(
+        github_transport=github, bitbucket_transport=bitbucket
+    ) as (client, app):
+        health = (await client.get("/health")).json()
+        assert (health["mode"], health["providers"]) == ("setup", [])
+        assert app.state.runtime.setup_token is None
+        assert (await client.get("/")).headers["location"] == "/setup"
+        assert (await client.get("/setup")).status_code == 200
+
+        resp = await client.post(
+            "/api/setup",
+            data={**github_form, "dashboard_password": _E2E_PASSWORD},
+            headers=_LOCAL_HTMX,
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.headers["HX-Redirect"] == "/"
+        assert (await client.get("/health")).json()["mode"] == "running"
+
+        # The dashboard now needs the password, and the poller fills it in on its own.
+        assert (await client.get("/")).status_code == 401
+        html = await _wait_for_dashboard_row(client, auth, GH_REPO_KEY)
+        assert "Deploy Service" in _row_for(html, GH_REPO_KEY)
+
+    raw = config_file.read_text()
+    stored = json.loads(raw)["settings"]
+    assert stored["github_token"] == "ghp_e2e"
+    assert stored["dashboard_password_hash"].startswith("scrypt$")
+    assert _E2E_PASSWORD not in raw
+    assert stat.S_IMODE(config_file.stat().st_mode) == 0o600
+    password_hash = stored["dashboard_password_hash"]
+
+    # 2. Restart against the same /data: Running Mode straight away, behind Basic Auth.
+    async with _boot_from_environment(
+        github_transport=github, bitbucket_transport=bitbucket
+    ) as (client, app):
+        runtime = app.state.runtime
+        assert runtime.is_configured and runtime.setup_token is None
+        health = (await client.get("/health")).json()
+        assert (health["mode"], health["providers"]) == ("running", ["github"])
+        assert (await client.get("/")).status_code == 401
+        wrong = _basic_auth("admin", "not-the-password")
+        assert (await client.get("/", headers=wrong)).status_code == 401
+        assert (await client.get("/setup", headers=auth)).headers["location"] == "/"
+        await _wait_for_dashboard_row(client, auth, GH_REPO_KEY)
+
+        settings_page = await client.get("/settings", headers=auth)
+        assert settings_page.status_code == 200
+        assert 'data-saved="github_token"' in settings_page.text
+        assert "ghp_e2e" not in settings_page.text
+
+        # 3. Settings: add Bitbucket and slow idle polling. Blank secrets keep the saved
+        # GitHub token and dashboard password.
+        resp = await client.post(
+            "/api/settings",
+            data={
+                **github_form,
+                "github_token": "",
+                "dashboard_password": "",
+                "bitbucket_enabled": "on",
+                "bitbucket_workspace": "acme-workspace",
+                "bitbucket_token": "dev@example.com:api-token",
+                "bitbucket_auth_type": "basic",
+                "poll_interval_idle": "300",
+            },
+            headers={**_LOCAL_HTMX, **auth},
+        )
+        assert resp.status_code == 200, resp.text
+        assert set(app.state.providers) == {ProviderType.BITBUCKET, ProviderType.GITHUB}
+        assert runtime.settings.poll_interval_idle == 300
+        html = await _wait_for_dashboard_row(client, auth, BB_REPO_KEY)
+        assert _row_for(html, GH_REPO_KEY)
+
+    stored = json.loads(config_file.read_text())["settings"]
+    assert stored["github_token"] == "ghp_e2e"
+    assert stored["bitbucket_workspace"] == "acme-workspace"
+    assert stored["poll_interval_idle"] == 300
+    assert stored["dashboard_password_hash"] == password_hash
