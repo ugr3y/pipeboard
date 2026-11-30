@@ -72,8 +72,8 @@
     <button
       type="button"
       aria-controls="cfg-{{ name }}"
-      aria-pressed="false"
       aria-label="Show {{ label | lower }}"
+      data-secret-label="{{ label | lower }}"
       onclick="PipeBoard.toggleSecretVisibility(this)"
       {%- if f.locked %} disabled{% endif %}
       class="w-16 shrink-0 rounded-lg border border-slate-700 bg-slate-900 px-2 text-xs font-medium text-slate-300 transition hover:bg-slate-800 hover:text-white focus:outline-none focus:ring-2 focus:ring-sky-500/50 disabled:cursor-not-allowed disabled:opacity-60"
@@ -115,6 +115,8 @@
     name="{{ name }}"
     value="{{ value }}"
     aria-controls="cfg-{{ provider }}-fields"
+    autocomplete="off"
+    data-provider-toggle
     onchange="PipeBoard.toggleProviderSection(this)"
     {%- if on %} checked{% endif %}
     {%- if locked %} disabled{% endif %}
@@ -162,6 +164,15 @@
   novalidate
   data-config-mode="{{ mode }}"
 >
+  {#- Inside the form so it appears as soon as a save turns read-only mode on (the save
+      response replaces only this form). -#}
+  {%- if read_only %}
+  <div role="status" data-read-only-banner class="mb-5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-sm text-amber-200">
+    <span class="font-semibold">Read-only mode is on.</span>
+    Settings can be viewed but not changed. To edit them, set <code class="font-mono">READ_ONLY_MODE=false</code>
+    in the environment (or remove <code class="font-mono">read_only_mode</code> from config.json) and restart PipeBoard.
+  </div>
+  {%- endif %}
   <fieldset class="min-w-0 space-y-5"{% if read_only %} disabled{% endif %}>
     <legend class="sr-only">{% if mode == "setup" %}PipeBoard setup{% else %}PipeBoard settings{% endif %}</legend>
 

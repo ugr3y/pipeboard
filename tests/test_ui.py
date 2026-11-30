@@ -1035,7 +1035,7 @@ const document = {
   getElementById(id) { return id === "trigger-vars-section" ? sectionEl : null; },
   querySelectorAll() { return []; },
 };
-const window = { document, setTimeout() {} };
+const window = { document, setTimeout() {}, addEventListener() {} };
 const ctx = vm.createContext({ window, document, JSON, Array, Boolean, String });
 vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), ctx);
 window.PipeBoard.renderSelectedPipelineVariables();

@@ -9,6 +9,7 @@ import logging
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from urllib.parse import urlencode
 
 import httpx
 import pytest
@@ -18,7 +19,7 @@ from fastapi.routing import APIRoute
 from app.main import create_app
 from app.models import ProviderType
 from app.routes.config_routes import router as config_router
-from app.runtime import PipeBoardRuntime
+from app.runtime import PipeBoardRuntime, TokenDestinationError
 from app.security import (
     require_configured,
     require_dashboard_auth,
@@ -323,7 +324,21 @@ async def test_setup_test_connection_reports_invalid_input(
             headers=HTMX,
         )
         assert missing.status_code == 422
-        assert "BITBUCKET_TOKEN" in missing.text
+        assert "Enter both the Bitbucket workspace and token" in missing.text
+
+        # Both blank gives the same 422 as one blank (not a 200 "failed" probe result).
+        both = await client.post(
+            "/api/setup/test?provider=bitbucket",
+            data={"bitbucket_enabled": "on", "bitbucket_workspace": "", "bitbucket_token": ""},
+        )
+        assert both.status_code == 422
+        assert "Enter both the Bitbucket workspace and token" in both.json()["detail"]
+
+        no_token = await client.post(
+            "/api/setup/test?provider=github", data={**GITHUB_FORM, "github_token": " "}
+        )
+        assert no_token.status_code == 422
+        assert "Enter the GitHub token" in no_token.json()["detail"]
 
         # An invalid, unrelated field does not block testing a provider.
         unrelated = await client.post(
@@ -639,6 +654,8 @@ async def test_enabling_read_only_mode_from_ui_locks_settings(
         )
         assert resp.status_code == 200
         assert 'type="submit"' not in resp.text  # the re-rendered form is read-only
+        # The explanation appears with the swapped form, without a page reload.
+        assert "data-read-only-banner" in resp.text
         assert runtime.settings.read_only_mode
         again = await client.post("/api/settings", data=BITBUCKET_FORM, headers=HTMX)
         assert again.status_code == 403
@@ -794,6 +811,179 @@ async def test_env_token_api_base_must_change_in_env(
         assert resp.status_code == 422
         assert "BITBUCKET_TOKEN is set in the environment" in resp.text
         assert bitbucket.requests == []
+
+
+# ---------------------------------------------------------------------------
+# Review fixes (PR #15)
+# ---------------------------------------------------------------------------
+
+
+async def _post_with_held_body(
+    client: httpx.AsyncClient, path: str, form: dict[str, str]
+) -> tuple[asyncio.Task[httpx.Response], asyncio.Event, asyncio.Event]:
+    """POST whose body is held back until released.
+
+    Returns the request task, an event set once the handler is waiting for the body (its
+    dependencies have run) and the event that releases the body.
+    """
+    waiting, release = asyncio.Event(), asyncio.Event()
+
+    async def body() -> AsyncIterator[bytes]:
+        waiting.set()
+        await release.wait()
+        yield urlencode(form).encode()
+
+    task = asyncio.create_task(
+        client.post(
+            path,
+            content=body(),
+            headers={**HTMX, "Content-Type": "application/x-www-form-urlencoded"},
+        )
+    )
+    await asyncio.wait_for(waiting.wait(), timeout=5)
+    return task, waiting, release
+
+
+@pytest.mark.parametrize(
+    ("path", "expected"), [("/api/setup/test?provider=bitbucket", 404), ("/api/setup", 409)]
+)
+async def test_setup_completed_while_body_was_sent_is_rejected(
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    bitbucket: Upstream,
+    github: Upstream,
+    path: str,
+    expected: int,
+) -> None:
+    """A request that passed the Setup Mode check, then sent its body after setup
+    finished, must not skip the (now cleared) setup token or reach the saved credentials."""
+    monkeypatch.setenv("ALLOWED_HOSTS", "pipeboard.lan")
+    async with _running(bitbucket, github, host="pipeboard.lan") as (client, runtime):
+        token = runtime.setup_token
+        assert token
+        # No setup token, blank token field: only the saved credentials could fill it in.
+        attacker_form = {**BITBUCKET_FORM, "bitbucket_token": ""}
+        task, _, release = await _post_with_held_body(client, path, attacker_form)
+
+        await runtime.apply_ui_config(
+            {
+                "bitbucket_workspace": "acme-workspace",
+                "bitbucket_token": BB_TOKEN,
+                "dashboard_password": "pw",
+            },
+            from_setup=True,
+        )
+        assert runtime.setup_token is None
+        release.set()
+        resp = await task
+
+        assert resp.status_code == expected
+        assert "data-config-error" in resp.text
+        assert "acme-workspace" not in resp.text
+        assert bitbucket.requests == []
+
+
+async def test_setup_test_ignores_saved_values(
+    data_dir: Path, bitbucket: Upstream, github: Upstream
+) -> None:
+    async with _running(bitbucket, github) as (client, runtime):
+        # Simulate a value saved by a concurrent setup that a test must not pick up.
+        runtime._stored["bitbucket_token"] = BB_TOKEN
+        resp = await client.post(
+            "/api/setup/test?provider=bitbucket",
+            data={**BITBUCKET_FORM, "bitbucket_token": ""},
+            headers=HTMX,
+        )
+        assert resp.status_code == 422
+        assert bitbucket.requests == []
+
+
+async def test_token_destination_is_checked_under_the_reload_lock(
+    data_dir: Path, bitbucket: Upstream, github: Upstream
+) -> None:
+    """A stale save cannot move a newly saved token back to the old API base.
+
+    The check runs inside apply_ui_config against the live settings, so the order of two
+    concurrent saves cannot get a token past it.
+    """
+    async with _running(bitbucket, github) as (client, runtime):
+        await _complete_setup(client, {**BITBUCKET_FORM, **GITHUB_FORM})
+        # Request A: move GitHub to an Enterprise server with its own token.
+        await runtime.apply_ui_config(
+            {"github_api_base": "https://ghe.corp/api/v3", "github_token": "tok_corp"},
+            from_setup=False,
+        )
+        # Request B (an older tab): the old base and a blank token.
+        with pytest.raises(TokenDestinationError):
+            await runtime.apply_ui_config(
+                {"github_api_base": "https://api.github.com", "github_token": ""},
+                from_setup=False,
+            )
+        assert runtime.settings.github_api_base == "https://ghe.corp/api/v3"
+        assert runtime.settings.github_token == "tok_corp"
+    assert _stored(data_dir)["github_api_base"] == "https://ghe.corp/api/v3"
+
+
+async def test_concurrent_settings_saves_cannot_redirect_a_token(
+    data_dir: Path, bitbucket: Upstream, github: Upstream
+) -> None:
+    """The HTTP version of the race: B passes the route before A commits."""
+    async with _running(bitbucket, github) as (client, runtime):
+        await _complete_setup(client, {**BITBUCKET_FORM, **GITHUB_FORM})
+        # An older tab submits the API base its input still shows, with a blank token.
+        stale = {
+            **BITBUCKET_FORM,
+            **GITHUB_FORM,
+            "github_token": "",
+            "github_api_base": "https://api.github.com",
+            "poll_interval_idle": "300",
+        }
+        task, _, release = await _post_with_held_body(client, "/api/settings", stale)
+
+        moved = {
+            **BITBUCKET_FORM,
+            **GITHUB_FORM,
+            "github_api_base": "https://ghe.corp/api/v3",
+            "github_token": "tok_corp",
+        }
+        assert (await client.post("/api/settings", data=moved, headers=HTMX)).status_code == 200
+        release.set()
+        resp = await task
+
+        assert resp.status_code == 422
+        assert "Re-enter the GitHub token" in resp.text
+        assert runtime.settings.github_api_base == "https://ghe.corp/api/v3"
+        assert runtime.settings.poll_interval_idle == 180
+
+
+async def test_adding_bitbucket_in_settings_defaults_to_basic_auth(
+    data_dir: Path, bitbucket: Upstream, github: Upstream
+) -> None:
+    async with _running(bitbucket, github) as (client, _):
+        await _complete_setup(client, GITHUB_FORM)
+        page = await client.get("/settings")
+        assert '<option value="basic" selected>' in page.text
+
+        await client.post(
+            "/api/settings",
+            data={**GITHUB_FORM, **BITBUCKET_FORM, "bitbucket_auth_type": "bearer"},
+            headers=HTMX,
+        )
+        page = await client.get("/settings")
+        assert '<option value="bearer" selected>' in page.text
+
+
+async def test_form_controls_support_restore_and_assistive_tech(
+    data_dir: Path, bitbucket: Upstream, github: Upstream
+) -> None:
+    async with _running(bitbucket, github) as (client, _):
+        page = (await client.get("/setup")).text
+        # Toggles opt out of form restoration; pipeboard.js re-syncs them on pageshow.
+        assert page.count("data-provider-toggle") == 2
+        assert page.count('autocomplete="off"\n    data-provider-toggle') == 2
+        # Show/Hide buttons carry the label the script uses to keep aria-label current.
+        assert 'data-secret-label="github token"' in page
+        assert "aria-pressed" not in page
 
 
 def test_config_routes_have_expected_guards() -> None:

@@ -359,14 +359,26 @@
     }
   }
 
+  /**
+   * Match every provider card to its "Enable" box. Browsers restore checkbox state on
+   * reload or Back navigation without firing `change`, which would leave a checked
+   * provider's fields disabled (or the reverse).
+   */
+  function syncProviderSections() {
+    document.querySelectorAll("input[data-provider-toggle]").forEach(toggleProviderSection);
+  }
+
   /** Show or hide the secret input named by the button's aria-controls. */
   function toggleSecretVisibility(button) {
     const input = document.getElementById(button.getAttribute("aria-controls") || "");
     if (!input) return;
     const reveal = input.type === "password";
     input.type = reveal ? "text" : "password";
-    button.textContent = reveal ? "Hide" : "Show";
-    button.setAttribute("aria-pressed", reveal ? "true" : "false");
+    const action = reveal ? "Hide" : "Show";
+    button.textContent = action;
+    // Keep the accessible name in step with the visible text (voice control users say it).
+    const label = button.dataset.secretLabel;
+    if (label) button.setAttribute("aria-label", `${action} ${label}`);
   }
 
   function setStatusFilter(value) {
@@ -447,6 +459,8 @@
     if (trigger.includes("every")) return;
     showToast(errorMessageFromResponse(xhr), "error");
   });
+
+  window.addEventListener("pageshow", syncProviderSections);
 
   document.body.addEventListener("close-modal", () => {
     closeActiveDialog();

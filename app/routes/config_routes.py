@@ -24,7 +24,7 @@ from starlette.datastructures import FormData
 from app.config import LOG_LEVELS, Settings, validate_merged_settings
 from app.config_store import SECRET_CONFIG_FIELDS, UI_CONFIG_FIELDS, ConfigStoreError
 from app.models import ProviderType
-from app.runtime import PipeBoardRuntime, SetupAlreadyCompletedError
+from app.runtime import PipeBoardRuntime, SetupAlreadyCompletedError, TokenDestinationError
 from app.security import (
     require_configured,
     require_dashboard_auth,
@@ -63,10 +63,13 @@ _PROVIDER_FIELDS: dict[ProviderType, tuple[str, ...]] = {
         "github_api_base",
     ),
 }
-# (token field, API base field): a saved token is only ever sent to its saved API base.
-_PROVIDER_CREDENTIALS: dict[ProviderType, tuple[str, str]] = {
-    ProviderType.BITBUCKET: ("bitbucket_token", "bitbucket_api_base"),
-    ProviderType.GITHUB: ("github_token", "github_api_base"),
+# What a connection test needs before it can probe anything.
+_TEST_REQUIRED: dict[ProviderType, tuple[tuple[str, ...], str]] = {
+    ProviderType.BITBUCKET: (
+        ("bitbucket_workspace", "bitbucket_token"),
+        "Enter both the Bitbucket workspace and token to test the connection.",
+    ),
+    ProviderType.GITHUB: (("github_token",), "Enter the GitHub token to test the connection."),
 }
 _BITBUCKET_REQUIRED = frozenset({"bitbucket_workspace", "bitbucket_token"})
 # Starlette renamed HTTP_422_UNPROCESSABLE_ENTITY; the number works with every version.
@@ -210,45 +213,6 @@ def _parse_config_form(
     return updates, clear
 
 
-def _normalized_api_base(value: Any, field: str) -> str:
-    text = str(value or "").strip().rstrip("/")
-    return text or str(Settings.model_fields[field].default)
-
-
-def _check_token_destination(
-    runtime: PipeBoardRuntime,
-    provider: ProviderType,
-    updates: dict[str, Any],
-    merged: dict[str, Any],
-) -> None:
-    """Refuse to send a saved token to a different API base URL.
-
-    Otherwise anyone who can reach Settings could point the API base at their own server
-    and have PipeBoard deliver the saved token there (via a save or a connection test).
-    Changing the API base therefore requires typing the token in the same submission.
-    """
-    token_field, base_field = _PROVIDER_CREDENTIALS[provider]
-    if not str(merged.get(token_field) or "").strip():
-        return  # no token would be sent
-    current = _normalized_api_base(getattr(runtime.settings, base_field), base_field)
-    if _normalized_api_base(merged.get(base_field), base_field) == current:
-        return
-    locked = runtime.env_locked_fields
-    if token_field in locked:
-        raise _FormError(
-            _UNPROCESSABLE,
-            f"{token_field.upper()} is set in the environment, so {base_field.upper()} "
-            "must be changed there too.",
-        )
-    if not str(updates.get(token_field) or "").strip():
-        raise _FormError(
-            _UNPROCESSABLE,
-            f"Re-enter the {FIELD_LABELS[token_field]} to use it with a different "
-            f"{FIELD_LABELS[base_field]}: a saved token is only sent to the API it was "
-            "saved for.",
-        )
-
-
 async def _save(
     runtime: PipeBoardRuntime,
     updates: dict[str, Any],
@@ -256,11 +220,10 @@ async def _save(
     *,
     from_setup: bool,
 ) -> Settings:
-    merged = await runtime.preview_ui_config(updates, clear=clear)
-    for provider in _PROVIDER_CREDENTIALS:
-        _check_token_destination(runtime, provider, updates, merged)
     try:
         return await runtime.apply_ui_config(updates, from_setup=from_setup, clear=clear)
+    except TokenDestinationError as exc:
+        raise _FormError(_UNPROCESSABLE, str(exc)) from exc
     except ValidationError as exc:
         raise _FormError(_UNPROCESSABLE, *validation_messages(exc)) from exc
     except SetupAlreadyCompletedError as exc:
@@ -274,7 +237,12 @@ async def _save(
 
 
 async def _connection_test(
-    request: Request, runtime: PipeBoardRuntime, form: FormData, provider_name: str
+    request: Request,
+    runtime: PipeBoardRuntime,
+    form: FormData,
+    provider_name: str,
+    *,
+    from_setup: bool,
 ) -> Response:
     try:
         provider = ProviderType(provider_name.strip().lower())
@@ -282,8 +250,15 @@ async def _connection_test(
         raise _FormError(_UNPROCESSABLE, "Unknown provider to test.") from None
     fields = _PROVIDER_FIELDS[provider]
     updates = {name: value for name in fields if (value := _form_str(form, name)) is not None}
-    merged = await runtime.preview_ui_config(updates)
-    _check_token_destination(runtime, provider, updates, merged)
+    # Setup tests only what was typed (plus env): never values someone else just saved.
+    merged = await runtime.preview_ui_config(updates, use_saved=not from_setup)
+    required, missing_message = _TEST_REQUIRED[provider]
+    if not all(str(merged.get(name) or "").strip() for name in required):
+        raise _FormError(_UNPROCESSABLE, missing_message)
+    try:
+        runtime.check_token_destinations(updates, merged, providers=(provider,))
+    except TokenDestinationError as exc:
+        raise _FormError(_UNPROCESSABLE, str(exc)) from exc
 
     # Validate only what the probe uses, so an unrelated invalid field (e.g. the other
     # provider, half filled in) does not block testing this one.
@@ -317,7 +292,7 @@ async def _connection_test(
 # ---------------------------------------------------------------------------
 
 
-def _field_views(runtime: PipeBoardRuntime, *, mode: str) -> dict[str, FieldView]:
+def _field_views(runtime: PipeBoardRuntime) -> dict[str, FieldView]:
     settings = runtime.settings
     locked = runtime.env_locked_fields
     views: dict[str, FieldView] = {}
@@ -328,8 +303,14 @@ def _field_views(runtime: PipeBoardRuntime, *, mode: str) -> dict[str, FieldView
             views[name] = FieldView("", name in locked, saved=bool(getattr(settings, name)))
         else:
             views[name] = FieldView(getattr(settings, name), name in locked)
-    # Most Bitbucket users have an Atlassian API token (Basic); Bearer needs Premium.
-    if mode == "setup" and "bitbucket_auth_type" not in locked:
+    # Most Bitbucket users have an Atlassian API token (Basic); Bearer needs Premium. Offer
+    # Basic whenever Bitbucket is being added (in Setup or later in Settings) unless an
+    # auth type was chosen before.
+    if (
+        not settings.bitbucket_enabled
+        and "bitbucket_auth_type" not in locked
+        and "bitbucket_auth_type" not in runtime.stored_config
+    ):
         views["bitbucket_auth_type"] = FieldView("basic", False)
     return views
 
@@ -342,7 +323,7 @@ def _form_context(runtime: PipeBoardRuntime, *, mode: str, notice: str = "") -> 
         "mode": mode,
         "submit_url": "/api/setup" if setup else "/api/settings",
         "test_url": "/api/setup/test" if setup else "/api/settings/test",
-        "fields": _field_views(runtime, mode=mode),
+        "fields": _field_views(runtime),
         "requires_setup_token": setup and runtime.requires_setup_token,
         "setup_token_from_env": bool(settings.setup_token),
         "read_only": not setup and settings.read_only_mode,
@@ -387,6 +368,23 @@ async def _require_setup_mode(request: Request) -> None:
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Setup is already complete; use /settings to change the configuration.",
         )
+
+
+def _check_still_in_setup_mode(runtime: PipeBoardRuntime, *, conflict: bool) -> None:
+    """Re-check Setup Mode after the request body was read.
+
+    ``_require_setup_mode`` runs before the (possibly slow) body arrives. If setup finished
+    meanwhile, the setup token is already cleared and config.json holds someone else's
+    credentials, so the request must stop here: ``409`` for a save, ``404`` otherwise.
+    """
+    if not runtime.is_configured:
+        return
+    if conflict:
+        raise _FormError(status.HTTP_409_CONFLICT, str(SetupAlreadyCompletedError()))
+    raise _FormError(
+        status.HTTP_404_NOT_FOUND,
+        "Setup is already complete; use /settings to change the configuration.",
+    )
 
 
 def _check_setup_token(request: Request, runtime: PipeBoardRuntime, form: FormData) -> None:
@@ -446,8 +444,9 @@ async def setup_test_connection(request: Request, provider: str = Query(default=
     runtime = _runtime(request)
     form = await request.form()
     try:
+        _check_still_in_setup_mode(runtime, conflict=False)
         _check_setup_token(request, runtime, form)
-        return await _connection_test(request, runtime, form, provider)
+        return await _connection_test(request, runtime, form, provider, from_setup=True)
     except _FormError as error:
         return _error_response(request, error)
 
@@ -465,6 +464,7 @@ async def submit_setup(request: Request) -> Response:
     runtime = _runtime(request)
     form = await request.form()
     try:
+        _check_still_in_setup_mode(runtime, conflict=True)
         _check_setup_token(request, runtime, form)
         updates, clear = _parse_config_form(form, runtime)
         await _save(runtime, updates, clear, from_setup=True)
@@ -510,7 +510,7 @@ async def settings_test_connection(request: Request, provider: str = Query(defau
     runtime = _runtime(request)
     form = await request.form()
     try:
-        return await _connection_test(request, runtime, form, provider)
+        return await _connection_test(request, runtime, form, provider, from_setup=False)
     except _FormError as error:
         return _error_response(request, error)
 
