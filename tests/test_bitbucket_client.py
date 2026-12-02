@@ -428,6 +428,33 @@ async def test_bitbucket_pagination_normalizes_origin_and_enforces_base_path():
 
 
 @pytest.mark.asyncio
+async def test_bitbucket_step_log_accepts_octet_stream_from_log_storage():
+    """PB-057: Bitbucket redirects the log to storage that serves application/octet-stream
+    and answers 406 to a request that accepts only text/plain."""
+    seen: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.url.host, request.headers.get("accept", "")))
+        if request.url.host == "api.bitbucket.org":
+            return httpx.Response(307, headers={"Location": "https://logs.example.com/step-1"})
+        accept = request.headers.get("accept", "")
+        if "application/octet-stream" not in accept and "*/*" not in accept:
+            return httpx.Response(406, json={"code": 406, "message": "HTTP 406 Not Acceptable"})
+        return httpx.Response(
+            200,
+            content="\x1b[32mBuild\x1b[0m done ✓\n".encode(),
+            headers={"Content-Type": "application/octet-stream"},
+        )
+
+    async with BitbucketClient(make_settings(), transport=httpx.MockTransport(handler)) as client:
+        log_text = await client.get_step_log("svc-auth", "{pipe-1}", "{step-1}")
+
+    assert log_text == "Build done ✓\n"  # UTF-8, though the response names no charset
+    assert [host for host, _ in seen] == ["api.bitbucket.org", "logs.example.com"]
+    assert all("application/octet-stream" in accept for _, accept in seen)
+
+
+@pytest.mark.asyncio
 async def test_bitbucket_step_log_strict_max_bytes_and_bom_osc_stripping():
     """PB-021: Bitbucket step logs strip BOM/OSC and stay strictly <= max_bytes."""
     raw = (

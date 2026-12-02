@@ -33,9 +33,9 @@ findings are kept under [Resolved history](#resolved-history).
 |---|---|
 | **Date** | 2026-11-30 |
 | **Code** | `main` at `1a80424` (#21, Bitbucket setup UX: workspace URL and separate email), on top of `v1.0.0` (`43cf26f`: #16, #17, #18 and #19). The 1.1.0 release commit only bumps the version and README examples. |
-| **Findings** | 68 total: 64 fixed (Batches 1–6, #13, #14, #16, #18, #19 and #21), 4 won't fix (PB-035, PB-043, PB-049: mitigated by loopback port binding, PB-051: verbose-only Chrome hint), **0 open**. |
-| **Batches** | Batch 1: `b782f86` · Batch 2: `c5ab15b` · Batch 3: PR #2 · Batch 4: PR #3 · Batch 5: PR #4 · Batch 6: PR #5 · #16: PB-046, PB-047, PB-048, PB-050 · #18: PB-052, PB-053, DOC-12 · #19: PB-054 · #21: PB-055, PB-056 |
-| **Tests** | `.venv/bin/pytest -q`: **596 passed** |
+| **Findings** | 69 total: 65 fixed (Batches 1–6 and 8, #13, #14, #16, #18, #19 and #21), 4 won't fix (PB-035, PB-043, PB-049: mitigated by loopback port binding, PB-051: verbose-only Chrome hint), **0 open**. |
+| **Batches** | Batch 1: `b782f86` · Batch 2: `c5ab15b` · Batch 3: PR #2 · Batch 4: PR #3 · Batch 5: PR #4 · Batch 6: PR #5 · #16: PB-046, PB-047, PB-048, PB-050 · #18: PB-052, PB-053, DOC-12 · #19: PB-054 · #21: PB-055, PB-056 · Batch 8 (unmerged): PB-057 |
+| **Tests** | `.venv/bin/pytest -q`: **597 passed** |
 | **Lint** | `.venv/bin/ruff check app tests scripts`: 0 errors |
 | **Docker** | `EXPECTED_VERSION=1.1.0 scripts/smoke-test.sh` passes against a locally built 1.1.0 image (env-configured, Setup Mode with setup and restart, remote setup token; arm64) |
 | **Known limitation** | The logs drawer's read-only run cache is per process; see the PB-038 resolution note. |
@@ -85,6 +85,7 @@ The next full review should move these findings to
 | PB-045 ✔︎ | `LOG_LEVEL` is not validated: `basic_format` crashes a live reload, and `" debug "` silently becomes `INFO` | Config / Runtime | Fixed (#13) |
 | PB-049 ✔︎ | Token-free loopback Setup Mode trusts the `Host` header, so a LAN client can complete setup on a port published on all interfaces | Security / Deployment | Won't fix in code (Docker Desktop hides the client address); mitigated by loopback port binding (#16) |
 | PB-052 ✔︎ | A settings save closes the old providers while running requests still use them, so those requests fail with 500 | Runtime | Fixed (#18) |
+| PB-057 ✔︎ | Bitbucket step logs fail with HTTP 406 because the request accepts only `text/plain` | Bitbucket client | Fixed (Batch 8) |
 
 ### P3
 
@@ -689,6 +690,27 @@ The next full review should move these findings to
   `test_reload_keeps_old_providers_open_for_in_flight_requests`,
   `test_old_providers_wait_only_for_requests_started_before_the_reload`,
   `test_retired_providers_close_after_grace_period_or_at_shutdown`.
+
+### PB-057. Bitbucket step logs fail with HTTP 406
+
+- **Location:** `app/bitbucket_client.py` (`BitbucketClient.get_step_log`).
+- **Problem:** The log request sent `Accept: text/plain`, unchanged since the
+  first commit. Bitbucket serves step logs as `application/octet-stream`,
+  usually through a redirect to log storage, and answers a request that
+  accepts only `text/plain` with `406 Not Acceptable`. Every Bitbucket log
+  in the logs drawer failed with "Failed to fetch log: Bitbucket API error
+  406". The mock transports in the tests return a log whatever the request
+  accepts, so no test caught it.
+- **Scenario:** Open the logs drawer for any Bitbucket pipeline run and
+  select a step.
+- **Found:** v1.1.0 against a real workspace (2026-12-02).
+- **Resolution (Batch 8):** the request now sends
+  `Accept: application/octet-stream, text/plain;q=0.9, */*;q=0.8`. The body
+  is still decoded as UTF-8 (httpx's default when no charset is given) and
+  stripped of ANSI codes as before. Regression test:
+  `test_bitbucket_step_log_accepts_octet_stream_from_log_storage`, whose mock
+  log storage answers 406 unless `application/octet-stream` is accepted;
+  with the old header it fails with the reported error.
 
 ## P3 details
 
