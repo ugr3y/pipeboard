@@ -42,6 +42,10 @@ MAX_RATE_LIMIT_WINDOW_SECONDS = 86_400.0
 MAX_INLINE_RETRY_SLEEP_SECONDS = 5.0
 
 
+# What the step log request accepts (PB-057). Bitbucket serves logs as binary.
+_STEP_LOG_ACCEPT = "application/octet-stream, text/plain;q=0.9, */*;q=0.8"
+
+
 class BitbucketAPIError(ProviderAPIError):
     """Base error raised when Bitbucket Cloud API returns an unexpected response."""
 
@@ -523,7 +527,9 @@ class BitbucketClient:
             f"/steps/{quote(validated_step_uuid, safe='')}/log"
         )
         try:
-            response = await self._request("GET", path, headers={"Accept": "text/plain"})
+            # PB-057: the log is served as application/octet-stream (often from a redirect
+            # to log storage), and Bitbucket answers 406 to an Accept of text/plain only.
+            response = await self._request("GET", path, headers={"Accept": _STEP_LOG_ACCEPT})
         except BitbucketNotFoundError:
             return ""
 
