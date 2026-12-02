@@ -9,6 +9,7 @@ import pytest
 
 from app import __version__
 from app.bitbucket_client import (
+    BitbucketAPIError,
     BitbucketClient,
     BitbucketRateLimitError,
     normalize_bitbucket_status,
@@ -427,19 +428,30 @@ async def test_bitbucket_pagination_normalizes_origin_and_enforces_base_path():
                 await client.list_repositories()
 
 
+def _not_acceptable(request: httpx.Request) -> httpx.Response | None:
+    """406 unless the request accepts application/octet-stream, as Bitbucket does."""
+    accept = request.headers.get("accept", "")
+    if "application/octet-stream" in accept or "*/*" in accept:
+        return None
+    return httpx.Response(406, json={"code": 406, "message": "HTTP 406 Not Acceptable"})
+
+
+_S3_LOG_URL = "https://logs.example.com/log/step-1?X-Amz-Signature=abc"
+
+
 @pytest.mark.asyncio
 async def test_bitbucket_step_log_accepts_octet_stream_from_log_storage():
-    """PB-057: Bitbucket redirects the log to storage that serves application/octet-stream
-    and answers 406 to a request that accepts only text/plain."""
-    seen: list[tuple[str, str]] = []
+    """PB-057: the API redirects the log to storage that serves application/octet-stream.
+    PB-063: both the API and storage answer 406 to a request that accepts only text/plain
+    (the real API's 406 was seen in a v1.0.0 container log)."""
+    seen: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        seen.append((request.url.host, request.headers.get("accept", "")))
+        seen.append(request)
+        if (rejected := _not_acceptable(request)) is not None:
+            return rejected
         if request.url.host == "api.bitbucket.org":
-            return httpx.Response(307, headers={"Location": "https://logs.example.com/step-1"})
-        accept = request.headers.get("accept", "")
-        if "application/octet-stream" not in accept and "*/*" not in accept:
-            return httpx.Response(406, json={"code": 406, "message": "HTTP 406 Not Acceptable"})
+            return httpx.Response(307, headers={"Location": _S3_LOG_URL})
         return httpx.Response(
             200,
             content="\x1b[32mBuild\x1b[0m done ✓\n".encode(),
@@ -450,8 +462,128 @@ async def test_bitbucket_step_log_accepts_octet_stream_from_log_storage():
         log_text = await client.get_step_log("svc-auth", "{pipe-1}", "{step-1}")
 
     assert log_text == "Build done ✓\n"  # UTF-8, though the response names no charset
-    assert [host for host, _ in seen] == ["api.bitbucket.org", "logs.example.com"]
-    assert all("application/octet-stream" in accept for _, accept in seen)
+    assert [r.url.host for r in seen] == ["api.bitbucket.org", "logs.example.com"]
+    assert all("application/octet-stream" in r.headers["accept"] for r in seen)
+    # PB-058: the signed storage URL gets no credentials.
+    assert "authorization" in seen[0].headers
+    assert "authorization" not in seen[1].headers
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("location", "message"),
+    [
+        ("http://169.254.169.254/latest/meta-data/", "scheme 'http'"),
+        ("http://logs.example.com/log/step-1", "scheme 'http'"),
+        ("ftp://logs.example.com/log/step-1", "scheme 'ftp'"),
+        ("https://user:pass@logs.example.com/log/step-1", "containing credentials"),
+    ],
+)
+async def test_bitbucket_step_log_refuses_unsafe_redirects(location: str, message: str):
+    """PB-058: a downgrade, SSRF or credential-bearing redirect is refused, not followed."""
+    storage_calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "api.bitbucket.org":
+            return httpx.Response(307, headers={"Location": location})
+        storage_calls.append(str(request.url))
+        return httpx.Response(200, content=b"should not be fetched")
+
+    async with BitbucketClient(make_settings(), transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(BitbucketAPIError, match=message):
+            await client.get_step_log("svc-auth", "{pipe-1}", "{step-1}")
+    assert storage_calls == []
+
+
+@pytest.mark.asyncio
+async def test_bitbucket_step_log_storage_redirects_are_limited():
+    """PB-058: storage may redirect a few times over https, but not endlessly."""
+    hops: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "api.bitbucket.org":
+            return httpx.Response(307, headers={"Location": "https://logs.example.com/0"})
+        hop = int(request.url.path.strip("/"))
+        hops.append(hop)
+        return httpx.Response(302, headers={"Location": f"/{hop + 1}"})  # relative
+
+    async with BitbucketClient(make_settings(), transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(BitbucketAPIError, match="Too many redirects"):
+            await client.get_step_log("svc-auth", "{pipe-1}", "{step-1}")
+    assert hops == [0, 1, 2, 3]  # the first storage URL plus 3 redirects
+
+
+@pytest.mark.asyncio
+async def test_bitbucket_step_log_is_streamed_into_a_bounded_tail(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """PB-059: a large log is streamed in chunks and only its tail is kept."""
+    from app import bitbucket_client
+
+    fed: list[int] = []
+    real_feed = bitbucket_client.StreamingLogTailBuffer.feed
+
+    def counting_feed(self, chunk: bytes) -> None:
+        fed.append(len(chunk))
+        real_feed(self, chunk)
+
+    monkeypatch.setattr(bitbucket_client.StreamingLogTailBuffer, "feed", counting_feed)
+
+    class Body(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for i in range(80):
+                yield (f"line {i} " + "x" * 65_000 + "\n").encode()
+            yield b"\x1b[31mTAIL-END\x1b[0m\n"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "api.bitbucket.org":
+            return httpx.Response(307, headers={"Location": _S3_LOG_URL})
+        return httpx.Response(200, stream=Body())
+
+    async with BitbucketClient(make_settings(), transport=httpx.MockTransport(handler)) as client:
+        log_text = await client.get_step_log("svc-auth", "{pipe-1}", "{step-1}", max_bytes=10_000)
+
+    assert len(fed) > 1 and max(fed) <= 65_536  # chunks, never the whole ~5 MB body
+    assert len(log_text.encode()) <= 10_000
+    assert log_text.endswith("TAIL-END\n")
+
+
+@pytest.mark.asyncio
+async def test_bitbucket_log_storage_errors_stay_local_to_the_download():
+    """PB-062: a storage 429 fails this download only and never pauses the provider.
+    Storage error bodies (S3 XML) are not echoed."""
+    paused: list[float] = []
+
+    async def on_rate_limit(delay: float) -> None:
+        paused.append(delay)
+
+    status = 429
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "api.bitbucket.org":
+            return httpx.Response(307, headers={"Location": _S3_LOG_URL})
+        return httpx.Response(
+            status,
+            headers={"Retry-After": "600"},
+            content=b"<Error><Code>SlowDown</Code><Key>secret-path</Key></Error>",
+        )
+
+    async with BitbucketClient(
+        make_settings(), transport=httpx.MockTransport(handler), on_rate_limit=on_rate_limit
+    ) as client:
+        with pytest.raises(BitbucketAPIError) as throttled:
+            await client.get_step_log("svc-auth", "{pipe-1}", "{step-1}")
+        status = 403
+        with pytest.raises(BitbucketAPIError) as denied:
+            await client.get_step_log("svc-auth", "{pipe-1}", "{step-1}")
+        status = 404
+        assert await client.get_step_log("svc-auth", "{pipe-1}", "{step-1}") == ""
+
+    assert not isinstance(throttled.value, BitbucketRateLimitError)
+    assert throttled.value.status_code == 429 and "throttling" in str(throttled.value)
+    assert denied.value.status_code == 403
+    assert "secret-path" not in str(denied.value) and "X-Amz" not in str(denied.value)
+    assert paused == []
 
 
 @pytest.mark.asyncio

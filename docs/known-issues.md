@@ -33,9 +33,9 @@ findings are kept under [Resolved history](#resolved-history).
 |---|---|
 | **Date** | 2026-12-02 |
 | **Code** | `main` at `c95b636` (tagged `v1.1.1`: #23 and the #24 release commit), on top of `v1.1.0` (`2ed0d96`: #21 and #22) and `v1.0.0` (`43cf26f`: #16, #17, #18 and #19). |
-| **Findings** | 75 total: 65 fixed (Batches 1–6, #13, #14, #16, #18, #19, #21 and #23), 4 won't fix (PB-035, PB-043, PB-049: mitigated by loopback port binding, PB-051: verbose-only Chrome hint), **6 open** (PB-058 to PB-063, from the review of #23). |
-| **Batches** | Batch 1: `b782f86` · Batch 2: `c5ab15b` · Batch 3: PR #2 · Batch 4: PR #3 · Batch 5: PR #4 · Batch 6: PR #5 · #16: PB-046, PB-047, PB-048, PB-050 · #18: PB-052, PB-053, DOC-12 · #19: PB-054 · #21: PB-055, PB-056 · #23: PB-057 |
-| **Tests** | `.venv/bin/pytest -q`: **597 passed** |
+| **Findings** | 76 total: 69 fixed (Batches 1–6 and 9, #13, #14, #16, #18, #19, #21 and #23), 4 won't fix (PB-035, PB-043, PB-049: mitigated by loopback port binding, PB-051: verbose-only Chrome hint), **3 open** (PB-060, PB-061, PB-064). |
+| **Batches** | Batch 1: `b782f86` · Batch 2: `c5ab15b` · Batch 3: PR #2 · Batch 4: PR #3 · Batch 5: PR #4 · Batch 6: PR #5 · #16: PB-046, PB-047, PB-048, PB-050 · #18: PB-052, PB-053, DOC-12 · #19: PB-054 · #21: PB-055, PB-056 · #23: PB-057 · Batch 9 (unmerged): PB-058, PB-059, PB-062, PB-063 |
+| **Tests** | `.venv/bin/pytest -q`: **604 passed** |
 | **Lint** | `.venv/bin/ruff check app tests scripts`: 0 errors |
 | **Docker** | `EXPECTED_VERSION=1.1.1 scripts/smoke-test.sh` passes against a locally built 1.1.1 image (env-configured, Setup Mode with setup and restart, remote setup token; arm64) |
 | **Known limitation** | The logs drawer's read-only run cache is per process; see the PB-038 resolution note. |
@@ -86,7 +86,7 @@ The next full review should move these findings to
 | PB-049 ✔︎ | Token-free loopback Setup Mode trusts the `Host` header, so a LAN client can complete setup on a port published on all interfaces | Security / Deployment | Won't fix in code (Docker Desktop hides the client address); mitigated by loopback port binding (#16) |
 | PB-052 ✔︎ | A settings save closes the old providers while running requests still use them, so those requests fail with 500 | Runtime | Fixed (#18) |
 | PB-057 ✔︎ | Bitbucket step logs fail with HTTP 406 because the request accepts only `text/plain` | Bitbucket client | Fixed (#23) |
-| PB-058 ✔︎ | Bitbucket step log redirects are followed to any host and scheme, up to 20 hops (GitHub's are restricted since PB-020) | Bitbucket client / Security | Open |
+| PB-058 ✔︎ | Bitbucket step log redirects are followed to any host and scheme, up to 20 hops (GitHub's are restricted since PB-020) | Bitbucket client / Security | Fixed (Batch 9) |
 
 ### P3
 
@@ -117,10 +117,11 @@ The next full review should move these findings to
 | PB-053 ✔︎ | A provider token with a non-ASCII character makes Setup and Settings saves return 500 instead of a form error | Config / Routes | Fixed (#18) |
 | PB-055 ✔︎ | A Bitbucket workspace entered as a URL (`bitbucket.org/<workspace>`) fails Test Connection but is accepted on save | Config / UI | Fixed (#21) |
 | PB-056 ✔︎ | A bare Atlassian API token (without `email:`) is accepted with Basic auth and only fails as a 401 | Config / UI | Fixed (#21) |
-| PB-059 ✔︎ | Bitbucket step logs are read fully into memory before being cut to `max_bytes` (GitHub streams since PB-021) | Bitbucket client | Open |
+| PB-059 ✔︎ | Bitbucket step logs are read fully into memory before being cut to `max_bytes` (GitHub streams since PB-021) | Bitbucket client | Fixed (Batch 9) |
 | PB-060 | `get_pipelines_yaml` still accepts only `text/plain`, which may 406 like PB-057 | Bitbucket client | Open |
 | PB-061 ✔︎ | A JSON error body that isn't `{"error": {...}}` crashes error handling with `AttributeError`, so the route returns 500 | Bitbucket client | Open |
-| PB-062 ✔︎ | A 429 from Bitbucket's log storage pauses polling for the whole Bitbucket provider | Bitbucket client / Poller | Open |
+| PB-062 ✔︎ | A 429 from Bitbucket's log storage pauses polling for the whole Bitbucket provider | Bitbucket client / Poller | Fixed (Batch 9) |
+| PB-064 ✔︎ | httpx logs signed log storage URLs, signature included, at INFO level | Logging / Providers | Open |
 
 ### Nits
 
@@ -137,7 +138,7 @@ The next full review should move these findings to
 | PB-050 | No favicon is declared, so `GET /favicon.ico` returns 404 on first load | UI | Fixed (#16) |
 | PB-051 | Chrome logs a verbose autofill hint because `#config-form` holds several password inputs | UI | Won't fix (verbose-only Chrome hint; splitting the form would break the single save) |
 | PB-054 | The provider `User-Agent` is hardcoded as `PipeBoard/0.1.0` | Providers | Fixed (#19) |
-| PB-063 | The PB-057 regression test checks `Accept` only at the mock log storage, not at the API host | Tests | Open |
+| PB-063 | The PB-057 regression test checks `Accept` only at the mock log storage, not at the API host | Tests | Fixed (Batch 9) |
 
 ### Documentation
 
@@ -738,6 +739,20 @@ The next full review should move these findings to
   `Location` with `urljoin`, and fetch storage with a credential-free client
   that follows only a few `https` hops, as GitHub does. PB-059 and PB-062
   fit the same change.
+- **Resolution (Batch 9):** `get_step_log` sends the API request through
+  `_request` with `follow_redirects=False`, so retries, API rate limits and
+  error messages are unchanged for it. A redirect is resolved with `urljoin`
+  and fetched by `_download_step_log` through a separate `_log_client` with
+  no `Authorization` header and `follow_redirects=False`. Each hop must be
+  `https` (or `http` only when the API base itself is, for a local mock),
+  with a host and no credentials, and at most 3 further redirects are
+  followed. Checked against a real workspace: the API answers 307 to S3
+  (`…bitbucketci-file-service--files.s3.amazonaws.com`), which is fetched
+  without credentials. Regression tests:
+  `test_bitbucket_step_log_refuses_unsafe_redirects` (4 cases),
+  `test_bitbucket_step_log_storage_redirects_are_limited`, and
+  `test_bitbucket_step_log_accepts_octet_stream_from_log_storage` (now also
+  checks that storage gets no `Authorization` header).
 
 ## P3 details
 
@@ -1335,6 +1350,13 @@ The next full review should move these findings to
 - **Found:** review of #23 (2026-12-02), confirmed by reading the code.
 - **Fix direction:** Stream the response into `StreamingLogTailBuffer`, as
   `_download_blob_log` does for GitHub.
+- **Resolution (Batch 9):** `_download_step_log` streams storage in 64 KB
+  chunks into `StreamingLogTailBuffer`, which decodes UTF-8, strips ANSI and
+  keeps only the last `max_bytes`. A log served directly by the API (not
+  seen in practice) is already read by `_request` and goes through the same
+  buffer. Regression test:
+  `test_bitbucket_step_log_is_streamed_into_a_bounded_tail` (a ~5 MB body is
+  fed in chunks of at most 64 KB and capped to 10 KB).
 
 ### PB-060. Pipeline YAML is still requested as `text/plain` only
 
@@ -1384,6 +1406,29 @@ The next full review should move these findings to
 - **Found:** review of #23 (2026-12-02), confirmed by reading the code.
 - **Fix direction:** Apply rate-limit handling only when the final response
   comes from the API host, or fetch storage separately (see PB-058).
+- **Resolution (Batch 9):** storage is fetched outside `_request` (PB-058),
+  so its 429 is a plain `BitbucketAPIError` for that download ("Bitbucket
+  log storage is throttling downloads") and `on_rate_limit` is never
+  called. Other storage errors report only their status, never the body (S3
+  XML), and a 404 or 410 (expired log) shows an empty log. Regression test:
+  `test_bitbucket_log_storage_errors_stay_local_to_the_download`.
+
+### PB-064. Signed log storage URLs are logged at INFO level
+
+- **Location:** the `httpx` logger, which nothing configures, so it inherits
+  the root level from `LOG_LEVEL` (INFO by default); affects `_download_step_log` (Bitbucket)
+  and `_download_blob_log` (GitHub).
+- **Problem:** httpx logs every request URL at INFO. For log downloads that
+  is a presigned storage URL, signature included, so anyone who can read
+  the container logs can fetch that step log until the URL expires
+  (minutes for S3).
+- **Scenario:** `docker logs pipeboard` after opening a Bitbucket log shows
+  `GET https://…s3.amazonaws.com/log/…?X-Amz-…&X-Amz-Signature=…`.
+- **Found:** v1.1.1 container log while checking PB-058 (2026-12-02).
+- **Fix direction:** Log storage URLs without their query string, for
+  example with a logging filter on `httpx` that redacts the query of
+  non-API hosts, or by raising the `httpx` logger to WARNING and logging
+  API requests ourselves.
 
 ## Nit details
 
@@ -1538,6 +1583,10 @@ The next full review should move these findings to
   production. Found in the review of #23 (2026-12-02).
   Fix direction: make the mock API also answer 406 unless
   `application/octet-stream` or `*/*` is accepted.
+  *Fixed (Batch 9): the API host was confirmed to be the one answering 406
+  (a v1.0.0 container log shows `GET …/log "HTTP/1.1 406 Not Acceptable"`
+  from `api.bitbucket.org`). The test's mock API and mock storage now both
+  answer 406 unless `application/octet-stream` or `*/*` is accepted.*
 
 ## Documentation details
 
