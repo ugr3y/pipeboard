@@ -32,8 +32,8 @@ findings are kept under [Resolved history](#resolved-history).
 | | |
 |---|---|
 | **Date** | 2026-12-02 |
-| **Code** | `main` with #23 (PB-057, Bitbucket step logs), on top of `v1.1.0` (`2ed0d96`: #21 and the #22 release commit) and `v1.0.0` (`43cf26f`: #16, #17, #18 and #19). The 1.1.1 release commit only bumps the version and README examples. |
-| **Findings** | 69 total: 65 fixed (Batches 1–6, #13, #14, #16, #18, #19, #21 and #23), 4 won't fix (PB-035, PB-043, PB-049: mitigated by loopback port binding, PB-051: verbose-only Chrome hint), **0 open**. |
+| **Code** | `main` at `c95b636` (tagged `v1.1.1`: #23 and the #24 release commit), on top of `v1.1.0` (`2ed0d96`: #21 and #22) and `v1.0.0` (`43cf26f`: #16, #17, #18 and #19). |
+| **Findings** | 75 total: 65 fixed (Batches 1–6, #13, #14, #16, #18, #19, #21 and #23), 4 won't fix (PB-035, PB-043, PB-049: mitigated by loopback port binding, PB-051: verbose-only Chrome hint), **6 open** (PB-058 to PB-063, from the review of #23). |
 | **Batches** | Batch 1: `b782f86` · Batch 2: `c5ab15b` · Batch 3: PR #2 · Batch 4: PR #3 · Batch 5: PR #4 · Batch 6: PR #5 · #16: PB-046, PB-047, PB-048, PB-050 · #18: PB-052, PB-053, DOC-12 · #19: PB-054 · #21: PB-055, PB-056 · #23: PB-057 |
 | **Tests** | `.venv/bin/pytest -q`: **597 passed** |
 | **Lint** | `.venv/bin/ruff check app tests scripts`: 0 errors |
@@ -86,6 +86,7 @@ The next full review should move these findings to
 | PB-049 ✔︎ | Token-free loopback Setup Mode trusts the `Host` header, so a LAN client can complete setup on a port published on all interfaces | Security / Deployment | Won't fix in code (Docker Desktop hides the client address); mitigated by loopback port binding (#16) |
 | PB-052 ✔︎ | A settings save closes the old providers while running requests still use them, so those requests fail with 500 | Runtime | Fixed (#18) |
 | PB-057 ✔︎ | Bitbucket step logs fail with HTTP 406 because the request accepts only `text/plain` | Bitbucket client | Fixed (#23) |
+| PB-058 ✔︎ | Bitbucket step log redirects are followed to any host and scheme, up to 20 hops (GitHub's are restricted since PB-020) | Bitbucket client / Security | Open |
 
 ### P3
 
@@ -116,6 +117,10 @@ The next full review should move these findings to
 | PB-053 ✔︎ | A provider token with a non-ASCII character makes Setup and Settings saves return 500 instead of a form error | Config / Routes | Fixed (#18) |
 | PB-055 ✔︎ | A Bitbucket workspace entered as a URL (`bitbucket.org/<workspace>`) fails Test Connection but is accepted on save | Config / UI | Fixed (#21) |
 | PB-056 ✔︎ | A bare Atlassian API token (without `email:`) is accepted with Basic auth and only fails as a 401 | Config / UI | Fixed (#21) |
+| PB-059 ✔︎ | Bitbucket step logs are read fully into memory before being cut to `max_bytes` (GitHub streams since PB-021) | Bitbucket client | Open |
+| PB-060 | `get_pipelines_yaml` still accepts only `text/plain`, which may 406 like PB-057 | Bitbucket client | Open |
+| PB-061 ✔︎ | A JSON error body that isn't `{"error": {...}}` crashes error handling with `AttributeError`, so the route returns 500 | Bitbucket client | Open |
+| PB-062 ✔︎ | A 429 from Bitbucket's log storage pauses polling for the whole Bitbucket provider | Bitbucket client / Poller | Open |
 
 ### Nits
 
@@ -132,6 +137,7 @@ The next full review should move these findings to
 | PB-050 | No favicon is declared, so `GET /favicon.ico` returns 404 on first load | UI | Fixed (#16) |
 | PB-051 | Chrome logs a verbose autofill hint because `#config-form` holds several password inputs | UI | Won't fix (verbose-only Chrome hint; splitting the form would break the single save) |
 | PB-054 | The provider `User-Agent` is hardcoded as `PipeBoard/0.1.0` | Providers | Fixed (#19) |
+| PB-063 | The PB-057 regression test checks `Accept` only at the mock log storage, not at the API host | Tests | Open |
 
 ### Documentation
 
@@ -711,6 +717,27 @@ The next full review should move these findings to
   `test_bitbucket_step_log_accepts_octet_stream_from_log_storage`, whose mock
   log storage answers 406 unless `application/octet-stream` is accepted;
   with the old header it fails with the reported error.
+
+### PB-058. Bitbucket step log redirects are followed to any host and scheme
+
+- **Location:** `app/bitbucket_client.py` (`get_step_log`, through the
+  shared `_client` created with `follow_redirects=True`).
+- **Problem:** The step log request follows redirects with httpx's
+  defaults: any scheme, any host, up to 20 hops, with no check on where it
+  ends up. Since PB-057, the redirect to log storage is the normal path.
+  The PB-020 fix restricts GitHub's log redirects (`_download_blob_log`: a
+  few https hops, a credential-free client), but it was never applied to
+  Bitbucket. httpx does drop `Authorization` on a cross-origin redirect, so
+  the token itself is not forwarded.
+- **Scenario:** The API, or a proxy in front of it, answers 307 with an
+  `http://` URL or an internal address such as `http://169.254.169.254/`.
+  PipeBoard follows it and shows the response body in the logs drawer: a
+  downgrade or SSRF that the GitHub path already refuses.
+- **Found:** review of #23 (2026-12-02), confirmed by reading the code.
+- **Fix direction:** Request the log with `follow_redirects=False`, resolve
+  `Location` with `urljoin`, and fetch storage with a credential-free client
+  that follows only a few `https` hops, as GitHub does. PB-059 and PB-062
+  fit the same change.
 
 ## P3 details
 
@@ -1295,6 +1322,69 @@ The next full review should move these findings to
   `test_bearer_ignores_and_clears_the_hidden_bitbucket_email` and
   `test_bitbucket_email_field_follows_auth_type`.
 
+### PB-059. Bitbucket step logs are read fully into memory before being capped
+
+- **Location:** `app/bitbucket_client.py` (`get_step_log`).
+- **Problem:** `response.text` decodes the whole log, `strip_ansi` copies
+  it, and only then does `truncate_log_tail` keep the last `max_bytes`
+  (512 KB). PB-021 added streaming into `StreamingLogTailBuffer` for GitHub
+  only.
+- **Scenario:** A 300 MB Bitbucket step log costs about 1 GB of memory
+  (bytes, decoded text and the stripped copy) to return 512 KB. Opening a
+  few large logs at once can run the container out of memory.
+- **Found:** review of #23 (2026-12-02), confirmed by reading the code.
+- **Fix direction:** Stream the response into `StreamingLogTailBuffer`, as
+  `_download_blob_log` does for GitHub.
+
+### PB-060. Pipeline YAML is still requested as `text/plain` only
+
+- **Location:** `app/bitbucket_client.py` (`get_pipelines_yaml`).
+- **Problem:** The same `Accept: text/plain` that broke step logs (PB-057).
+  The `/src` endpoint serves files with their detected type, which may not
+  be `text/plain` for `bitbucket-pipelines.yml`.
+- **Scenario:** If Bitbucket serves the file as `application/x-yaml` or
+  `application/octet-stream`, it answers 406, and the trigger modal can't
+  list custom pipelines or their variables.
+- **Found:** review of #23 (2026-12-02). Not yet checked against a real
+  workspace: the trigger modal has not been reported failing.
+- **Fix direction:** Confirm with a real workspace (the trigger modal, or a
+  curl to `/src/<ref>/bitbucket-pipelines.yml` with `Accept: text/plain`).
+  Either way, a permissive `Accept` such as
+  `text/plain, application/octet-stream;q=0.9, */*;q=0.8` is harmless.
+
+### PB-061. An unexpected JSON error body crashes Bitbucket error handling
+
+- **Location:** `app/bitbucket_client.py` (`_request`, the `response.is_error`
+  branch).
+- **Problem:** `err_json.get("error", {}).get("message", detail)` assumes a
+  dict with a dict under `"error"`. A JSON string, list, or
+  `{"error": "..."}` raises `AttributeError`, which is not a
+  `ProviderAPIError`, so the request ends in a bare 500 instead of a clear
+  error. Since PB-057, more error bodies come from log storage rather than
+  the Bitbucket API.
+- **Scenario:** Log storage answers 403 with
+  `{"error": "SignatureDoesNotMatch"}`. Viewing the log returns 500 instead
+  of "Failed to fetch log".
+- **Found:** review of #23 (2026-12-02). Reproduced: `get_step_log` raises
+  `AttributeError` for 403 bodies `{"error": "SignatureDoesNotMatch"}`,
+  `["x"]` and `"str"`.
+- **Fix direction:** Use the message only when both levels are dicts, and
+  fall back to the raw `detail` otherwise.
+
+### PB-062. A 429 from Bitbucket's log storage pauses the whole provider
+
+- **Location:** `app/bitbucket_client.py` (`_request`, the 429 branch).
+- **Problem:** `_request` treats any final 429 as a Bitbucket API rate limit
+  and calls `on_rate_limit`, which pauses all Bitbucket polling. After the
+  redirect, the 429 may come from log storage, whose limits are separate
+  from the API quota.
+- **Scenario:** Storage throttles one log download with `Retry-After: 600`.
+  All Bitbucket polling stops for 10 minutes though the API quota is
+  untouched.
+- **Found:** review of #23 (2026-12-02), confirmed by reading the code.
+- **Fix direction:** Apply rate-limit handling only when the final response
+  comes from the API host, or fetch storage separately (see PB-058).
+
 ## Nit details
 
 - **PB-037:** `app/providers/github.py:179`. For tag-push runs, `head_branch`
@@ -1438,6 +1528,16 @@ The next full review should move these findings to
   clients (API and log blobs), so it follows every version bump. Regression
   tests: `test_github_provider_protocol_and_headers` (API and blob clients),
   `test_requests_send_the_package_version_as_user_agent` (Bitbucket).*
+
+- **PB-063:** `tests/test_bitbucket_client.py`
+  (`test_bitbucket_step_log_accepts_octet_stream_from_log_storage`). The
+  mock API redirects whatever `Accept` says, and only the mock log storage
+  checks it, while the PB-057 comment and resolution say Bitbucket answers
+  406. If the real 406 comes from the API host, a change that narrows
+  `Accept` on the first request could pass the test and still fail in
+  production. Found in the review of #23 (2026-12-02).
+  Fix direction: make the mock API also answer 406 unless
+  `application/octet-stream` or `*/*` is accepted.
 
 ## Documentation details
 
