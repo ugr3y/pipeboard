@@ -10,7 +10,7 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Any
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, urljoin, urlparse
 
 import httpx
 
@@ -29,8 +29,7 @@ from app.providers.base import (
     ProviderAPIError,
     ProviderNotFoundError,
     ProviderRateLimitError,
-    strip_ansi,
-    truncate_log_tail,
+    StreamingLogTailBuffer,
     validate_same_api_url,
 )
 
@@ -44,6 +43,11 @@ MAX_INLINE_RETRY_SLEEP_SECONDS = 5.0
 
 # What the step log request accepts (PB-057). Bitbucket serves logs as binary.
 _STEP_LOG_ACCEPT = "application/octet-stream, text/plain;q=0.9, */*;q=0.8"
+# Bitbucket answers the step log request with a redirect to log storage (S3). Storage is
+# fetched without credentials, over https, through at most this many redirects (PB-058).
+_MAX_LOG_REDIRECTS = 3
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+_LOG_STREAM_CHUNK_SIZE = 65_536
 
 
 class BitbucketAPIError(ProviderAPIError):
@@ -160,6 +164,7 @@ class BitbucketClient:
         base_backoff: float = 1.0,
         max_inline_retry_sleep: float = MAX_INLINE_RETRY_SLEEP_SECONDS,
         on_rate_limit: Callable[[float], Awaitable[None]] | None = None,
+        log_transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self.settings = settings
         self.base_url = settings.bitbucket_api_base
@@ -179,12 +184,23 @@ class BitbucketClient:
             follow_redirects=True,
             transport=transport,
         )
+        # Step logs are downloaded from log storage with no Authorization header, and its
+        # redirects are followed by hand with scheme and hop checks (PB-058).
+        self._log_client = httpx.AsyncClient(
+            headers={"Accept": _STEP_LOG_ACCEPT, "User-Agent": USER_AGENT},
+            timeout=httpx.Timeout(connect=10.0, read=30.0, write=15.0, pool=10.0),
+            follow_redirects=False,
+            transport=log_transport or transport,
+        )
         self.last_discovery_complete: bool = True
         self.last_discovery_warning: str | None = None
 
     async def aclose(self) -> None:
-        """Close the underlying httpx.AsyncClient."""
-        await self._client.aclose()
+        """Close the underlying httpx clients."""
+        try:
+            await self._client.aclose()
+        finally:
+            await self._log_client.aclose()
 
     async def __aenter__(self) -> BitbucketClient:
         return self
@@ -231,6 +247,7 @@ class BitbucketClient:
         params: dict[str, Any] | None = None,
         json_body: dict[str, Any] | None = None,
         headers: dict[str, str] | None = None,
+        follow_redirects: bool = True,
     ) -> httpx.Response:
         url = self._build_url(url_or_path)
         is_idempotent = method.upper() in _IDEMPOTENT_METHODS
@@ -244,6 +261,7 @@ class BitbucketClient:
                     params=params,
                     json=json_body,
                     headers=headers,
+                    follow_redirects=follow_redirects,
                 )
             except httpx.HTTPError as exc:
                 last_exc = exc
@@ -518,7 +536,12 @@ class BitbucketClient:
         step_uuid: str,
         max_bytes: int = 512_000,
     ) -> str:
-        """Fetch raw terminal log output for a pipeline step."""
+        """Fetch the ANSI-stripped tail (at most ``max_bytes``) of a pipeline step's log.
+
+        The API answers with a redirect to log storage (S3). Only that first request goes
+        through ``_request`` (credentials, retries, API rate limits); storage is streamed by
+        ``_download_step_log`` without credentials (PB-058, PB-059, PB-062).
+        """
         validated_pipeline_uuid = _validate_path_segment(pipeline_uuid, "pipeline identifier")
         validated_step_uuid = _validate_path_segment(step_uuid, "step identifier")
         path = (
@@ -527,11 +550,87 @@ class BitbucketClient:
             f"/steps/{quote(validated_step_uuid, safe='')}/log"
         )
         try:
-            # PB-057: the log is served as application/octet-stream (often from a redirect
-            # to log storage), and Bitbucket answers 406 to an Accept of text/plain only.
-            response = await self._request("GET", path, headers={"Accept": _STEP_LOG_ACCEPT})
+            # PB-057: the log is served as application/octet-stream, and Bitbucket answers
+            # 406 to an Accept of text/plain only.
+            response = await self._request(
+                "GET", path, headers={"Accept": _STEP_LOG_ACCEPT}, follow_redirects=False
+            )
         except BitbucketNotFoundError:
             return ""
 
-        text = strip_ansi(response.text)
-        return truncate_log_tail(text, max_bytes)
+        if response.status_code in _REDIRECT_STATUSES:
+            location = response.headers.get("Location")
+            if not location:
+                return ""
+            return await self._download_step_log(
+                urljoin(str(response.url), location), max_bytes=max_bytes
+            )
+        if 300 <= response.status_code < 400:
+            raise BitbucketAPIError(
+                f"Unexpected redirect status {response.status_code} fetching a step log.",
+                status_code=response.status_code,
+            )
+        # Served directly by the API (not seen in practice): already read by ``_request``.
+        tail = StreamingLogTailBuffer(max_bytes)
+        tail.feed(response.content)
+        return tail.finish()
+
+    async def _download_step_log(self, initial_url: str, *, max_bytes: int) -> str:
+        """Stream a step log from log storage into a bounded tail buffer.
+
+        Mirrors GitHub's ``_download_blob_log`` (PB-020, PB-021): no Authorization header,
+        https only (unless the API itself is http, for a local mock), no credentials in the
+        URL, and at most ``_MAX_LOG_REDIRECTS`` further hops. Storage errors, 429 included,
+        are reported for this download only and never pause the provider (PB-062). Their
+        bodies (S3 XML, signed URLs) are not echoed.
+        """
+        api_scheme = urlparse(self.base_url).scheme.lower()
+        allowed_schemes = {"https"} if api_scheme == "https" else {"https", "http"}
+        current_url = initial_url
+
+        for hop in range(_MAX_LOG_REDIRECTS + 1):
+            parsed = urlparse(current_url)
+            scheme = (parsed.scheme or "").lower()
+            if scheme not in allowed_schemes or not parsed.hostname:
+                raise BitbucketAPIError(
+                    f"Refusing to follow a step log redirect to scheme {scheme or '<empty>'!r}."
+                )
+            if parsed.username is not None or parsed.password is not None:
+                raise BitbucketAPIError(
+                    "Refusing to follow a step log redirect URL containing credentials."
+                )
+
+            try:
+                async with self._log_client.stream("GET", current_url) as response:
+                    if response.status_code in _REDIRECT_STATUSES:
+                        location = response.headers.get("Location")
+                        if not location:
+                            return ""
+                        if hop >= _MAX_LOG_REDIRECTS:
+                            break
+                        current_url = urljoin(str(response.url), location)
+                        continue
+                    if response.status_code in {404, 410}:
+                        return ""  # expired or removed by retention
+                    if response.status_code == 429:
+                        raise BitbucketAPIError(
+                            "Bitbucket log storage is throttling downloads (HTTP 429). "
+                            "Try again in a moment.",
+                            status_code=429,
+                        )
+                    if response.status_code >= 300:
+                        raise BitbucketAPIError(
+                            f"Bitbucket log storage error (HTTP {response.status_code}).",
+                            status_code=response.status_code,
+                        )
+
+                    tail = StreamingLogTailBuffer(max_bytes)
+                    async for chunk in response.aiter_bytes(chunk_size=_LOG_STREAM_CHUNK_SIZE):
+                        tail.feed(chunk)
+                    return tail.finish()
+            except httpx.HTTPError as exc:
+                raise BitbucketAPIError(
+                    f"Network error downloading a Bitbucket step log: {type(exc).__name__}"
+                ) from exc
+
+        raise BitbucketAPIError("Too many redirects downloading a Bitbucket step log.")
